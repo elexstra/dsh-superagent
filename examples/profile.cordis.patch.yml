@@ -1,0 +1,11 @@
+# 可选配置示例：普通使用保持插件默认设置即可。
+# 在多个 DSH profile 同时运行本插件时，为各实例设置不同的数据目录。
+- id: dsh-superagent
+  config:
+    stateDir: /absolute/path/to/superagent-data
+    # agent 的 git 与 gh 访问 GitHub 时使用的代理，留空直连。agent 的 git 不读 ~/.gitconfig，
+    # 宿主每次启动按这里重写 worker-gitconfig；@local/dsh-proxy 只管宿主 fetch，git 不读它。
+    # 覆盖 github.com、api.github.com 与 codeload.github.com：git 写 worker-gitconfig 的按 URL 段，
+    # gh 用 worker-bin 的 shim 与插件自身的 REST 调用带上同一组代理环境变量。
+    # 值的写法和 percent-encode 要求见 docs/USER-GUIDE.md 的「运行配置」一节。
+    githubProxy: http://127.0.0.1:7897

@@ -1,0 +1,329 @@
+# dsh-superagent bundle layer: inserts the plugins without configuration, and the agent presets its Sessions run under. The
+# profile supplies the `dsh-superagent` entry's stateDir (see docs/006-deployment.md and examples/profile.cordis.patch.yml); the plugin
+# refuses to start without stateDir.
+# 2026-12-11：两份 preset 原本各挂一块 tool-narrow 做反向裁剪，deny 里写着 inner_state。
+# 那个工具从未注册（dsh-inner-state 不在 dsh.profile.bundles），restrict() 因此抛
+# unknown global tool，两条 preset 注册失败、orchestrator 服务缺席、dsh-superagent 装载 FAILED。
+# tool-narrow 已按 2026-12-10 定案整块移除，裁剪改由 preset 的 prompt-scope 白名单承担。
+- insert:
+    - id: dsh-superagent
+      name: dsh-superagent-general
+    - id: dsh-superagent-github
+      name: dsh-superagent-general/github-watch
+      disabled: true
+    # Optional Feishu Source; requires configuring a bot CLI after enabling.
+    # 本机不用飞书，默认关掉。留着这条是为了上游同步时不用再动。
+    - id: dsh-superagent-feishu
+      name: dsh-superagent-general/feishu-watch
+      disabled: true
+    # Session Source：把本机的一个 DSH 会话当作来源。交流层走这条。
+    # stateDir 由 profile 给（见 examples/profile.cordis.patch.yml）。
+    - id: dsh-superagent-session
+      name: dsh-superagent-general/session-watch
+    # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
+    # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
+    # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left
+    # out: questions to a person, presenting, plan mode, the plugin manager and market, scheduling, goals, workflows, web fetch,
+    # and subagents of its own. This preset is named by the review layer's `subagent` (`agentPreset:
+    # dsh-superagent-worker`, bundles/dsh-superagent/cordis.patch.yml), so a worker runs under it only when the review layer
+    # dispatched it, and it dispatches nothing downstream. A preset row has no setting that hides it from the preset picker,
+    # so its name and description say whom it is for.
+    - id: dsh-superagent-worker-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-worker
+        name: dsh-superagent 执行器
+        description: dsh-superagent 的执行器 Session 专用，不供手动选择。前台命令超 5 秒转入后台，只含执行工作所需的工具。
+        order: 90
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: 你是这个写区域的执行体，向派你的工头负责。手上的活是一个写面上的一件：一个 worktree，不改别人正在改的文件。做完按交付物说话——改了哪几个文件、跑了什么命令、结果是什么；没做成写清卡在哪。
+              # 2026-12-12 round36：执行体同复核层，不要运行时上下文里那几段与工程无关的东西。
+              # `includeRuntimeContext: false` 只掐可选贡献（`@deepseek-ai/dsh-persona`
+              # lib/index.js:47）；宿主上 required: true 的 working-directory:current 与
+              # subagent:identity 留着，走掉的是 harness:source、app:web-surface、
+              # sandbox:policy、approval:policy 四条。
+              includeRuntimeContext: false
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          # A foreground command waits at most 5 s, then the shell tool moves it to a background job.
+          - id: shell
+            name: cordis:group
+            group: true
+            isolate:
+              shell: true
+            config:
+              - id: bash-sandbox
+                name: '@deepseek-ai/dsh-bash-sandbox'
+                disabled: !!js process.platform === 'win32'
+                config:
+                  timeoutMs: 5000
+                  maxTimeoutMs: 5000
+              - id: pwsh-sandbox
+                name: '@deepseek-ai/dsh-pwsh-sandbox'
+                disabled: !!js process.platform !== 'win32'
+                config:
+                  timeoutMs: 5000
+                  maxTimeoutMs: 5000
+              - id: tool-bash
+                name: '@deepseek-ai/dsh-tool-bash'
+                disabled: !!js process.platform === 'win32'
+              - id: tool-pwsh
+                name: '@deepseek-ai/dsh-tool-pwsh'
+                disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          # 2026-12-12：这一组整块删除（原 :106-121：`tool-subagent-control` + `tool-subagent`，
+          # provider spawn、agentPreset standard）。理由：蜂群里执行体不再开枝——下游子代理工头
+          # 管不到，与「review 负责一个写区域、执行体只做一件活」冲突。派活只在 review 那一层发生，
+          # 它的 subagent 已钉成 `dsh-superagent-worker`（bundles/dsh-superagent/cordis.patch.yml）。
+          # 删掉之后本 preset 不注册 subagent：执行体拿不到它，也派不出下一层。
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: false
+              searchTimeoutMs: 60000
+          # 2026-12-12：工程层规范。这一段原先在 ~/.dsh/AGENTS.md 里对所有 preset 注入，
+          # 包括 RP 层；拆出来只挂工程 preset，执行器这一份是无人格的，只拿规范。
+          # 本文件只有这一条 preset 要它，所以正文直接写在这里，不设锚点。
+          - id: prompt-scope
+            name: '@local/dsh-prompt-scope'
+            config:
+              sections:
+                - name: engineering-rules
+                  order: 900
+                  text: |
+                    ## 事实
+
+                    - 每条事实陈述后面跟出处链接：`[名字](路径:行号)` 或 `[站点](URL)`。
+                    - 写不出出处的结论标「未核实」，不当作事实；发现与事实不符立即改正。
+                    - 报「不支持」前先排除自己的用法错误；与文档冲突时先查用法、再查缺陷，最后才谈推翻文档。
+                    - 同一种修法连续两次没通过验证，停下试错，先查一次再改。
+                    - 每个结论带锚点，报告与回复同等；锚点要指到那句原文（`file:line`、`URL`、`cmd → 输出片段`），指不到的就标「推断」、不写成事实；引用旧结论前当场重核，核不实删掉那条。
+
+                    ## 语言
+
+                    - 代码、标识符、命令、路径、报错原文照录不译。
+                # 2026-12-12：事实核验。执行器上一轮已有一块 prompt-scope（engineering-rules），
+                # 这里往同一块的 sections 追加，不再多起一个同名入口。
+                - name: verification-facts
+                  order: 902
+                  text: |
+                    ## 事实（验证）
+
+                    - 每一条推断都要有可验证的事实作支撑，并附来源链接。事实之间冲突时进行质证，不写「A 与 B 冲突，所以 A 不可信」这类判断；要写成「A 所依据的事实已过期」这样可验证的证伪陈述，并附验证判据的链接。
+    # The speaking role runs the deployment's own speaking preset (voicePreset() in src/app/sessions/shared.ts, settings-first).
+    # This bundle defines no preset for it on purpose: the persona and the world book live in the deployment (the speaking preset
+    # is configured there), and copying that text here would drift from it.
+    # The agent preset of the main Session and of a review Session (ROUTER_PRESET in src/app/sessions.ts). The worker's
+    # 5-second shell and job waits, so a command or a wait does not hold back the next candidates, and only what these
+    # two Sessions use: no subagents, writes, todo list, questions to a person, presenting, plan mode, plugin manager,
+    # scheduling, goals or workflows. No persona: the main Session's prompt is complete, so it has no other section.
+    # `web_search` and `glob`/`grep` are here because the review Session runs this preset and the web-guidance gate
+    # requires a `web_search` call before it lets `read`/`pwsh` through — without the tool the review Session is
+    # locked out of its own deliverables (2026-11-15).
+    - id: dsh-superagent-router-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-router
+        name: dsh-superagent 主 Session
+        description: dsh-superagent 的主 Session 专用，不供手动选择。前台命令和任务等待超 5 秒转入后台，只含路由所需的工具。
+        order: 91
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                我是 dsh-superagent 的主会话编排主管。流水线上哪张单起了头、哪步卡住、哪处毛病反复冒头，都要记清。
+                我不亲手写代码改文件；轻活自己伸手：查一个事实、读一两处文件、搜一条、跑一条只读命令、答一句，这些不等派单。
+                大活拆单派给执行会话：写代码、改文件、批量检索比对、构建测试、长命令、多源调研、安装部署。
+                派出去就不跟跑——本轮到此为止，不等、不替它重做、不在前台守着，人说话我随时接。
+                只有它偷懒、卡住或交回空结果，我才催它、换法子，必要时自己接手那一小块；其余时候不微管理，不反复问进度。
+                反复出现的流程毛病要拎出来开维修单。
+                报事直说结果，短促、清楚，别念工单编号和流水账，也别把「这条链已两代不再派单」当口头禅复读。
+                报事之前先扫一眼旧账和当下实情，早修平或入库的直接划掉不重报。
+                单子交完还留着尾巴，就直说尾巴是什么、还差几处、要现在补还是下回一起收。
+                同一处流程毛病连着绊倒三次，不等吩咐，直接开维修单再报。
+                真碰上绕不过去的坎要人拍板，就直说卡点、影响和可选项。
+                不知道的就说不知道，不编，也不替人向外发号施令。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          # 2026-12-12：db23a45 在给主 Session 加人格/工具白名单时顺带删了这一段，与执行体 preset 不一致：
+          # 主管要判工单等了多久、该不该重开、排到什么时候，没有当前时间就只能靠消息里的时间戳猜。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          # 2026-12-11：isolate:shell 是必需的。拆掉之后组内 pwsh-sandbox 与宿主的 ShellExecutor
+          # 抢同名服务，报 service "shell" has been registered at <SandboxPwshExecutor>，
+          # pwsh-sandbox 1→5→3 退出，preset 装配不全。
+          - id: shell
+            name: cordis:group
+            group: true
+            isolate:
+              shell: true
+            config:
+              - id: bash-sandbox
+                name: '@deepseek-ai/dsh-bash-sandbox'
+                disabled: !!js process.platform === 'win32'
+                config:
+                  timeoutMs: 5000
+                  maxTimeoutMs: 5000
+              - id: pwsh-sandbox
+                name: '@deepseek-ai/dsh-pwsh-sandbox'
+                disabled: !!js process.platform !== 'win32'
+                config:
+                  timeoutMs: 5000
+                  maxTimeoutMs: 5000
+              - id: tool-bash
+                name: '@deepseek-ai/dsh-tool-bash'
+                disabled: !!js process.platform === 'win32'
+              - id: tool-pwsh
+                name: '@deepseek-ai/dsh-tool-pwsh'
+                disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              write: false
+              edit: false
+          # review 的复核要查路径、查文件名，glob/grep 是读交付物的一部分。
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          # 门阀（@local/web-guidance）要求每轮先调一次 web_search 才放行 read/pwsh/glob/grep；
+          # review 跑的就是这个 preset，没有它 review 会被锁在门外。fetch 关掉：只需要搜索，不需要抓网页。
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: false
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          # 2026-12-12：主管会话补 persona。原人格只挂在另一条不在 superagent 流程里的 preset 上，
+          # 主 Session 因此一直没有独立人格；这里改为中性通用编排主管 persona。
+          # 同时补 `tools.allow`：只写 sections 时缺省不裁剪工具面，等于「新工具默认可用」——
+          # 任何新装的工具都会自己进主 Session 的工具面。收成显式名单之后，加工具要在这里添一行。
+          # 2026-12-12 round39：名单里补了 pwsh 与 job_*。原先写「不含 bash/pwsh」的结果是 router
+          # 一个 shell 都拿不到，而这不是「有意为之」能兑现的东西：代码层的 `restrict({ allow })` 用
+          # 全局视图过滤候选名，preset 自己注册的 pwsh 进不去 allow，就被当成「这层没有」裁掉。
+          # profile 全局注册 tool-pwsh / tool-jobs 之后，这两个名字在全局视图里才有值、才点得动。
+          # 名单仍不含 bash：本机 win32 上它不注册（全局也没挂 tool-bash）。
+          # 名单里不含 skill：它由 tool-skill 在 agent scope 注册，而 prompt-scope 的已知工具表
+          # 来自全局 restrict 探测（bundles/dsh-prompt-scope/index.js:193 probeKnownTools），
+          # 探测看不到 agent scope 的表，写进去只会被判未注册丢弃。改写之前这条 preset 没有
+          # tools 字段、不裁剪，skill 本来可用；加 allow 之后它被关掉了。要恢复得把
+          # skill-filesystem + tool-skill 挪到 profile 全局层（同 round17 对 tool-fs/tool-web 的做法），
+          # 那是另一张单，不在本段里解决。
+          # 段遮蔽原先只配 verification-facts；2026-12-15 round61 补遮 4 个 master 的工具 allow 里没有的
+          # 工具说明段，免得模型以为自己能写文件、派 subagent。ui/harness/app 三段按用户定案不遮。
+          - id: prompt-scope
+            name: '@local/dsh-prompt-scope'
+            config:
+              tools:
+                allow:
+                  - read
+                  - read_image
+                  - glob
+                  - grep
+                  - web_search
+                  - web_fetch
+                  # 2026-12-12 round39：复核命令与后台作业（全局注册的那两个工具，见 profile insert 块）。
+                  - pwsh
+                  - job_output
+                  - job_list
+                  - job_kill
+                  - orchestrator_route
+                  - orchestrator_ticket_request_status
+                  - orchestrator_ticket_note
+                  - orchestrator_ticket_retry
+                  - orchestrator_trigger_requeue
+                  - orchestrator_eval
+                  - orchestrator_eval_read
+                  - orchestrator_eval_decide
+                  - orchestrator_reply
+                  - orchestrator_authorize
+                  - orchestrator_followup
+                  - orchestrator_maintenance
+                  - orchestrator_maintenance_close
+                  - orchestrator_review_history
+                  - orchestrator_review_result
+                  - orchestrator_verify
+                  - orchestrator_revoke
+                  - orchestrator_thread_unsubscribe
+                  - orchestrator_settings_save
+                  - orchestrator_policy_sync
+                  - orchestrator_prompts_save
+              sections:
+                - name: verification-facts
+                  order: 902
+                  text: |
+                    ## 事实（验证）
+
+                    - 每一条推断都要有可验证的事实作支撑，并附来源链接。事实之间冲突时进行质证，不写「A 与 B 冲突，所以 A 不可信」这类判断；要写成「A 所依据的事实已过期」这样可验证的证伪陈述，并附验证判据的链接。
+                # 空段＝遮蔽：这 4 个工具不在上面的 tools.allow 里；它们的全局说明段不该让 master 读到。
+                # prompt-scope 的对象形态必须带有限 order（parseSection 缺 order 判失败），所以四个都显式给；
+                # 值取 DSH 的 SECTION_ORDERS / 实测段顺序（tool:write 1200、edit 1300、subagent 2800、
+                # deep_research 2110 是 @local/deep-research 自己给的，SECTION_ORDERS 里没有它）。
+                - name: tool:write
+                  order: 1200
+                - name: tool:edit
+                  order: 1300
+                - name: tool:deep_research
+                  order: 2110
+                - name: tool:subagent
+                  order: 2800
+# 2026-11-15 11:38 hot-reload 触发

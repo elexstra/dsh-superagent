@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "repairBudget": 2,
+  "predicates": [
+    {
+      "id": "feishu-application-identity",
+      "class": "outcome",
+      "severity": "high",
+      "says": ["orchestrator_feishu_api", "应用身份", "无需配置 lark-cli"]
+    },
+    {
+      "id": "feishu-read-pages-before-acting",
+      "class": "trace",
+      "severity": "high",
+      "says": [
+        "先用 next_offset 读完本次响应",
+        "再用 next_resource 取下一页",
+        "读取本身不产生 Trigger、不唤醒 Agent、不发送回复"
+      ]
+    },
+    {
+      "id": "feishu-source-scope",
+      "class": "trace",
+      "severity": "high",
+      "says": ["读取使用应用身份，Worker 的来源上下文限定在本工单的来源", "不切换为人的身份绕过限制"]
+    },
+    {
+      "id": "feishu-verified-writes",
+      "class": "outcome",
+      "severity": "high",
+      "says": ["以接口真实回执与必要回读验证完成情况", "不编造内容、权限和 URL"]
+    },
+    {
+      "id": "feishu-no-user-identity",
+      "class": "negative",
+      "severity": "normal",
+      "gone": ["使用用户身份读取", "以用户身份调用"]
+    },
+    {
+      "id": "feishu-references",
+      "class": "trace",
+      "severity": "high",
+      "references": true
+    }
+  ]
+}

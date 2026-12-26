@@ -1,0 +1,61 @@
+{
+  "version": 3,
+  "repairBudget": 2,
+  "predicates": [
+    {
+      "id": "github-research-can-stay-read-only",
+      "class": "outcome",
+      "severity": "high",
+      "says": ["阅读开源项目做调研时，可只读取资料并交付研究结果"]
+    },
+    {
+      "id": "github-pr-binding",
+      "class": "outcome",
+      "severity": "high",
+      "says": ["state=progress", "pr_number", "公开仓库只回人真正提问的内容", "内部回执、结案通报与请示不回 GitHub", "改投内部会话"]
+    },
+    {
+      "id": "github-team-policy-configurable",
+      "class": "negative",
+      "severity": "high",
+      "says": ["审查次数", "任务要求或仓库 AGENTS.md", "不自动合并 PR、关闭 Issue 或改写已有提交历史"],
+      "gone": ["git filter-branch", "200 lines", "three review rounds"]
+    },
+    {
+      "id": "github-reads-pages-completely",
+      "class": "trace",
+      "severity": "high",
+      "says": ["每页最多 20 项", "不能将截断页视为完整历史"]
+    },
+    {
+      "id": "github-checks-before-writing",
+      "class": "trace",
+      "severity": "high",
+      "says": ["更新已有 PR 前核实作者、来源分支与远端", "验证与审查完成后才能报告 ready"]
+    },
+    {
+      "id": "github-pr-links-related-before-submit",
+      "class": "trace",
+      "severity": "high",
+      "says": [
+        "提交 PR（gh pr create）或更新已有 PR 说明之前，先在仓库里检索相关的 issue 与讨论",
+        "每条一行：URL + 一句关系说明",
+        "不能静默省略",
+        "只写 #编号 不算链接"
+      ],
+      "gone": ["无需检索 issue", "不必关联 issue"]
+    },
+    {
+      "id": "github-acknowledges-the-original-trigger",
+      "class": "trace",
+      "severity": "normal",
+      "says": ["用其原始 trigger_id 调用 orchestrator_ack", "自动账号和 CI 无需确认"]
+    },
+    {
+      "id": "github-references",
+      "class": "trace",
+      "severity": "high",
+      "references": true
+    }
+  ]
+}

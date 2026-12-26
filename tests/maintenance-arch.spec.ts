@@ -1,0 +1,556 @@
+/**
+ * Dimension 7 (architecture health) tests: the bounded read-only first-party scan over a virtual tree and a real
+ * directory, the weekly snapshot and its growth streak, the missing-reading convention, the arch.optimize rule's
+ * thresholds and 1-2 path cap, the seven-dimension panel projection, and the maintenance service's arch wiring
+ * (present sources vs absent ones).
+ *
+ * They run on a real Store in a temporary directory with injected file trees and clocks, so nothing here reads the
+ * machine's own source tree, waits for a week, or depends on the wall clock.
+ */
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { KV } from '../src/kv.ts'
+import { Store } from '../src/app/store.ts'
+import type { ViewHost } from '../src/app/views/records.ts'
+import { dimensionViews, type MaintenanceMetricDay, type MaintenanceOptimizationPath } from '../src/app/views/maintenance.ts'
+import { architectureMetrics, idlePolledThreads, listSourceFiles, liveModuleLines, refreshArchitecture, scanArchitecture, weekStamp,
+  type ArchFileAccess } from '../src/maintenance/architecture.ts'
+import { dailyMetrics, METRICS } from '../src/maintenance/telemetry.ts'
+import { Maintenance, type MaintenanceHost } from '../src/maintenance/service.ts'
+import { RSI_RULES, Rsi, dimensionStateOf, riskOfPath, verifyClassOf, type RsiContext } from '../src/maintenance/rsi.ts'
+import { ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS,
+  ARCH_IDLE_THREAD_WINDOW_MS, ARCH_LARGE_MODULES, ARCH_LARGE_MODULE_LINES, ARCH_MAX_MODULE_LINES, ARCH_MAX_PATHS,
+  ARCH_ROUND_MS, ARCH_SCAN_MAX_FILE_BYTES, ARCH_SCAN_MAX_FILES, ARCH_SNAPSHOT_STALE_MS, ARCH_SNAPSHOT_TTL_MS } from '../src/maintenance/thresholds.ts'
+
+const NOW = '2026-12-23T12:00:00.000Z'
+const DAY = 86_400_000
+const at = (iso: string): Date => new Date(iso)
+const plusDays = (days: number): Date => new Date(Date.parse(NOW) + days * DAY)
+
+let directory: string
+let store: Store
+beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-arch-')); store = new Store(join(directory, 'orchestrator.sqlite')) })
+afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
+
+/**
+ * A virtual file tree behind the scan's file seam: keys are `/`-separated paths, and every read is recorded so a test
+ * can prove a cached week read nothing. Directory prefixes are normalized, so a Windows `join` root still matches.
+ */
+const tree = (files: Record<string, string>): ArchFileAccess & { reads: string[] } => {
+  const reads: string[] = []
+  return { reads,
+    read: async path => { reads.push(path); return files[path] },
+    list: async dir => {
+      const prefix = `${dir.replace(/\\/g, '/')}/`
+      return Object.keys(files).filter(path => path.startsWith(prefix))
+    },
+    size: async path => files[path] === undefined ? 0 : Buffer.byteLength(files[path]!) }
+}
+
+/** A source file of `lines` numbered lines, so a module's size is exact. */
+const moduleOf = (lines: number, name = 'module'): string =>
+  Array.from({ length: lines }, (_, index) => `export const ${name}${index} = ${index}`).join('\n')
+
+/** One export whose body is `bodyLines` distinct lines, the same text in every file that gets it. */
+const exported = (name: string, bodyLines: number, marker = ''): string =>
+  [`export function ${name}() {`, ...Array.from({ length: bodyLines }, (_, index) => `  const v${index} = ${index}${marker}`), '  return 0', '}'].join('\n')
+
+/** An export long enough to be compared for duplicates, whose wrapped last expression differs by `factor`. */
+const wrapped = (factor: number): string => ['export function scale(factor: number) {',
+  ...Array.from({ length: 8 }, (_, index) => `  const v${index} = factor + ${index}`),
+  '  const scaled = factor', `    * ${factor}`, '  return scaled + v0', '}'].join('\n')
+
+const thread = (subscriptions: string[], lastAt?: string): { subscriptions: string[]; createdAt: string; lastAt?: string } =>
+  ({ subscriptions, createdAt: '2026-01-01T00:00:00.000Z', ...lastAt === undefined ? {} : { lastAt } })
+
+const day = (date: string, metrics: Record<string, number>): MaintenanceMetricDay => ({ date, metrics })
+const context = (overrides: Partial<RsiContext> = {}): RsiContext => ({ now: at(NOW), days: [], inspections: [], tickets: [], outbox: [], ...overrides })
+const runRule = (id: string, ctx: RsiContext) => RSI_RULES.find(rule => rule.id === id)!.run(ctx)
+const snapshot = (overrides: Record<string, unknown> = {}) => ({ at: NOW, sourceFiles: 100, sourceLines: 50_000, maxModuleLines: 1900,
+  largestModule: 'src/maintenance/rsi.ts', largeModules: 3, duplicateGroups: 4, duplicateSample: { name: 'shared', files: ['src/a.ts', 'src/b.ts'], lines: 24 },
+  growthStreak: 3, ...overrides })
+
+/** Every arch bottleneck below its line: the rule must propose nothing on it. */
+const calmSnapshot = (): ReturnType<typeof snapshot> => snapshot({ maxModuleLines: 400, largeModules: 0, duplicateGroups: 0, growthStreak: 0 })
+const calmDay = (): MaintenanceMetricDay => day('2026-12-23', { 'arch.snapshotFresh': 1, 'arch.maxModuleLines': 400, 'arch.largeModules': 0,
+  'arch.duplicateGroups': 0, 'arch.growthStreak': 0, 'arch.eventLoopLagP90Ms': 3, 'arch.maintenanceRoundMs': 1000, 'arch.idlePolledThreads': 0 })
+
+/** Every arch bottleneck over its line at once: the rule must still keep at most `ARCH_MAX_PATHS` of them. */
+const hotDay = (): MaintenanceMetricDay => day('2026-12-23', { 'arch.snapshotFresh': 1, 'arch.maxModuleLines': 1900, 'arch.largeModules': 3,
+  'arch.duplicateGroups': 4, 'arch.growthStreak': 3, 'arch.eventLoopLagP90Ms': 120, 'arch.maintenanceRoundMs': 200_000, 'arch.idlePolledThreads': 9 })
+
+/** A tree that fills the scan's total byte budget exactly, so one more file would have to be read past it. */
+const overBudgetTree = (): Record<string, string> => {
+  const files: Record<string, string> = {}
+  for (let index = 0; index < 17; index++) files[`v/src/big${index}.ts`] = 'x'.repeat(ARCH_SCAN_MAX_FILE_BYTES)
+  return files
+}
+
+/** A snapshot as the store keeps it, all readings below their lines unless overridden. */
+const storedSnapshot = (overrides: Record<string, unknown> = {}) => ({ at: NOW, sourceFiles: 1, sourceLines: 10, maxModuleLines: 10,
+  largeModules: 0, duplicateGroups: 0, growthStreak: 0, ...overrides })
+
+/** A file seam whose `read` refuses one path, as an unreadable file of the real machine does. */
+const deniedTree = (files: Record<string, string>): ArchFileAccess => {
+  const real = tree(files)
+  return { list: real.list, size: real.size, read: async path => {
+    if (path.endsWith('denied.ts')) throw Object.assign(new Error('denied'), { code: 'EACCES' })
+    return real.read(path)
+  } }
+}
+
+describe('architecture scan (bounded, read-only, deterministic)', () => {
+  it('reads a virtual tree once: the biggest module, the large modules and the total size', async () => {
+    const files = tree({ 'v/src/small.ts': moduleOf(10), 'v/src/big.ts': moduleOf(1200), 'v/src/notes.md': 'not source' })
+    const scan = await scanArchitecture({ sourceDir: 'v/src' }, files)
+    expect(scan).toMatchObject({ files: 2, maxModuleLines: 1200, largestModule: 'v/src/big.ts', largeModules: 1, unreadable: 0 })
+    expect(scan!.lines).toBe(1210)
+    // Read-only: the scan never writes, and it only read the two source files (the Markdown is not a module).
+    expect(files.reads.sort()).toEqual(['v/src/big.ts', 'v/src/small.ts'])
+  })
+
+  it('counts a same-named export written identically in two files, and ignores a short body', async () => {
+    const files = tree({ 'v/src/a.ts': `${exported('shared', 12)}\n${exported('tiny', 1)}`,
+      'v/src/b.ts': `${exported('shared', 12)}\n${exported('tiny', 1)}`, 'v/src/c.ts': exported('shared', 12),
+      'v/src/d.ts': exported('shared', 12, ' // other') })
+    const scan = await scanArchitecture({ sourceDir: 'v/src' }, files)
+    // shared appears identically in three files; tiny's body is too short, and d's body differs by its marker.
+    expect(scan!.duplicateGroups).toBe(1)
+    expect(scan!.duplicateSample).toMatchObject({ name: 'shared', files: ['v/src/a.ts', 'v/src/b.ts', 'v/src/c.ts'] })
+  })
+
+  it('keeps a wrapped expression that starts with *: only a real block comment is dropped', async () => {
+    // Both bodies have the same normalized lines once `* factor` is dropped, so the old filter called them a duplicate.
+    const scan = await scanArchitecture({ sourceDir: 'v/src' }, tree({ 'v/src/a.ts': wrapped(2), 'v/src/b.ts': wrapped(3) }))
+    expect(scan!.duplicateGroups).toBe(0)
+    // The same wrapped line in both files is still one real duplicate.
+    const same = await scanArchitecture({ sourceDir: 'v/src' }, tree({ 'v/src/a.ts': wrapped(2), 'v/src/b.ts': wrapped(2) }))
+    expect(same!.duplicateGroups).toBe(1)
+    // A JSDoc block inside the body is still dropped, so its prose cannot split a real duplicate.
+    const doc = (note: string): string => ['export function noted() {', '  /**', `   * ${note}`, '   */',
+      ...Array.from({ length: 10 }, (_, index) => `  const v${index} = ${index}`), '  return 0', '}'].join('\n')
+    const commented = await scanArchitecture({ sourceDir: 'v/src' }, tree({ 'v/src/a.ts': doc('one'), 'v/src/b.ts': doc('two') }))
+    expect(commented!.duplicateGroups).toBe(1)
+  })
+
+  it('counts subscribed threads with no trigger inside the poll window, from the thread table alone', () => {
+    const old = new Date(Date.parse(NOW) - ARCH_IDLE_THREAD_WINDOW_MS - DAY).toISOString()
+    const recent = new Date(Date.parse(NOW) - DAY).toISOString()
+    expect(idlePolledThreads([thread(['t1'], old), thread(['t1']), thread(['t1'], recent), thread([], old)], at(NOW))).toBe(2)
+  })
+
+  it('keeps one snapshot for a week, then rescans and counts consecutive growth', async () => {
+    const first = tree({ 'v/src/a.ts': moduleOf(100) })
+    const metrics = await architectureMetrics(store, { sourceDir: 'v/src', files: first, lagSamples: [], now: at(NOW) })
+    expect(metrics).toMatchObject({ 'arch.sourceFiles': 1, 'arch.maxModuleLines': 100, 'arch.snapshotFresh': 1 })
+    expect(metrics['arch.snapshotStale']).toBeUndefined()
+    const kept = store.get<{ at: string; growthStreak: number }>(KV.maintenance.architecture)!
+    expect(kept.growthStreak).toBe(0)
+    // Six days later the tree changed, but the week's snapshot is reused and nothing is read again.
+    const second = tree({ 'v/src/a.ts': moduleOf(200) })
+    const same = await architectureMetrics(store, { sourceDir: 'v/src', files: second, lagSamples: [], now: plusDays(6) })
+    expect(same['arch.maxModuleLines']).toBe(100)
+    expect(second.reads).toEqual([])
+    // On the seventh day it rescans: the growth streak counts this period.
+    const week = await architectureMetrics(store, { sourceDir: 'v/src', files: second, lagSamples: [], now: plusDays(7) })
+    expect(week).toMatchObject({ 'arch.maxModuleLines': 200, 'arch.growthStreak': 1 })
+    // A shrinking period resets the streak.
+    const smaller = tree({ 'v/src/a.ts': moduleOf(50) })
+    await architectureMetrics(store, { sourceDir: 'v/src', files: smaller, lagSamples: [], now: plusDays(14) })
+    expect(store.get<{ growthStreak: number }>(KV.maintenance.architecture)!.growthStreak).toBe(0)
+    expect(Date.parse(store.get<{ at: string }>(KV.maintenance.architecture)!.at)).toBe(plusDays(14).getTime())
+    expect(ARCH_SNAPSHOT_TTL_MS).toBe(7 * DAY)
+  })
+
+  it('advances the streak only when lines grew and files did not shrink', async () => {
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-7).toISOString(), sourceFiles: 2, sourceLines: 10, growthStreak: 1 }))
+    await architectureMetrics(store, { sourceDir: 'v/src', files: tree({ 'v/src/a.ts': moduleOf(20), 'v/src/b.ts': moduleOf(20) }), lagSamples: [], now: at(NOW) })
+    expect(store.get<{ growthStreak: number }>(KV.maintenance.architecture)!.growthStreak).toBe(2)
+    // More lines, fewer files: not the same source growing, so the streak goes back to 0.
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-7).toISOString(), sourceFiles: 3, sourceLines: 10, growthStreak: 1 }))
+    await architectureMetrics(store, { sourceDir: 'v/src', files: tree({ 'v/src/a.ts': moduleOf(20), 'v/src/b.ts': moduleOf(20) }), lagSamples: [], now: at(NOW) })
+    expect(store.get<{ growthStreak: number }>(KV.maintenance.architecture)!.growthStreak).toBe(0)
+  })
+
+  it('does not advance the growth streak on a truncated scan', async () => {
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-7).toISOString(), sourceFiles: 1, sourceLines: 10, growthStreak: 2 }))
+    const metrics = await architectureMetrics(store, { sourceDir: 'v/src', files: tree(overBudgetTree()), lagSamples: [], now: at(NOW) })
+    // 16 one-line files read against a 10-line period would look like growth, but the scan was cut at the byte cap.
+    expect(metrics['arch.sourceLines']).toBe(16)
+    expect(store.get<{ growthStreak: number }>(KV.maintenance.architecture)!.growthStreak).toBe(2)
+  })
+
+  it('rescans a snapshot whose at does not parse instead of reusing it forever', async () => {
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: 'not-a-date', maxModuleLines: 400, growthStreak: 2 }))
+    const files = tree({ 'v/src/a.ts': moduleOf(120) })
+    const metrics = await architectureMetrics(store, { sourceDir: 'v/src', files, lagSamples: [], now: at(NOW) })
+    expect(files.reads).toEqual(['v/src/a.ts'])
+    expect(metrics['arch.maxModuleLines']).toBe(120)
+    expect(store.get<{ at: string }>(KV.maintenance.architecture)!.at).toBe(NOW)
+    // With no source to rescan from, a corrupt at yields no age, no freshness and an explicit stale reading.
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: 'not-a-date' }))
+    const alone = await architectureMetrics(store, { lagSamples: [], now: at(NOW) })
+    expect(alone['arch.snapshotAgeHours']).toBeUndefined()
+    expect(alone['arch.snapshotFresh']).toBeUndefined()
+    expect(alone['arch.snapshotStale']).toBe(1)
+  })
+
+  it('writes the age and the stale flag of a stale snapshot but never its freshness', async () => {
+    // A stored snapshot with no source directory to rescan from: the week is not re-read, the old reading is judged.
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: new Date(Date.parse(NOW) - 9 * DAY).toISOString(), maxModuleLines: 100 }))
+    const metrics = await architectureMetrics(store, { lagSamples: [], now: at(NOW) })
+    expect(metrics['arch.snapshotAgeHours']).toBe(216)
+    expect(metrics['arch.snapshotStale']).toBe(1)
+    expect(metrics['arch.snapshotFresh']).toBeUndefined()
+  })
+
+  it('encodes freshness and staleness exclusively at the stale line', async () => {
+    // Exactly at the line is still fresh (the rule uses the same `<=`); one millisecond past it is stale.
+    const edge = new Date(Date.parse(NOW) - ARCH_SNAPSHOT_STALE_MS).toISOString()
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: edge }))
+    const fresh = await architectureMetrics(store, { lagSamples: [], now: at(NOW) })
+    expect(fresh['arch.snapshotFresh']).toBe(1)
+    expect(fresh['arch.snapshotStale']).toBeUndefined()
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: new Date(Date.parse(edge) - 1).toISOString() }))
+    const stale = await architectureMetrics(store, { lagSamples: [], now: at(NOW) })
+    expect(stale['arch.snapshotStale']).toBe(1)
+    expect(stale['arch.snapshotFresh']).toBeUndefined()
+  })
+
+  it('writes no arch metric when there is no source and no reading', async () => {
+    expect(await architectureMetrics(store, { lagSamples: [], now: at(NOW) })).toEqual({})
+    expect(store.get(KV.maintenance.architecture)).toBeUndefined()
+  })
+
+  it('adds the live readings only when their sources are given', async () => {
+    const withSources = await architectureMetrics(store, { threads: [thread(['t1'])], roundMs: 90_000, lagSamples: [5, 10, 80], now: at(NOW) })
+    expect(withSources).toMatchObject({ 'arch.idlePolledThreads': 1, 'arch.maintenanceRoundMs': 90_000, 'arch.eventLoopLagP90Ms': 80 })
+    expect(await architectureMetrics(store, { lagSamples: [], now: at(NOW) })).toEqual({})
+  })
+
+  it('forces a fresh snapshot on demand inside the week, keeping the growth-streak rule', async () => {
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: NOW, maxModuleLines: 10, sourceLines: 10, sourceFiles: 1 }))
+    const files = tree({ 'v/src/a.ts': moduleOf(120) })
+    const next = await refreshArchitecture(store, { sourceDir: 'v/src', files, now: plusDays(1) })
+    expect(files.reads).toEqual(['v/src/a.ts'])
+    expect(next).toMatchObject({ at: plusDays(1).toISOString(), sourceFiles: 1, sourceLines: 120, maxModuleLines: 120, growthStreak: 1 })
+    expect(store.get(KV.maintenance.architecture)).toEqual(next)
+    // 没有可扫的目录：不重扫、不写 KV。
+    expect(await refreshArchitecture(store, { now: plusDays(2) })).toBeUndefined()
+    expect(store.get<{ at: string }>(KV.maintenance.architecture)!.at).toBe(plusDays(1).toISOString())
+  })
+
+  it('reads a module line count synchronously: the roots resolve a relative path, 0 when gone, no reading past the file cap', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-arch-live-'))
+    try {
+      mkdirSync(join(root, 'src'), { recursive: true })
+      const shipped = join(root, 'src', 'live-probe.ts')
+      writeFileSync(shipped, moduleOf(42))
+      expect(liveModuleLines(shipped)).toBe(42)
+      // 相对路径（旧快照可能存的形态）按扫描的根解析。
+      expect(liveModuleLines('src/live-probe.ts', [root])).toBe(42)
+      // 文件不在了是 0 行：对「是否仍越线」是明确的否，不是没有读数。
+      expect(liveModuleLines(join(root, 'src', 'gone.ts'))).toBe(0)
+      // 超过单文件上限不整读：没有读数，交给调用方保守处理。
+      writeFileSync(join(root, 'src', 'huge.ts'), 'x'.repeat(ARCH_SCAN_MAX_FILE_BYTES + 1))
+      expect(liveModuleLines(join(root, 'src', 'huge.ts'))).toBeUndefined()
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('stops at the file and byte caps instead of reading an unbounded tree', async () => {
+    const many: Record<string, string> = {}
+    for (let index = 0; index < ARCH_SCAN_MAX_FILES + 5; index++) many[`v/src/f${index}.ts`] = 'export const x = 1'
+    const capped = await scanArchitecture({ sourceDir: 'v/src' }, tree(many))
+    expect(capped!.files).toBe(ARCH_SCAN_MAX_FILES)
+    expect(capped!.truncated).toBe(true)
+    // One oversized file is skipped (and the snapshot says the scan was cut), never read whole.
+    const huge = tree({ 'v/src/huge.ts': 'x'.repeat(ARCH_SCAN_MAX_FILE_BYTES + 1), 'v/src/ok.ts': moduleOf(3) })
+    const scan = await scanArchitecture({ sourceDir: 'v/src' }, huge)
+    expect(scan!.files).toBe(1)
+    expect(scan!.truncated).toBe(true)
+    expect(huge.reads).toEqual(['v/src/ok.ts'])
+  })
+
+  it('stops at the total byte cap and reads nothing past it', async () => {
+    const files = tree(overBudgetTree())
+    const scan = await scanArchitecture({ sourceDir: 'v/src' }, files)
+    // 16 files of exactly the per-file cap fill the total cap; the 17th is not even sized or read.
+    expect(scan!.files).toBe(16)
+    expect(scan!.truncated).toBe(true)
+    expect(files.reads.length).toBe(16)
+  })
+
+  it('caps each root on its own: a full root never squeezes another to 0', async () => {
+    const many: Record<string, string> = {}
+    for (let index = 0; index < ARCH_SCAN_MAX_FILES + 5; index++) many[`v/one/src/f${index}.ts`] = 'export const x = 1'
+    many['v/two/kept.ts'] = moduleOf(5)
+    const scan = await scanArchitecture({ sourceDir: 'v/one/src', pluginDir: 'v/two' }, tree(many))
+    expect(scan!.files).toBe(ARCH_SCAN_MAX_FILES + 1)
+  })
+
+  it('never counts the deployment repository outside its source root as plugin code', async () => {
+    // The installed profile mounts the deployment itself as an @local package, so the plugin walk reaches the
+    // repository root: its tests must not enter the plugin half of the totals (the source root already covers src).
+    const content: Record<string, string> = {
+      'v/shared/src/a.ts': moduleOf(10),
+      'v/shared/tests/big.spec.ts': moduleOf(1200),
+      'v/profile/node_modules/@local/p/index.ts': moduleOf(5),
+    }
+    const list = async (dir: string): Promise<string[]> => dir === 'v/profile'
+      ? ['v/shared/src/a.ts', 'v/shared/tests/big.spec.ts', 'v/profile/node_modules/@local/p/index.ts']
+      : Object.keys(content).filter(path => path.startsWith(`${dir}/`))
+    const files: ArchFileAccess = { list, read: async path => content[path],
+      size: async path => content[path] === undefined ? 0 : Buffer.byteLength(content[path]!) }
+    const scan = await scanArchitecture({ sourceDir: 'v/shared/src', pluginDir: 'v/profile' }, files)
+    expect(scan).toMatchObject({ files: 2, maxModuleLines: 10, largeModules: 0 })
+    expect(scan!.lines).toBe(15)
+    // With no source root there is no deployment root to keep out: the mounted repository is all there is to read.
+    const alone = await scanArchitecture({ pluginDir: 'v/profile' }, files)
+    expect(alone).toMatchObject({ files: 3, maxModuleLines: 1200, largeModules: 1 })
+  })
+
+  it('reads past one unreadable file and reports it instead of failing the scan', async () => {
+    const scan = await scanArchitecture({ sourceDir: 'v/src' }, deniedTree({ 'v/src/denied.ts': moduleOf(3), 'v/src/ok.ts': moduleOf(5) }))
+    expect(scan!.files).toBe(1)
+    expect(scan!.unreadable).toBe(1)
+    expect(scan!.truncated).toBe(true)
+  })
+
+  it('lists only first-party source on the real machine: own files and @local packages, never the store or nested dependencies', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-arch-list-'))
+    const bundle = mkdtempSync(join(tmpdir(), 'dsh-arch-bundle-'))
+    const slash = (path: string): string => path.replace(/\\/g, '/')
+    try {
+      mkdirSync(join(root, 'src'), { recursive: true })
+      writeFileSync(join(root, 'src', 'own.ts'), 'export const a = 1')
+      writeFileSync(join(bundle, 'index.ts'), 'export const b = 2')
+      const local = join(root, 'node_modules', '@local')
+      mkdirSync(local, { recursive: true })
+      const link = process.platform === 'win32' ? 'junction' : 'dir'
+      // Two names for the same bundle: followed by its real path, the second one is not counted again.
+      symlinkSync(bundle, join(local, 'linked-a'), link)
+      symlinkSync(bundle, join(local, 'linked-b'), link)
+      mkdirSync(join(root, 'node_modules', '.pnpm', 'pkg'), { recursive: true })
+      writeFileSync(join(root, 'node_modules', '.pnpm', 'pkg', 'index.ts'), 'export const d = 4')
+      mkdirSync(join(root, 'node_modules', 'third-party'), { recursive: true })
+      writeFileSync(join(root, 'node_modules', 'third-party', 'index.ts'), 'export const e = 5')
+      mkdirSync(join(root, 'node_modules', '@local', 'linked-a', 'node_modules', 'dep'), { recursive: true })
+      writeFileSync(join(root, 'node_modules', '@local', 'linked-a', 'node_modules', 'dep', 'index.ts'), 'export const f = 6')
+      const listed = (await listSourceFiles(root)).map(slash).sort()
+      expect(listed).toEqual([slash(join(bundle, 'index.ts')), slash(join(root, 'src', 'own.ts'))].sort())
+      // The listing is bounded too: it stops at the requested number of files.
+      expect((await listSourceFiles(root, 1)).length).toBe(1)
+    } finally { rmSync(root, { recursive: true, force: true }); rmSync(bundle, { recursive: true, force: true }) }
+  })
+
+  it('scans a package at its src when it ships lib or dist too, and still scans a lib-only package', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-arch-prefer-src-'))
+    const slash = (path: string): string => path.replace(/\\/g, '/')
+    try {
+      // A package that keeps source and build output together: the generated copies are never listed.
+      for (const output of ['lib', 'dist']) {
+        mkdirSync(join(root, `with-${output}`, 'src'), { recursive: true })
+        mkdirSync(join(root, `with-${output}`, output), { recursive: true })
+        writeFileSync(join(root, `with-${output}`, 'src', 'own.ts'), 'export const a = 1')
+        writeFileSync(join(root, `with-${output}`, output, 'own.js'), 'export const a = 1')
+      }
+      // An installed plugin publishes build output only: lib is its code, so it is still listed.
+      mkdirSync(join(root, 'lib-only', 'lib'), { recursive: true })
+      writeFileSync(join(root, 'lib-only', 'lib', 'index.js'), 'export const b = 2')
+      const listed = (await listSourceFiles(root)).map(slash).sort()
+      expect(listed).toEqual([
+        slash(join(root, 'lib-only', 'lib', 'index.js')),
+        slash(join(root, 'with-dist', 'src', 'own.ts')),
+        slash(join(root, 'with-lib', 'src', 'own.ts')),
+      ].sort())
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+describe('dimension 7 telemetry', () => {
+  it('defines every arch metric once in METRICS, under dimension 7', () => {
+    const arch = Object.entries(METRICS).filter(([key]) => key.startsWith('arch.'))
+    expect(arch.map(([key]) => key).sort()).toEqual(['arch.duplicateGroups', 'arch.eventLoopLagP90Ms', 'arch.growthStreak',
+      'arch.idlePolledThreads', 'arch.largeModules', 'arch.maintenanceRoundMs', 'arch.maxModuleLines', 'arch.snapshotAgeHours',
+      'arch.snapshotFresh', 'arch.snapshotStale', 'arch.sourceFiles', 'arch.sourceLines', 'arch.unreadableFiles'].sort())
+    for (const [, spec] of arch) expect('dimension' in spec ? spec.dimension : undefined).toBe(7)
+  })
+
+  it('merges the arch readings into the day row through TelemetryOptions.arch', async () => {
+    const row = await dailyMetrics(store, at(NOW), { tickets: [], arch: { sourceDir: 'v/src', files: tree({ 'v/src/a.ts': moduleOf(1200) }),
+      lagSamples: [], now: at(NOW) } })
+    expect(row.metrics['arch.maxModuleLines']).toBe(1200)
+    expect(row.metrics['arch.largeModules']).toBe(1)
+    // No source: the keys stay absent, never 0.
+    const empty = await dailyMetrics(store, at(NOW), { tickets: [] })
+    expect(empty.metrics['arch.maxModuleLines']).toBeUndefined()
+    expect(empty.metrics['arch.sourceFiles']).toBeUndefined()
+  })
+
+  it('keeps the rest of the day row when the architecture scan fails', async () => {
+    const denied: ArchFileAccess = { read: async () => 'x', list: async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) }, size: async () => 1 }
+    const size = { chars: 1, bytes: 2 }
+    const row = await dailyMetrics(store, at(NOW), { tickets: [],
+      tax: () => ({ orchestrator: { chars: 5, bytes: 9, skills: size, tools: size, prompts: size },
+        worker: { ...size, skills: size, tools: size, prompts: size }, review: { ...size, skills: size, tools: size, prompts: size } }),
+      arch: { sourceDir: 'v/src', files: denied, lagSamples: [], now: at(NOW) } })
+    expect(row.metrics['tax.orchestratorChars']).toBe(5)
+    expect(Object.keys(row.metrics).filter(key => key.startsWith('arch.'))).toEqual([])
+    // The same failure through architectureMetrics: no throw, no snapshot written.
+    expect(await architectureMetrics(store, { sourceDir: 'v/src', files: denied, lagSamples: [], now: at(NOW) })).toEqual({})
+    expect(store.get(KV.maintenance.architecture)).toBeUndefined()
+  })
+
+  it('stores the count of unreadable files so the lower bound is visible', async () => {
+    const metrics = await architectureMetrics(store, { sourceDir: 'v/src', files: deniedTree({ 'v/src/denied.ts': moduleOf(3), 'v/src/ok.ts': moduleOf(5) }),
+      lagSamples: [], now: at(NOW) })
+    expect(metrics['arch.unreadableFiles']).toBe(1)
+  })
+
+  it('projects all seven dimensions, the seventh carrying the arch metrics', () => {
+    const views = dimensionViews({ 'arch.maxModuleLines': 1900, 'arch.eventLoopLagP90Ms': 120 }, {})
+    expect(views.map(view => view.dimension)).toEqual([1, 2, 3, 4, 5, 6, 7])
+    const seven = views.find(view => view.dimension === 7)!
+    expect(seven.metrics.find(metric => metric.key === 'arch.maxModuleLines')).toMatchObject({ window7: 1900, direction: 'lower' })
+    expect(seven.readings).toBe(2)
+  })
+})
+
+describe('arch.optimize rule', () => {
+  it('proposes nothing below every line', () => {
+    expect(runRule('arch.optimize', context({ architecture: calmSnapshot(), days: [calmDay()] }))).toEqual([])
+  })
+
+  it('keeps the heaviest one or two paths, each with hard baselines, a real target and a weekly fingerprint', () => {
+    const paths = runRule('arch.optimize', context({ architecture: snapshot(), days: [hotDay()] }))
+    expect(paths.length).toBeGreaterThanOrEqual(1)
+    expect(paths.length).toBeLessThanOrEqual(ARCH_MAX_PATHS)
+    const week = weekStamp(at(NOW))
+    for (const path of paths) {
+      expect(path.fingerprint.startsWith(`arch:optimize:${week}:`)).toBe(true)
+      expect(path.target.startsWith('src/')).toBe(true)
+      expect(Object.keys(path.baselineMetrics).length).toBeGreaterThan(0)
+      expect(path.expectedDelta.length).toBeGreaterThan(0)
+      expect(path.risk).toMatch(/low|medium|high/)
+    }
+    // The heaviest of the hot readings (lag 120ms against 50ms) is first; the cap keeps only the heaviest two.
+    expect(paths[0]!.fingerprint).toContain('event-loop-lag')
+    // A code refactor is a medium-risk landing by the existing grading, and the rule keeps that grade instead of
+    // downgrading it to low (README.md:45: riskOfPath only ever grades up, never down).
+    expect(paths[0]!.risk).toBe('medium')
+  })
+
+  it('reads the file half from the snapshot, never from an older window day', () => {
+    // The counterexample: a window day claims growth 3 while the current snapshot says 0.
+    const older = day('2026-12-20', { 'arch.growthStreak': 3 })
+    expect(runRule('arch.optimize', context({ architecture: calmSnapshot(), days: [older] }))).toEqual([])
+    // And a live gauge is read from the newest row only: an older reading never stands in for a measured 0.
+    const stale = day('2026-12-21', { 'arch.eventLoopLagP90Ms': 120 })
+    const today = day('2026-12-23', {})
+    expect(runRule('arch.optimize', context({ architecture: calmSnapshot(), days: [stale, today] }))).toEqual([])
+    // The newest row's own reading still counts.
+    expect(runRule('arch.optimize', context({ architecture: calmSnapshot(), days: [day('2026-12-23', { 'arch.eventLoopLagP90Ms': 120 })] }))).toHaveLength(1)
+  })
+
+  it('judges staleness on exact milliseconds, not on the rounded hour metric', () => {
+    const freshEdge = new Date(Date.parse(NOW) - (8 * DAY - 1)).toISOString()
+    const staleEdge = new Date(Date.parse(NOW) - (8 * DAY + 1)).toISOString()
+    expect(runRule('arch.optimize', context({ architecture: snapshot({ at: freshEdge }), days: [hotDay()] })).length).toBeGreaterThan(0)
+    expect(runRule('arch.optimize', context({ architecture: snapshot({ at: staleEdge }), days: [hotDay()] }))).toEqual([])
+    // The hour metric rounds both to 192, which is why the table must not judge on it.
+    expect(Math.round((8 * DAY + 1) / 3_600_000)).toBe(192)
+  })
+
+  it('evaluates a stale snapshot not at all, and stamps a new week as a new fingerprint', () => {
+    const stale = new Date(Date.parse(NOW) - 9 * DAY).toISOString()
+    expect(runRule('arch.optimize', context({ architecture: snapshot({ at: stale }), days: [hotDay()] }))).toEqual([])
+    const thisWeek = runRule('arch.optimize', context({ architecture: snapshot(), days: [hotDay()] }))
+    const nextWeek = runRule('arch.optimize', context({ architecture: snapshot({ at: new Date(Date.parse(NOW) + 7 * DAY).toISOString() }), days: [hotDay()] }))
+    expect(thisWeek[0]!.fingerprint).not.toBe(nextWeek[0]!.fingerprint)
+  })
+
+  it('grades arch proposals as a long verification and keeps the dimension state honest', () => {
+    expect(verifyClassOf(['arch.maxModuleLines'], 'arch:optimize:2026-W52:module-lines')).toBe('long')
+    expect(dimensionStateOf('arch:optimize:2026-W52:module-lines', { 'arch.snapshotFresh': 1, 'arch.maxModuleLines': 1900 })).toBe('live')
+    expect(dimensionStateOf('arch:optimize:2026-W52:module-lines', { 'arch.snapshotFresh': 1, 'arch.maxModuleLines': 10 })).toBe('green')
+    // No fresh snapshot reading is unknown, never green.
+    expect(dimensionStateOf('arch:optimize:2026-W52:module-lines', { 'arch.maxModuleLines': 1900 })).toBeUndefined()
+  })
+
+  it('clears a fresh reading the newest day row still carries once the snapshot is stale', () => {
+    const rsi = new Rsi({ store, relay: () => {}, now: () => at(NOW) })
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: new Date(Date.parse(NOW) - 9 * DAY).toISOString(), maxModuleLines: 10 }))
+    store.maintenance.metrics.save(day('2026-12-23', { 'arch.snapshotFresh': 1, 'arch.maxModuleLines': 10 }))
+    // The row's fresh=1 predates the snapshot aging out: the dimension reads unknown (kept live), never a green
+    // that would mark the proposal obsolete.
+    expect(rsi.isStillLive({ fingerprint: 'arch:optimize:2026-W52:module-lines', suggestedPath: 'src/a.ts' })).toEqual({ state: 'live' })
+  })
+
+  it('judges the dimension by the same lines the rule uses', () => {
+    const lines: [string, number][] = [['arch.maxModuleLines', ARCH_MAX_MODULE_LINES], ['arch.largeModules', ARCH_LARGE_MODULES],
+      ['arch.duplicateGroups', ARCH_DUPLICATE_GROUPS], ['arch.eventLoopLagP90Ms', ARCH_EVENT_LOOP_LAG_P90_MS],
+      ['arch.maintenanceRoundMs', ARCH_ROUND_MS], ['arch.idlePolledThreads', ARCH_IDLE_POLLED_THREADS], ['arch.growthStreak', ARCH_GROWTH_STREAK]]
+    for (const [metric, line] of lines) {
+      expect(dimensionStateOf('arch:optimize:2026-W52:test', { 'arch.snapshotFresh': 1, [metric]: line })).toBe('live')
+      expect(dimensionStateOf('arch:optimize:2026-W52:test', { 'arch.snapshotFresh': 1, [metric]: line - 1 })).toBe('green')
+    }
+  })
+
+  it('stamps the ISO week across a year boundary', () => {
+    // 2025-12-29 is the Monday of ISO week 2026-W01.
+    expect(weekStamp(new Date('2025-12-29T00:00:00.000Z'))).toBe('2026-W01')
+    expect(weekStamp(new Date('2026-01-04T00:00:00.000Z'))).toBe('2026-W01')
+    expect(weekStamp(new Date('2026-01-05T00:00:00.000Z'))).toBe('2026-W02')
+  })
+
+  it('is one of the registered rules', () => {
+    expect(RSI_RULES.some(rule => rule.id === 'arch.optimize')).toBe(true)
+    expect(ARCH_LARGE_MODULE_LINES).toBeLessThan(ARCH_MAX_MODULE_LINES)
+  })
+})
+
+describe('arch wiring through the maintenance service', () => {
+  const viewHost = (): ViewHost => ({ store, sources: { kind: () => undefined },
+    links: () => () => ({ url: '', label: { zh: '', en: '' } }) }) as unknown as ViewHost
+  const hostOf = (extra: Partial<MaintenanceHost> = {}): MaintenanceHost => ({ store, machine: { stateDir: directory },
+    settings: () => store.settings(), engine: { note: () => { throw new Error('no repair in this test') } },
+    sessions: { relay: () => {}, executorSessions: () => [], liveSessions: () => undefined }, views: viewHost,
+    now: () => at(NOW), closing: () => false, probes: [], ...extra })
+
+  it('records arch metrics when the host has a source directory and a file seam', async () => {
+    const files = tree({ 'C:/shared/src/a.ts': moduleOf(1200) })
+    await new Maintenance(hostOf({ sharedDir: 'C:/shared', files })).inspect({ autoRepair: false })
+    const metrics = store.maintenance.metrics.list()[0]!.metrics
+    expect(metrics['arch.maxModuleLines']).toBe(1200)
+    expect(metrics['arch.sourceFiles']).toBe(1)
+    expect(files.reads).toEqual(['C:/shared/src/a.ts'])
+  })
+
+  it('records no arch metric when the host has nothing to read', async () => {
+    await new Maintenance(hostOf()).inspect({ autoRepair: false })
+    const metrics = store.maintenance.metrics.list()[0]!.metrics
+    expect(Object.keys(metrics).filter(key => key.startsWith('arch.'))).toEqual([])
+  })
+
+  it('re-scans a suspect snapshot through the service and re-points the arch path', async () => {
+    const OLD = 'C:/shared/src/old.ts'
+    const NEXT = 'C:/shared/src/next.ts'
+    const content: Record<string, string> = { [OLD]: moduleOf(800), [NEXT]: moduleOf(1600) }
+    const files = tree(content)
+    const fileLines = (path: string): number | undefined => content[path] === undefined ? 0 : content[path]!.split('\n').length
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: NOW, maxModuleLines: 2000, largestModule: OLD, largeModules: 3 }))
+    store.maintenance.sheets.add({ sheetId: 'insp-20261223-1200', seq: 1, startedAt: NOW, finishedAt: NOW, durationMs: 1, trigger: 'scheduled',
+      health: 'ok', status: 'completed', archivedAt: NOW, stallCheck: { scanned: 0, holds: 0, stuck: 0, woken: [], repairs: [], unresolved: [] },
+      findings: [], optimizationPaths: [{ fingerprint: `arch:optimize:${weekStamp(at(NOW))}:module-lines`, area: 'arch', symptom: 's',
+        evidence: 'e', suggestedPath: OLD, severity: 'warn', snapshotAt: NOW } as MaintenanceOptimizationPath], rsiBatchId: null, errors: [] })
+    await new Maintenance(hostOf({ sharedDir: 'C:/shared', files, fileLines })).evaluate()
+    expect(store.get<{ at: string; maxModuleLines: number; largestModule?: string }>(KV.maintenance.architecture))
+      .toMatchObject({ maxModuleLines: 1600, largestModule: NEXT })
+    // 评估单也不再点名已拆完的旧文件，而是新快照的最大模块。
+    const assessment = store.maintenance.rsiBatches.list()[0]!
+    expect(assessment.paths.map(path => path.suggestedPath)).not.toContain(OLD)
+    expect(assessment.paths.map(path => path.suggestedPath)).toContain(NEXT)
+  })
+})

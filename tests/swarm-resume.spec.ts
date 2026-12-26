@@ -1,0 +1,281 @@
+/**
+ * 蜂群模式热重载后的续接（工单 8eb43949）：review 的待办标记（执行体的完成通知、人的回答）与被打断的轮次都要跨过一次
+ * 插件重载。这里量的是 resume() 对每张在办单的续接判据，以及它刻意不做什么：不唤醒已 hold、在等人的工单，不停仍在跑的
+ * 执行体，也不重复派工。
+ */
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { KV } from '../src/kv.ts'
+
+let h: Host
+beforeEach(async () => { h = await startRuntime() })
+afterEach(async () => { await h.stop() })
+
+/** Flip the executor's swarm switch the way the panel writes it. */
+const swarm = (on: boolean) => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, swarm: on } })
+}
+const reviewOf = (ticketId: string) => `review-${ticketId}`
+/** The continuation messages a ticket's review layer got after the reload, one per message id: re-waking a parked relay re-delivers the same id. */
+const resumed = (ticketId: string) => {
+  const seen = new Set<string>()
+  return h.deliveries.mock.calls.map(([call]) => call)
+    .filter(call => call.sessionId === reviewOf(ticketId) && call.text.includes('续接') && !seen.has(call.id) && seen.add(call.id))
+}
+/** DSH's host reports an executor settled: the notice reaches the review Session as a user message. */
+const settled = (ticketId: string, id = `settled-${ticketId}`) => {
+  h.ctx.emit('session/event', { id: reviewOf(ticketId) } as never, { type: 'user/message', data: { id, role: 'user',
+    content: [{ type: 'text', text: 'Subagent store-drill-exec settled' }], source: { kind: 'subagent-settled', form: 'notice' } } } as never)
+}
+/** The Session's history ends with a turn that ended in `kind`, as the reload's abort or a model failure leaves it in the durable log. */
+const turnEnded = (sessionId: string, kind: 'aborted' | 'completed' | 'error') => {
+  h.persisted.set(sessionId, [...h.persisted.get(sessionId) ?? [], { type: 'turn/end', data: { turn: 1, reason: { kind } } }])
+}
+/** The review turn is over without DSH announcing it: the state a reload finds on its first apply. */
+const quiet = (sessionId: string) => { h.agents.get(sessionId)!.status = 'idle' }
+
+it('wakes a swarm review after a reload for the executor completion notice it never judged', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  settled(one.ticket.id)
+  // 通知到了、结论还没有：这一步欠在 Store 里，重载不丢。
+  expect(h.runtime.store.get(KV.executor.review(one.ticket.id))).toMatchObject({ settled: expect.any(String) })
+  quiet(reviewOf(one.ticket.id))
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await vi.waitFor(() => expect(resumed(one.ticket.id)).toHaveLength(1))
+  // 续接消息要它先核对执行体，不重复派工。
+  expect(resumed(one.ticket.id)[0]!.text).toContain('list_agents')
+})
+
+it('wakes a swarm review after a reload for a person\'s answer it never turned into a step', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  h.runtime.engine.attention(one.ticket.id, '要不要也改桌面端？')
+  const answer = feishu('2', '要')
+  h.runtime.receive(answer)
+  await h.runtime.idle()
+  h.runtime.engine.attach(one.ticket.id, answer.id)
+  await h.runtime.idle()
+  expect(h.runtime.store.get(KV.executor.review(one.ticket.id))).toMatchObject({ answer: expect.any(String) })
+  quiet(reviewOf(one.ticket.id))
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await vi.waitFor(() => expect(resumed(one.ticket.id)).toHaveLength(1))
+})
+
+it('leaves a held or person-waiting review alone after a reload', async () => {
+  swarm(true)
+  const held = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  // 2026-12-20：hold 只有 orchestrator 能落，review 侧调用一律拒收。
+  await h.runTool(h.runtime.masterId, 'orchestrator_authorize', { ticket_id: held.ticket.id, instruction: '等已订阅的外部触发', hold: true })
+  await h.runtime.idle()
+  const waiting = await h.acceptedTicket(feishu('2', '@bot 修二'))
+  h.runtime.engine.attention(waiting.ticket.id, '要不要也改桌面端？')
+  await h.runtime.idle()
+  for (const one of [held, waiting]) {
+    quiet(reviewOf(one.ticket.id))
+    // 两条都被重载打断过：没有 hold / attention 的闸，它们会在续接里被唤醒。
+    turnEnded(reviewOf(one.ticket.id), 'aborted')
+  }
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(resumed(held.ticket.id)).toEqual([])
+  expect(resumed(waiting.ticket.id)).toEqual([])
+})
+
+it('leaves a running swarm review turn alone without stopping its live executors', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const review = reviewOf(one.ticket.id)
+  const child = h.subagents.spawn(review)
+  settled(one.ticket.id)
+  h.deliveries.mockClear()
+  // review 轮次还在跑：有后继的重载里它就是同一轮，不取消、也不重投续接。
+  h.runtime.executor.resume()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(h.agents.get(review)!.cancel).not.toHaveBeenCalled()
+  expect(resumed(one.ticket.id)).toEqual([])
+  // 执行体是真实工作：不重复派工，也不停它。
+  expect(h.subagents.live(child)).toBe(true)
+  expect(h.subagents.service.interrupt).not.toHaveBeenCalled()
+})
+
+it('wakes a swarm review whose turn a reload cut off, even when no notice was persisted', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  turnEnded(reviewOf(one.ticket.id), 'aborted')
+  quiet(reviewOf(one.ticket.id))
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await vi.waitFor(() => expect(resumed(one.ticket.id)).toHaveLength(1))
+})
+
+it('does not wake a swarm review whose turn ended as turns do', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  turnEnded(reviewOf(one.ticket.id), 'completed')
+  quiet(reviewOf(one.ticket.id))
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(resumed(one.ticket.id)).toEqual([])
+})
+
+it('continues a swarm review again when the continuation turn is cut off too', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const review = reviewOf(one.ticket.id)
+  turnEnded(review, 'aborted')
+  quiet(review)
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await vi.waitFor(() => expect(resumed(one.ticket.id)).toHaveLength(1))
+  // 第二次重载又把续接轮次打断：同一步必须换一个 message id 再投，否则投递层按 request id 去重，工单再也接不上。
+  turnEnded(review, 'aborted')
+  quiet(review)
+  h.runtime.executor.resume()
+  await vi.waitFor(() => expect(resumed(one.ticket.id)).toHaveLength(2))
+  const ids = resumed(one.ticket.id).map(call => call.id)
+  expect(new Set(ids).size).toBe(2)
+})
+
+it('leaves a review turn that is still running when the reload checks alone, before its abort reaches the history', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const review = reviewOf(one.ticket.id)
+  await h.runTool(review, 'orchestrator_authorize', { ticket_id: one.ticket.id, instruction: 'Handle the ticket as its mandate says.' })
+  // 重载到来时这一轮还在跑：有后继的重载不打断它，历史末尾也没有 aborted 尾巴可续。
+  expect(h.agents.get(review)!.status).toBe('running')
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(resumed(one.ticket.id)).toEqual([])
+  expect(h.agents.get(review)!.cancel).not.toHaveBeenCalled()
+})
+
+it('wakes an idle review whose inbox still holds a relay that never got its turn', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const reviewId = reviewOf(one.ticket.id)
+  const review = h.agents.get(reviewId)!
+  h.agents.get(reviewId)!.status = 'idle'
+  // 轮次被中止后留在收件箱里的一条 relay：唤醒丢了，谁也没再碰它。
+  const parked = { id: 'dsh-superagent:parked-relay', role: 'user', content: [{ type: 'text', text: '停在收件箱里的续接' }],
+    source: { kind: 'dsh-superagent', form: 'relay' } }
+  review.inbox.nextTurn.push(parked as never)
+  h.deliveries.mockClear()
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  expect(h.deliveries.mock.calls.some(([call]) => call.id === parked.id)).toBe(true)
+  expect(review.status).toBe('running')
+})
+
+it('reopens a closed ticket into the swarm: the board stays, the instruction goes to review, and the scheduler runs again', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  // 正常收口：review 交预结案，orchestrator 正式关单。
+  await h.runTool(reviewOf(one.ticket.id), 'orchestrator_review_result', { ticket_id: one.ticket.id, passed: true })
+  await h.runTool(h.runtime.masterId, 'orchestrator_verify', { ticket_id: one.ticket.id, close: true })
+  await h.runtime.idle()
+  expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeDefined()
+  const events = () => h.runtime.store.get(KV.swarm.events(one.ticket.id)) ?? []
+  const before = events().length
+  h.deliveries.mockClear()
+  const instruction = '关单后发现漏跑回归，接着收尾。'
+  await h.runTool(h.runtime.masterId, 'orchestrator_authorize', { ticket_id: one.ticket.id, instruction, reopen_reason: 'leftover' })
+  await h.runtime.idle()
+  const reopened = h.runtime.store.tickets.get(one.ticket.id)!
+  expect(reopened.ended).toBeUndefined()
+  expect(reopened.reopen).toMatchObject({ count: 1, reason: 'leftover' })
+  // 看板事件流保留（只追加），调度器状态重新落盘，指令投进 review 而不是旧 worker 通道。
+  expect(events().length).toBeGreaterThanOrEqual(before)
+  expect(h.runtime.store.get(KV.swarm.scheduler(one.ticket.id))).toBeDefined()
+  await vi.waitFor(() => expect(h.deliveries.mock.calls.map(([call]) => call)
+    .some(call => call.sessionId === reviewOf(one.ticket.id) && call.text.includes(instruction))).toBe(true))
+  expect(h.deliveries.mock.calls.map(([call]) => call)
+    .some(call => call.sessionId === `worker-${one.ticket.id}` && call.text.includes(instruction))).toBe(false)
+})
+
+it('drops a completion notice that arrives after its ticket ended', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const review = reviewOf(one.ticket.id)
+  // 正常收口：review 交预结案，orchestrator 正式关单（同上一用例）；结束路径清掉 review 的待办标记。
+  await h.runTool(review, 'orchestrator_review_result', { ticket_id: one.ticket.id, passed: true })
+  await h.runTool(h.runtime.masterId, 'orchestrator_verify', { ticket_id: one.ticket.id, close: true })
+  await h.runtime.idle()
+  expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeDefined()
+  expect(h.runtime.store.get(KV.executor.review(one.ticket.id))).toBeUndefined()
+  const tick = vi.spyOn(h.runtime.executor, 'swarmTick')
+  // 执行体的完成通知迟到：这张工单不会再读这份欠步，标记不写、也不请一轮调度。
+  settled(one.ticket.id)
+  expect(h.runtime.store.get(KV.executor.review(one.ticket.id))).toBeUndefined()
+  expect(tick).not.toHaveBeenCalled()
+  // 已有标记同样不更新。
+  h.runtime.store.set(KV.executor.review(one.ticket.id), { settled: 'earlier' })
+  settled(one.ticket.id, 'settled-again')
+  expect(h.runtime.store.get(KV.executor.review(one.ticket.id))).toEqual({ settled: 'earlier' })
+})
+
+it('re-queues an Input stranded by a consumed delivery when the swarm reloads', async () => {
+  swarm(true)
+  const trigger = feishu('1', '@bot 修一')
+  h.runtime.receive(trigger)
+  await h.runtime.idle()
+  const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'Fix 1', worktree_name: 'stranded-note', acknowledgement: '收到，修复回归。', facts: '无事实断言（纯指令）' })
+  const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
+  await h.runtime.idle()
+  // 真实的滞留形态：投递 effect 已被消费（没有错误、没有 delivery 记录），Input 仍在 undelivered。
+  const stored = h.runtime.store.tickets.get(ticketId)!
+  const late = { id: 'input-stranded', kind: 'note' as const, text: '滞留的补充上下文', at: new Date().toISOString() }
+  h.runtime.store.tickets.save({ ...stored, inputs: [...stored.inputs, late], undelivered: [...stored.undelivered, late.id] })
+  quiet(reviewOf(ticketId))
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await vi.waitFor(() => expect(h.deliveries.mock.calls.map(([call]) => call)
+    .some(call => call.sessionId === reviewOf(ticketId) && call.text.includes('滞留的补充上下文'))).toBe(true))
+})
+
+
+it('gives the continuation a new request id after a turn that ended on a model failure', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const review = reviewOf(one.ticket.id)
+  settled(one.ticket.id)
+  quiet(review)
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await vi.waitFor(() => expect(resumed(one.ticket.id)).toHaveLength(1))
+  const first = resumed(one.ticket.id)[0]!.id
+  // 续接轮次以模型失败（429，配额耗尽）结束：落盘历史末尾是 error 而不是 aborted，aborted 轮数回落到 0。
+  turnEnded(review, 'error')
+  quiet(review)
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  // 改前：request id 仍按 aborted 轮数（0）拼出与第一次续接相同的 message id，被投递层按会话历史去重，
+  // 此后再重载也叫不醒 review（工单 3ad2c09d 静默 2.3h，10:27Z 的重载续接被吞）。
+  // 改后这一步的续接每次都自成一投：重载会投出第一条尚未投过的 id（同时收件箱里那条 parked 续接也被唤醒）。
+  await vi.waitFor(() => expect(resumed(one.ticket.id).some(call => call.id !== first)).toBe(true))
+})
+
+it('re-drives a review that owes a verdict and has been silent past the stall window, once per window', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const review = reviewOf(one.ticket.id)
+  settled(one.ticket.id)
+  quiet(review)
+  // 静默超过重叫窗口：updatedAt 往前挪，等价于 review 的最后一步之后再没人写过这张单。
+  const stored = h.runtime.store.tickets.get(one.ticket.id)!
+  h.runtime.store.tickets.save({ ...stored, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
+  h.deliveries.mockClear()
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  const woken = h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === review && call.text.includes('已静默'))
+  expect(woken).toHaveLength(1)
+  expect(woken[0]!.text).toContain('orchestrator_review_result')
+  // 每 30 秒一次的 tick 不会风暴：窗口内再 tick 一次不再重叫。
+  quiet(review)
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === review && call.text.includes('已静默'))).toHaveLength(1)
+})

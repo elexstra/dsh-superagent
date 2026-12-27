@@ -21,7 +21,7 @@ import { failureText, ToolFailure, type RegisterTool, type Tool } from '../tools
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'triggers' | 'atomic'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'triggers' | 'atomic' | 'delete'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'composeSections' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */

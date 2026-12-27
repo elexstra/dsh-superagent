@@ -45,6 +45,9 @@ it('re-drives a swarm review whose failed report sits on the latest pending Assi
   h.ctx.emit('agent/status', { agent, status: 'running' } as never)
   agent.status = 'idle'
   h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  // The dispatch above made the review active now; age its activity with the ticket so this is the silent window.
+  const executor = h.runtime.executor as unknown as { swarmActivity: { set(key: string, value: number): void } }
+  executor.swarmActivity.set(review, Date.now() - 20 * 60_000)
   const before = deliveries(review).length
   await (h.runtime.executor as unknown as { stallReview(ticket: Ticket): Promise<void> }).stallReview(stored)
   await vi.waitFor(() => expect(deliveries(review).length).toBeGreaterThan(before))

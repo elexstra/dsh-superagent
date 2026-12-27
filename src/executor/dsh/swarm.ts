@@ -403,6 +403,10 @@ export abstract class ExecutorSwarm extends ExecutorCore {
       if (latest?.state !== 'ended' || latest.endedReason !== 'decided') continue
       if (ticketStage(ticket).stage !== 'working') continue
       if (now - Date.parse(ticket.updatedAt) < QUEUE_IDLE_REDRIVE_MS) continue
+      // 同一静默窗口也从 review 自己的最近活动起算：刚结束一轮时由 reviewIdle 的 stamp 门槛当场处理，
+      // 这里不叠加一条 message id 不同的队列续接。
+      const lastActivity = this.swarmActivity.get(reviewSessionId(ticket.id))
+      if (lastActivity !== undefined && now - lastActivity < QUEUE_IDLE_REDRIVE_MS) continue
       if (this.host.effects.pending('launch', latest.id) || this.host.effects.pending('delivery', ticket.id)) continue
       if (this.settling.has(ticket.id)) continue
       const executors = this.host.sessions.executorSessions(ticket.id)

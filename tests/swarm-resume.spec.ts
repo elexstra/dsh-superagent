@@ -282,7 +282,9 @@ it('re-drives a review that owes a verdict and has been silent past the stall wi
   const review = reviewOf(one.ticket.id)
   settled(one.ticket.id)
   quiet(review)
-  // 静默超过重叫窗口：updatedAt 往前挪，等价于 review 的最后一步之后再没人写过这张单。
+  const executor = h.runtime.executor as unknown as { swarmActivity: { set(key: string, value: number): void } }
+  executor.swarmActivity.set(review, Date.now() - 20 * 60_000)
+  // 静默超过重叫窗口：updatedAt 与 review 的最后活动时间一起往前挪，等价于这一步之后再没有过活动。
   const stored = h.runtime.store.tickets.get(one.ticket.id)!
   h.runtime.store.tickets.save({ ...stored, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
   h.deliveries.mockClear()
@@ -296,12 +298,62 @@ it('re-drives a review that owes a verdict and has been silent past the stall wi
   expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === review && call.text.includes('已静默'))).toHaveLength(1)
 })
 
+it('does not add a stall re-drive to the stamp-gate bounce for the review turn that just ended', async function () {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const id = one.ticket.id
+  const review = reviewOf(id)
+  // An executor completion left a review step owed, while the ticket itself has not changed for a while.
+  settled(id)
+  const stored = h.runtime.store.tickets.get(id)!
+  h.runtime.store.tickets.save({ ...stored, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
+  h.deliveries.mockClear()
+  // The review's turn ends normally without a successful stamp tool: the stamp gate bounces it at once.
+  const agent = h.agents.get(review)!
+  agent.status = 'running'
+  h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+  agent.status = 'idle'
+  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  const sent = function () {
+    return h.deliveries.mock.calls.map(function (call) { return call[0] }).filter(function (call) { return call.sessionId === review })
+  }
+  await vi.waitFor(function () {
+    expect(sent().some(function (call) { return call.text.includes('Your turn ended without a successful') })).toBe(true)
+  })
+  await new Promise(function (resolve) { setTimeout(resolve, 25) })
+  // The stall re-driver must yield to that immediate gate bounce: one activation for this step, not two.
+  expect(sent().filter(function (call) { return call.text.includes('已静默') })).toHaveLength(0)
+  expect(sent().filter(function (call) { return call.text.includes('Your turn ended without a successful') })).toHaveLength(1)
+})
+
+it('does not queue a queue-health re-drive while the review has just been active', async function () {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const id = one.ticket.id
+  const review = reviewOf(id)
+  quiet(review)
+  const executor = h.runtime.executor as unknown as { swarmActivity: { set(key: string, value: number): void } }
+  executor.swarmActivity.set(review, Date.now())
+  const scheduler = h.runtime.store.get(KV.swarm.scheduler(id)) as SchedulerState | undefined
+  h.runtime.store.set(KV.swarm.scheduler(id), { ...scheduler ?? initialSchedulerState(), review: null })
+  const stored = h.runtime.store.tickets.get(id)!
+  h.runtime.store.tickets.save({ ...stored, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
+  h.deliveries.mockClear()
+  h.runtime.executor.reconcile()
+  await new Promise(function (resolve) { setTimeout(resolve, 25) })
+  const queueNotes = h.deliveries.mock.calls.map(function (call) { return call[0] })
+    .filter(function (call) { return call.sessionId === review && call.text.includes('【工单队列续接】') })
+  expect(queueNotes).toHaveLength(0)
+})
+
 it('re-drives a working swarm ticket that has no live session or queued input', async () => {
   swarm(true)
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const id = one.ticket.id
   const review = reviewOf(id)
   quiet(review)
+  const executor = h.runtime.executor as unknown as { swarmActivity: { set(key: string, value: number): void } }
+  executor.swarmActivity.set(review, Date.now() - 20 * 60_000)
   const scheduler = h.runtime.store.get(KV.swarm.scheduler(id)) as SchedulerState | undefined
   h.runtime.store.set(KV.swarm.scheduler(id), { ...scheduler ?? initialSchedulerState(), review: null })
   const stored = h.runtime.store.tickets.get(id)!

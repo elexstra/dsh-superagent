@@ -96,6 +96,10 @@ export abstract class ExecutorRounds extends ExecutorDelivery {
     const step = this.pendingReview(ticket)
     if (!step) return
     const now = Date.now()
+    // 对齐两路激活：review 自己刚有过活动（状态切换或工具调用）时，当场由 reviewIdle 的 stamp 门槛打回；
+    // 这里的 stall 续接只接真正静默超过窗口的工单，避免同一轮结束被两个不同 message id 各叫醒一次。
+    const lastActivity = this.swarmActivity.get(reviewId)
+    if (lastActivity !== undefined && now - lastActivity < REVIEW_STALL_REDRIVE_MS) return
     if (!(now - Date.parse(ticket.updatedAt) >= REVIEW_STALL_REDRIVE_MS)) return
     const last = resumeDeliveries(agent, ticket.id, this.stepOf(ticket), step).lastAt
     if (last !== undefined && now - last < REVIEW_STALL_REDRIVE_MS) return

@@ -68,6 +68,16 @@ export abstract class ExecutorCore {
   /** 各蜂群会话最近一次活动的时间，停滞判定读它，忙着的席位不会被误提醒。 */
   protected readonly swarmActivity = new Map<string, number>()
 
+  /** 静默续接互斥：stallReview 与 queueHealth 共用，一个窗口内只让一条通道叫醒 review。 */
+  protected readonly reviewWakes = new Map<string, number>()
+
+  protected claimReviewWake(ticketId: string, now: number, windowMs: number): boolean {
+    const last = this.reviewWakes.get(ticketId)
+    if (last !== undefined && now - last < windowMs) return false
+    this.reviewWakes.set(ticketId, now)
+    return true
+  }
+
   /** 看板变化通知的退订函数。 */
   protected disposeSwarm?: () => void
 

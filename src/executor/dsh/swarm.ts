@@ -424,6 +424,7 @@ export abstract class ExecutorSwarm extends ExecutorCore {
         continue
       }
       if (now - (scheduler.review?.at ?? 0) < QUEUE_IDLE_REDRIVE_MS) continue
+      if (!this.claimReviewWake(ticket.id, now, QUEUE_IDLE_REDRIVE_MS)) continue
       const requestId = key('queue-stall', ticket.id, this.stepOf(ticket))
       if (this.queueDrives.has(requestId)) continue
       this.queueDrives.add(requestId)
@@ -544,6 +545,7 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     this.blockedReviewResubmits.delete(ticketId)
     // The activity map is keyed by Session id; the ticket's own Sessions and its registered seats are all it can hold.
     for (const id of [workerSessionId(ticketId), reviewSessionId(ticketId), ...this.host.swarm.board(ticketId).state.seatOrder]) this.swarmActivity.delete(id)
+    this.reviewWakes.delete(ticketId)
     this.host.swarm.forget(ticketId)
   }
 
@@ -554,6 +556,7 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     for (const timer of this.blockedReviewTimers.values()) clearTimeout(timer)
     this.blockedReviewTimers.clear()
     this.blockedReviewResubmits.clear()
+    this.reviewWakes.clear()
     this.host.swarm.forgetAll()
   }
 

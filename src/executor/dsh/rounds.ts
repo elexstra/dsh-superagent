@@ -103,6 +103,7 @@ export abstract class ExecutorRounds extends ExecutorDelivery {
     if (!(now - Date.parse(ticket.updatedAt) >= REVIEW_STALL_REDRIVE_MS)) return
     const last = resumeDeliveries(agent, ticket.id, this.stepOf(ticket), step).lastAt
     if (last !== undefined && now - last < REVIEW_STALL_REDRIVE_MS) return
+    if (!this.claimReviewWake(ticket.id, now, REVIEW_STALL_REDRIVE_MS)) return
     await this.resumeReview(ticket, 'stall')
   }
 

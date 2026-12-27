@@ -10,7 +10,7 @@ Notable public changes to `dsh-superagent-general`.
 ## 2026-12-27
 - 修复：review 会话刚结束一轮就被两条不同的激活通知重复叫醒（`reviewIdle` 的 stamp 门槛打回 + `stallReview` / `queueHealth` 的静默续接；message id 不同，投递层无法去重）。
   - **判据**：review 自己的状态 / 工具活动已记在 `swarmActivity` 里，但两个静默入口只按 `ticket.updatedAt` 起算；轮次结束的同一瞬间两条路径都满足，实测相差 32ms 各插一条 user message，同一待办连续开两轮。
-  - **修法**：两个静默续接入口都从 `swarmActivity[reviewId]` 与 `ticket.updatedAt` 的较晚者起算窗口；刚结束的轮次由 `reviewIdle` 的 stamp 门槛当场打回，stall / queue 只接真正静默超过窗口的工单。`resumeReview` 的 `delivering` 互斥与消息 id 去重不变。
+  - **修法**：两个静默续接入口都从 `swarmActivity[reviewId]` 与 `ticket.updatedAt` 的较晚者起算窗口；刚结束的轮次由 `reviewIdle` 的 stamp 门槛当场打回，stall / queue 只接真正静默超过窗口的工单。两条静默入口另有按工单的 `reviewWakes` 认领：先到的通道叫醒后，同一窗口内另一条不再发（`stopSwarm` / dispose 清理）。`resumeReview` 的 `delivering` 互斥与消息 id 去重不变。
   - **测试**：`tests/swarm-resume.spec.ts` 增 2 条（刚结束的 review 轮次只收到 stamp 门槛一条、不收到 stall；`reconcile` 不因旧 `updatedAt` 追加 queue-health 续接）；`tests/self-heal-flow.spec.ts` 的 stall 回归把活动时间一并老化。
 - 修复：队列里仍标为「执行中」的蜂群工单，在 review 只回文字或用 `orchestrator_review_result(passed=false)` 写下不会投递的返工指令后永久静默；被驳回 / 要求改法的调度暂停也无法被后续新授权解除（本机多张工单静默 2–3 小时）。
   - **判据**：`DshExecutor.reconcile()` 原来只在非蜂群路径补回队列效果；蜂群的 `working` 工单在最新 Assignment 已 `endedReason=decided`、无 running/pending 输入、review 会话空闲时，`stallReview` 读不到欠步，30 秒 tick 又只会重问已用满 `reviewAttempts` 的复核请求。调度器 `paused` 在 `dropEscalation` 移出升级包后保留，而之后更新的 `Ticket.authorizedAt` 从未被读来解除它。

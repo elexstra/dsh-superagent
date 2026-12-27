@@ -166,6 +166,7 @@ export class DshExecutor extends ExecutorModel implements Executor {
     this.disposeSwarm = undefined
     this.stopSwarmAll()
     this.swarmActivity.clear()
+    this.reviewWakes.clear()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
   }

@@ -326,6 +326,30 @@ it('does not add a stall re-drive to the stamp-gate bounce for the review turn t
   expect(sent().filter(function (call) { return call.text.includes('Your turn ended without a successful') })).toHaveLength(1)
 })
 
+it('sends one wake when stallReview and queueHealth both see the same silent review', async function () {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const id = one.ticket.id
+  const review = reviewOf(id)
+  settled(id)
+  quiet(review)
+  const executor = h.runtime.executor as unknown as { swarmActivity: { set(key: string, value: number): void } }
+  executor.swarmActivity.set(review, Date.now() - 20 * 60_000)
+  const scheduler = h.runtime.store.get(KV.swarm.scheduler(id)) as SchedulerState | undefined
+  h.runtime.store.set(KV.swarm.scheduler(id), { ...scheduler ?? initialSchedulerState(), review: null })
+  const stored = h.runtime.store.tickets.get(id)!
+  h.runtime.store.tickets.save({ ...stored, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
+  h.deliveries.mockClear()
+  h.runtime.executor.reconcile()
+  await h.runtime.executor.swarmTick(id)
+  await new Promise(function (resolve) { setTimeout(resolve, 50) })
+  const msgs = h.deliveries.mock.calls.map(function (call) { return call[0] }).filter(function (call) {
+    return call.sessionId === review && (call.text.includes('【工单队列续接】') || call.text.includes('已静默'))
+  })
+  expect(msgs).toHaveLength(1)
+  expect(msgs[0]!.text).toContain('【工单队列续接】')
+})
+
 it('does not queue a queue-health re-drive while the review has just been active', async function () {
   swarm(true)
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

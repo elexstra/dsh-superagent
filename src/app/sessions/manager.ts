@@ -170,7 +170,7 @@ export class Sessions {
     if (cwd && createDirectory) await mkdir(cwd, { recursive: true })
     // A resumed ticket's first wake reaches this before anything else runs: put back what `archiveTicket` took away,
     // or the archive gate refuses the wake and the ticket's worker never starts.
-    await this.restore(id, cwd)
+    const restoredBySystem = await this.restore(id, cwd)
     try {
       // 只在**新建** Workspace 时置顶：`create` 对已有记录不改顺序，review/master/state 目录的注册不应被 ensure 顶掉
       // （2026-12-06 复核）。锚点 = 首个非自己的注册；`insertBefore` 插到它之前。
@@ -211,11 +211,12 @@ export class Sessions {
       await this.name(result.agent, title, created)
       // 工单可能在 ensure 期间结束。迟到的 ensure 不能把它的 Session 留在未归档状态：恢复与 resolve/decorate 已经
       // 做完，这里按工单幂等归档回去；工单还开着时 `putBack` 什么也不做，resume 的合法恢复照旧。
-      await this.putBack(id)
+      // 仅当本次 restore() 确实做了系统 unarchive 时才强制放回；否则尊重用户手动 unarchive（7cef2475 scope-5）。
+      await this.putBack(id, restoredBySystem ? { preserveUnarchived: false } : undefined)
       return result.agent
     } catch (error) {
       // 恢复之后才失败（工单也可能在 ensure 期间结束）：同样把归档放回，原错误照旧抛出。
-      return this.putBackThenThrow(id, error)
+      return this.putBackThenThrow(id, error, restoredBySystem ? { preserveUnarchived: false } : undefined)
     }
   }
   /**
@@ -311,7 +312,7 @@ export class Sessions {
    * Session kills them without a waiter, and the settlement it then announces is delivered into a Session the archive gate
    * refuses, which ends as an empty `blocked` turn.
    */
-  async archiveTicket(ticketId: string, directory?: string): Promise<void> {
+  async archiveTicket(ticketId: string, directory?: string, options?: { preserveUnarchived?: boolean }): Promise<void> {
     const registry = this.ctx.workspaceRegistry
     // A fixture registry may lack the archive surface: the sidebar shift is best-effort there.
     if (typeof registry.archiveSession !== 'function' || typeof registry.list !== 'function') return
@@ -332,8 +333,24 @@ export class Sessions {
     // 归档集合按需读：结案路径在归档完一个 Session 之后才判归属，快照会把刚归档的那个当成「用户 unarchive 过」。
     const stillArchived = (): ReadonlySet<string> =>
       new Set<string>((registry as { archivedSessionIds?: readonly string[] }).archivedSessionIds ?? [])
+    // 2026-12-27（548b75d5 / 7cef2475 scope-5）：归档前快照 + 每 session 的 archiveSeen 持久化标记。
+    // - `seen` 只在 archiveTicket() 成功归档/确认 never launched 时置位；系统 restore()/prompt() 真正 unarchive 时清除；
+    //   用户手动 unarchive 不走系统 unarchive 路径，故 marker 保留。
+    // - 因此 `seen && !in archivedBefore` 精确表示“先前已归档、现在不在归档集合、且不是系统 restore 清掉的”= 用户 unarchive（含混合态与全 unarchive）。
+    // - `!seen && !in archivedBefore` 表示“首次归档/never launched”或“系统 restore 后的正常再归档”=> 必须照常归档。
+    // 仅在 gone（成功归档 / WorkspaceUnknownSessionError）时写 archiveSeen；失败不写，允许下次重试；已归档 no-op 也会补写（自愈）。
+    // `preserveUnarchived: false` 供 putBack() 在“本次流程确实由系统 unarchive（restore/send）”时强制放回，
+    // 纠正系统迟到 restore/unarchive 的竞态；默认（外部/重入调用）尊重用户 unarchive（2026-12-06 门禁）。
+    const preserveUnarchived = options?.preserveUnarchived !== false
+    const sessions = Sessions.ticketSessions(ticketId)
+    const archivedBefore = stillArchived()
+    const seen = (id: string): boolean => this.host.store.get(KV.sessions.archiveSeen(id)) === true
+    const userUnarchived = (id: string): boolean => preserveUnarchived && !archivedBefore.has(id) && seen(id)
     const failures: string[] = []
-    for (const id of Sessions.ticketSessions(ticketId)) {
+    for (const id of sessions) {
+      // 2026-12-06 门禁：本单 review/worker 被用户 unarchive 时（混合态，或先前已归档后全量 unarchive），不重归档、不因此删注册。
+      // 先于 archiveSession 判定，否则 archiveSession 会把它塞回归档集合，让 keepsUnarchivedOwn 看不到 unarchive 状态。
+      if (userUnarchived(id)) continue
       // A Session whose archive failed keeps its registration: it still shows, and dropping its group would orphan it.
       // A Session the ticket never launched has no log to archive (the registry refuses an unknown id), which is the
       // expected end path for a maintenance record and never accounts a registration.
@@ -354,6 +371,8 @@ export class Sessions {
         if ((error as { name?: unknown } | undefined)?.name === 'WorkspaceUnknownSessionError') gone = true
         else failures.push(`${id}: ${describeError(error)}`)
       }
+      // 只在 gone（成功归档 / 确认 never launched）时记录 archiveSeen；失败不记录以便下次重试。已归档 no-op 也会补写（自愈崩溃窗口）。
+      if (gone) this.host.store.set(KV.sessions.archiveSeen(id), true)
       if (!gone) continue
       try {
         const owning = registry.list().filter((item: Registration) => {
@@ -496,17 +515,19 @@ export class Sessions {
    * call it instead of carrying their own copy (2026-11-29: a delivery or a late `ensure` that lost the race with the
    * end left the finished ticket back in the sidebar).
    */
-  async putBack(sessionId: string): Promise<void> {
+  async putBack(sessionId: string, options?: { preserveUnarchived?: boolean }): Promise<void> {
     const ticket = this.ticketForSession(sessionId)
     if (!ticket?.ended) return
-    await this.archiveTicket(ticket.id, ticket.execution?.directory)
+    // 默认 preserveUnarchived:true（尊重用户手动 unarchive，2026-12-06 门禁）；只有“本次流程确实由系统 unarchive（restore/send）”
+    // 的纠偏调用才显式传 false，避免迟到 putBack 把用户手动 unarchive 的已结束工单会话重新归档（7cef2475 scope-5 张力收敛）。
+    await this.archiveTicket(ticket.id, ticket.execution?.directory, options)
   }
   /**
    * `putBack` for a path that must rethrow its own `error`: a rollback that fails is logged rather than raised in its
    * place, so the caller still sees why its delivery or `ensure` failed.
    */
-  private async putBackThenThrow(sessionId: string, error: unknown): Promise<never> {
-    try { await this.putBack(sessionId) } catch (putBackError) {
+  private async putBackThenThrow(sessionId: string, error: unknown, options?: { preserveUnarchived?: boolean }): Promise<never> {
+    try { await this.putBack(sessionId, options) } catch (putBackError) {
       this.ctx.logger.warn('dsh-superagent: putting the archive of %s back failed: %s', sessionId, describeError(putBackError))
     }
     throw error
@@ -528,19 +549,30 @@ export class Sessions {
    * attached. Only an archived Session is restored: a Session that never ended with its ticket keeps its registration.
    * A missing or unresolvable directory leaves the re-registration to `ensure`'s own create path or the ticket's
    * `prepare` command, which runs before the first launch.
+   *
+   * Returns whether this call actually unarchived the session (system-caused unarchive). Callers use it to decide
+   * whether a compensating putBack() must force (`preserveUnarchived:false`) or may respect a user's manual unarchive.
    */
-  private async restore(id: string, cwd: string): Promise<void> {
+  private async restore(id: string, cwd: string): Promise<boolean> {
     const registry = this.ctx.workspaceRegistry
-    if (!registry.archivedSessionIds?.includes(id as SessionId)) return
+    if (!registry.archivedSessionIds?.includes(id as SessionId)) return false
+    let unarchivedBySystem = false
     try {
       await registry.unarchiveSession(id as SessionId)
-      if (!cwd) return
+      unarchivedBySystem = true
+      // 系统 restore 是合法生命周期切换（resume/reopen/ensure）：清掉 archiveSeen，避免下次正常 end/archiveTicket() 把它误判成“用户手动 unarchive”。
+      // 用户手动 unarchive 不走这里（已不在 archived 集合，前面已 return false），所以不会误清。
+      this.host.store.delete(KV.sessions.archiveSeen(id))
+      if (!cwd) return unarchivedBySystem
       const workspace = registry.list().find(item => item.path === cwd) ?? await registry.create(cwd)
       if (!workspace.sessionIds.includes(id as SessionId)) await workspace.attachSession(id as SessionId)
+      return unarchivedBySystem
     } catch {
       // A fixture registry without the archive surface, or a directory that no longer resolves, leaves the
       // registration to `ensure`'s create path and the ticket's `prepare` command.
-      return
+      // If unarchive already happened, report true so the compensating putBack() can force-correct the
+      // system-caused unarchive (otherwise archiveSeen would make putBack() wrongly preserve it).
+      return unarchivedBySystem
     }
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
@@ -566,6 +598,7 @@ export class Sessions {
     const ticket = this.ticketForSession(sessionId)
     if (ticket?.ended) {
       this.ctx.logger.info('dsh-superagent: skipped delivery %s to %s: ticket %s ended', requestId, sessionId, ticket.id)
+      // 工单已结束：不做系统 unarchive，默认尊重用户手动 unarchive（2026-12-06 门禁 / 7cef2475 scope-5）。
       await this.putBack(sessionId).catch(error => {
         this.ctx.logger.warn('dsh-superagent: putting the archive of %s back failed: %s', sessionId, describeError(error))
       })
@@ -575,18 +608,26 @@ export class Sessions {
     if ('error' in result) throw result.error
     const registry = this.ctx.workspaceRegistry
     const archived = registry?.archivedSessionIds?.includes(sessionId as SessionId) ?? false
+    let unarchivedBySystem = false
     try {
       // 2026-11-29：先过调用方的门禁再解除归档。authorize 判断这次投递是否仍然该发生（工单是否已结束、Assignment
       // 是否已被接管），它拒收时还没动过归档，结束的工单不会因为一次迟到的投递重新出现在侧栏。
       authorize?.()
       // 2026-11-18：归档会话的投递会被归档门禁 reject，每次重试都白开一个 blocked 轮。
       // 放行时投递前解除归档（unarchiveSession 只恢复可见性，不重建 Workspace 注册——投递和唤醒不需要它）。
-      if (archived) await registry.unarchiveSession(sessionId as SessionId)
+      if (archived) {
+        await registry.unarchiveSession(sessionId as SessionId)
+        unarchivedBySystem = true
+        // 系统为投递做的 unarchive 是合法生命周期动作：清掉 archiveSeen，避免后续正常 end/archiveTicket() 误判为用户手动 unarchive。
+        // 用户手动 unarchive 不走这里（archived 为 false），不会误清。
+        this.host.store.delete(KV.sessions.archiveSeen(sessionId))
+      }
       await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
     } catch (error) {
       // 解除归档之后才失败（send 里迟到的 authorize 拒收、target disposed、flush 失败等），或者这之前已被别的
       // 迟到恢复解除归档：把该 Session 所属工单的归档幂等放回，再原样抛出原错误。
-      await this.putBackThenThrow(sessionId, error)
+      // 仅当本次投递确实做了系统 unarchive 时才强制放回；否则尊重用户手动 unarchive（7cef2475 scope-5）。
+      await this.putBackThenThrow(sessionId, error, unarchivedBySystem ? { preserveUnarchived: false } : undefined)
     }
   }
   /**

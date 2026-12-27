@@ -2,7 +2,7 @@
  * Ticket-end archiving: a finished ticket's review and worker Sessions go into the archive set and the Workspace
  * registration that grouped them is dropped, so the sidebar sheds it; resuming the ticket puts both back. The end gate
  * lives in `Sessions.prompt`: a delivery to an ended ticket's Session is skipped before it resolves or unarchives
- * anything — logged, with a late restore's archive put back — and never sent, so the Executor's own late prompts
+ * anything — logged; if this path did a system unarchive it forces a putBack, while a user manual unarchive is preserved (2026-12-27 7cef2475) — and never sent, so the Executor's own late prompts
  * (review-start, worker and review retries, a re-pin, job ended and killed notes, stamp bounces) cannot revive the
  * ticket. `Sessions.ensure` refuses an ended ticket's Session before its `restore`, so a late `ensure` no longer
  * flashes it back into the sidebar either, and `Sessions.putBack` is the one place the archive is put back. A failure
@@ -122,6 +122,33 @@ it('restores the archived Sessions and their Workspace registration when the tic
   expect(h!.workspaces.get(ticket.execution!.directory)?.sessionIds).toContain(sessions[1])
 })
 
+it('re-archives both Sessions on a normal end after resume/reopen (system restore must not be mistaken for user unarchive)', async () => {
+  // 2026-12-27（7cef2475 review 回归）：end -> reopen(resume) 会走系统 restore() unarchive；archiveSeen 必须在系统 restore 时清除，
+  // 否则下一次正常 end/archiveTicket() 会把它误判成“用户手动 unarchive”而跳过重归档。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  await h!.runTool(h!.runtime.masterId, 'orchestrator_authorize', { ticket_id: ticket.id, instruction: '继续修', reopen_reason: 'rework' })
+  await h!.runtime.idle()
+  await vi.waitFor(() => expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker))
+  // 系统 restore 已解除归档；再次正常 archiveTicket() 必须把两者重新归档（不是用户 unarchive）。
+  await h!.runtime.sessions.archiveTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).toEqual(expect.arrayContaining(sessions))
+  // 注册按正常路径清理（不再残留空壳）。
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(false)
+})
+
+it('re-archives both Sessions on archiveTicket after restoreTicket() (system restore path)', async () => {
+  // 2026-12-27（7cef2475 review 回归）：restoreTicket() 走 restore() 系统 unarchive；不得留下 archiveSeen 导致后续 archiveTicket 跳过。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  await h!.runtime.sessions.restoreTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+  await h!.runtime.sessions.archiveTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).toEqual(expect.arrayContaining(sessions))
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(false)
+})
+
 it('skips a delivery to an ended ticket\'s Session without unarchiving it or sending it', async () => {
   const { ticket, sessions } = await ended()
   const log = vi.spyOn(h!.ctx.logger, 'info')
@@ -237,13 +264,21 @@ it('skips a delivery whose caller gate would refuse it, instead of turning the s
   expect(latestAssignment(stored(ticket.id))?.report?.state).not.toBe('failed')
 })
 
-it('puts the archive back when a late restore left an ended ticket\'s Session unarchived before a skipped delivery', async () => {
+it('keeps a user-unarchived ended-ticket Session unarchived on a skipped delivery, but force putBack restores it', async () => {
   const { sessions } = await ended()
-  // A restore that landed after the end, then a delivery the end skips: the archive must come back.
+  // 2026-12-27（7cef2475 scope-5，张力收敛）：手动 unarchive 在本路径里与“用户手动 unarchive”不可区分，且 prompt()
+  // 的 ended-guard 本次并未做系统 unarchive，因此默认 preserve（不覆盖用户决定）。真正的系统 restore/ensure 竞态由
+  // restore()/prompt() 的 unarchive 路径记录 unarchivedBySystem 并传 force 纠偏（见 ensure()/prompt()）。
   await h!.workspaceRegistry.unarchiveSession(sessions[1]!)
   await h!.runtime.sessions.prompt(sessions[1]!, 'archive:late-restore', 'hello', 'steer')
-  expect(h!.workspaceRegistry.archivedSessionIds).toEqual(expect.arrayContaining(sessions))
+  // delivery 仍被跳过。
   expect(handled(sessions[1]!).filter(call => call.text === 'hello')).toEqual([])
+  // ended-guard 未做系统 unarchive => 默认 preserve，用户 unarchive 保留。
+  expect(h!.workspaceRegistry.archivedSessionIds).toContain(sessions[0])
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(sessions[1])
+  // 系统确实 unarchive 的纠偏路径（force）仍能放回。
+  await h!.runtime.sessions.putBack(sessions[1]!, { preserveUnarchived: false })
+  expect(h!.workspaceRegistry.archivedSessionIds).toEqual(expect.arrayContaining(sessions))
 })
 
 it('refuses a late ensure of an ended ticket\'s Session without unarchiving it', async () => {
@@ -533,6 +568,104 @@ it('keeps that registration when its record is an unarchived review Session plus
   workspace.record.sessionIds.push(sessions[0]!, seat)
   expect(await h!.runtime.sessions.pruneEndedRegistrations()).toBe(0)
   expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
+})
+
+
+it('keeps a worker Session the user unarchived and its registration on a direct archiveTicket call (record only worker)', async () => {
+  // 2026-12-06 门禁（2026-12-27 archiveTicket 路径补口）：ended 后用户只 unarchive 本单 worker，review 仍归档，record 仅含 worker。
+  // archiveTicket 不得把 worker 重新归档，不得因此删除注册。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  await h!.workspaceRegistry.unarchiveSession(worker!)
+  expect(h!.workspaceRegistry.archivedSessionIds).toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+  const workspace = await h!.workspaceRegistry.create(ticket.execution!.directory)
+  workspace.record.sessionIds.push(worker!)
+  await h!.runtime.sessions.archiveTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
+})
+
+it('keeps a worker Session the user unarchived and its registration on a direct archiveTicket call (record has both)', async () => {
+  // 对称：record 含 review+worker，但只有 worker 被 unarchive（review 仍归档）=> worker 不被重归档、注册不被误删。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  await h!.workspaceRegistry.unarchiveSession(worker!)
+  const workspace = await h!.workspaceRegistry.create(ticket.execution!.directory)
+  workspace.record.sessionIds.push(review!, worker!)
+  await h!.runtime.sessions.archiveTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
+})
+
+it('keeps a review Session the user unarchived and its registration on a direct archiveTicket call (record has both)', async () => {
+  // 反向对称：只有 review 被 unarchive（worker 仍归档）=> review 不被重归档、注册不被误删。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  await h!.workspaceRegistry.unarchiveSession(review!)
+  const workspace = await h!.workspaceRegistry.create(ticket.execution!.directory)
+  workspace.record.sessionIds.push(review!, worker!)
+  await h!.runtime.sessions.archiveTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).toContain(worker)
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
+})
+
+it('keeps both Sessions the user unarchived and their registration on a direct archiveTicket re-entry (record has both)', async () => {
+  // 2026-12-27（7cef2475 scope-5）：review 与 worker 都被用户 unarchive（两者都不在归档集合）后直接 archiveTicket 重入。
+  // 548b75d5 的 mixedState 只覆盖“一 archived、一 unarchived”；全 unarchive 与“首次归档/never launched”同形态。
+  // archiveSeen 持久化标记把两者区分开：不得重归档、不得误删注册。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  await h!.workspaceRegistry.unarchiveSession(review!)
+  await h!.workspaceRegistry.unarchiveSession(worker!)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+  const workspace = await h!.workspaceRegistry.create(ticket.execution!.directory)
+  workspace.record.sessionIds.push(review!, worker!)
+  await h!.runtime.sessions.archiveTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
+})
+
+it('keeps a worker Session the user unarchived and its registration when both were unarchived on a direct archiveTicket re-entry (record only worker)', async () => {
+  // 2026-12-27（7cef2475 scope-5）：record 仅含 worker，但 review+worker 都被用户 unarchive。
+  // 两者都不得被重归档；只挂 worker 的注册也不得被误删。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  await h!.workspaceRegistry.unarchiveSession(review!)
+  await h!.workspaceRegistry.unarchiveSession(worker!)
+  const workspace = await h!.workspaceRegistry.create(ticket.execution!.directory)
+  workspace.record.sessionIds.push(worker!)
+  await h!.runtime.sessions.archiveTicket(ticket.id, ticket.execution!.directory)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
+})
+
+it('putBack defaults to preserving a user-unarchived Session but force-rearchives when the system actually unarchived (contract)', async () => {
+  // 2026-12-27（7cef2475 scope-5）：putBack(preserveUnarchived:false) 的张力——迟到系统 restore/ensure 竞态需要强制放回，
+  // 但用户手动 unarchive 后的迟到 putBack 不应覆盖用户决定。契约：默认 preserve；仅系统确实 unarchive 的调用方传 force。
+  const { ticket, sessions } = await ended()
+  const [review, worker] = sessions
+  // 用户手动 unarchive 两者。
+  await h!.workspaceRegistry.unarchiveSession(review!)
+  await h!.workspaceRegistry.unarchiveSession(worker!)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+
+  // 默认 putBack（无 force）尊重用户 unarchive：不重归档。
+  await h!.runtime.sessions.putBack(review!)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(worker)
+
+  // 显式 force（系统 restore/send 纠偏路径）才重归档。
+  await h!.runtime.sessions.putBack(review!, { preserveUnarchived: false })
+  expect(h!.workspaceRegistry.archivedSessionIds).toContain(review)
+  expect(h!.workspaceRegistry.archivedSessionIds).toContain(worker)
 })
 
 it('moves a new ticket workspace before the first existing one', async () => {

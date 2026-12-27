@@ -40,7 +40,7 @@ export interface EngineOptions {
    * The Session conversations the person reads the chain in (masterId and replySessionId): a followup/attention whose
    * contract is already on the bus must not be delivered here as plain text too.
    */
-  mainConversations?: () => ReadonlySet<string>
+  mainConversations: () => ReadonlySet<string>
   /** Whether a contract of this kind exists for the ticket, in any status. */
   hasContract?: (ticketId: string, kind: 'followup_tail' | 'attention') => boolean
   /**

@@ -123,7 +123,7 @@ export class Replies extends EnginePart {
       : internalChannel(asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined), ticket, this.options.mainChannel?.())
     if (!channel) throw new UserError('noChannel')
     // 2026-12-24：followup/attention 已经由契约总线直达前厅信箱（runtime.reportMatter → contracts + front inbox）。
-    // 若目标还是前厅主会话（replySessionId / mainChannel），再经 outbox 发一遍纯文本就是双发；对应契约存在（任意状态）即硬闸。
+    // 若目标还是前厅主会话（mainConversations），再经 outbox 发一遍纯文本就是双发；对应契约存在（任意状态）即硬闸。
     const contractKind = request.purpose === 'attention' ? 'attention' : request.purpose === 'followup' ? 'followup_tail' : undefined
     if (contractKind && ticket && this.frontContractDuplicate(ticket.id, contractKind, channel)) {
       return { id, status: 'dropped', reused: existing !== undefined, reason: 'contractBusDuplicate' }
@@ -145,9 +145,8 @@ export class Replies extends EnginePart {
     if (channel.source !== 'session') return false
     const session = channel.address.sessionId
     if (session === undefined) return false
-    const mains = this.options.mainConversations?.()
-    const isMain = mains ? mains.has(session) : this.options.mainChannel?.()?.thread === session
-    return isMain && (this.options.hasContract?.(ticketId, kind) ?? false)
+    const mains = this.options.mainConversations()
+    return mains.has(session) && (this.options.hasContract?.(ticketId, kind) ?? false)
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }

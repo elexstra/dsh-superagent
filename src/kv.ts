@@ -155,7 +155,9 @@ export const KV = {
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
     /** Session Source: the next event seq to read per watched Session (see `SessionCursor`); advanced only after a turn is handled. */
-    cursor: family<SessionCursor, [session: string]>('session-cursor:') },
+    cursor: family<SessionCursor, [session: string]>('session-cursor:'),
+    /** archiveTicket() 已对该 session 完成过一次归档尝试（成功归档或确认从未启动）。用于区分“首次归档/never launched”（未见过）与“用户在既有归档后全量 unarchive 的重入”（见过但当前不在归档集合）（2026-12-27，工单 7cef2475 scope-5）。 */
+    archiveSeen: family<boolean, [session: string]>('session-ticket-archive-seen:') },
   /**
    * Executor: the host process (its pid) that last ran `resume()`. It outlives both an in-process reload of dsh-superagent
    * and a host restart, so the next apply can tell the two apart (see `DshExecutor.interruptionCause`); the pid of the

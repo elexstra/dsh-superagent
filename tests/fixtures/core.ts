@@ -23,6 +23,7 @@ export function harness(options: Partial<EngineOptions> = {}) {
   let clock = 0
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy, assessor, executor,
     outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, now: () => new Date(Date.UTC(2026, 11, 5, 0, 0, clock++)).toISOString(),
+    mainConversations: () => new Set<string>(),
     prepareTicket: (ticket: Ticket, outcome) => ({ ...ticket, execution: { name: executionName(outcome.name ?? 'task', ticket.id),
       directory: `C:/worktrees/${outcome.name ?? 'task'}`, assignment: 'Do it.' } }), ...options })
   /** Accept a ticket on `thread`, with the scope and worktree name the test needs. */

@@ -46,6 +46,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, r
     withdraw: id => { withdrawn.push(id) },
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
+    mainConversations: () => new Set<string>(),
     ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, ...reviewEndNotices ? { reviewEndNotices } : {},
     now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */

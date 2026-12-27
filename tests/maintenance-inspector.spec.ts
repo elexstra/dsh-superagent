@@ -96,9 +96,10 @@ describe('inspection probes', () => {
     expect(stuck[0]!.evidence).toContain('ticket stuck')
     expect(stuck[0]!.evidence).toContain('48.0h')
     expect(stuck[0]!.evidence).toContain('a1 状态 running')
-    // A hold or a question to a person is a legitimate wait, not a stall; a declared external wait stays legitimate
-    // however long it lasts (2026-12-19, hold-wake: the dead-hold probe reads the same hold).
-    store.tickets.save(ticket('held', { updatedAt: '2026-12-17T12:00:00.000Z', hold: { at: NOW, reason: 'waiting', kind: 'waiting_external' } }))
+    // A hold or a question to a person is a legitimate wait while the prerequisite it names is open; an unconditional
+    // wait is dead under the 2026-12-27 prerequisite-only hold rule.
+    store.tickets.save(ticket('held', { updatedAt: '2026-12-17T12:00:00.000Z',
+      hold: { at: NOW, reason: 'waiting', kind: 'waiting_tickets', watchTickets: ['fresh'] } }))
     expect(of(await inspect(deps()), 'session').filter(item => item.severity === 'mismatch')).toHaveLength(1)
     // An ended ticket with a running assignment is a Session the end did not archive.
     store.tickets.save(ticket('ended', { ended: { at: '2026-12-18T00:00:00.000Z', by: 'executor', outcome: 'completed' },

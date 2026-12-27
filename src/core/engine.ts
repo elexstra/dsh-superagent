@@ -294,7 +294,14 @@ export class Engine {
    */
   reviewResult(ticketId: string, passed: boolean, instruction?: string, followups?: readonly FollowupEntry[], question?: string,
     check?: string, request?: AnchorRequest, by: 'review' | 'orchestrator' | 'internal' = 'internal'): Ticket {
-    return this.repo.atomic(() => this.tickets.review(ticketId, passed, instruction, followups, question, check, request, by))
+    try {
+      return this.repo.atomic(() => this.tickets.review(ticketId, passed, instruction, followups, question, check, request, by))
+    } catch (error) {
+      if (error instanceof UserError && error.code === 'swarmNotSettled') {
+        this.tickets.recordCloseGuardRefusal(ticketId, 'review', String(error.values.blocking ?? ''))
+      }
+      throw error
+    }
   }
   /**
    * Records the stamp gate's last word at ticket level and hands it to the orchestrator: the review stopped concluding,
@@ -314,7 +321,14 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has no pre-close, or was revoked.
    */
   closeTicket(ticketId: string, outcome?: TicketOutcome, reason?: string): Ticket {
-    return this.repo.atomic(() => this.tickets.close(ticketId, outcome, reason))
+    try {
+      return this.repo.atomic(() => this.tickets.close(ticketId, outcome, reason))
+    } catch (error) {
+      if (error instanceof UserError && error.code === 'swarmNotSettled') {
+        this.tickets.recordCloseGuardRefusal(ticketId, 'close', String(error.values.blocking ?? ''))
+      }
+      throw error
+    }
   }
   /**
    * The main Session's verdicts on the follow-ups a ticket's review listed: each item is confirmed into the pool, or kept

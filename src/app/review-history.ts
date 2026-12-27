@@ -31,6 +31,7 @@ const line = (ticket: Ticket) => ({ ticket_id: ticket.id, title: ticket.title,
   // 或引擎内部调用交的，席位要据此判断该找谁，不能一律当成 review。
   ...(ticket.pendingClose ? { pending_close: { at: ticket.pendingClose.at, by: ticket.pendingClose.by, outcome: ticket.pendingClose.outcome,
     summary: preview(ticket.pendingClose.summary), followups: ticket.pendingClose.followups?.map(entry => entry.text) ?? [] } } : {}),
+  ...(ticket.closeGuard?.length ? { close_guard_refusals: ticket.closeGuard.map(r => ({ at: r.at, entry: r.entry, blocking: preview(r.blocking), code: r.code })) } : {}),
   ...historical(ticket), scope: preview(ticket.mandate.scope), ...(ticket.execution?.directory ? { directory: ticket.execution.directory } : {}) })
 /**
  * 注销单在 review 的只读窗口里降级为历史参考（2026-12-06 主人定案：注销后不再核对它的证据链）：标出注销的时间与理由，

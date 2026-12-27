@@ -5,15 +5,15 @@
 
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { BLOCKED_REVIEW_RESUBMIT_MS, holdReleaseStreak, holdSilenceMs, HOLD_EXTERNAL_RECHECK_MAX_MS, HOLD_EXTERNAL_RECHECK_MS, HOLD_RECHECK_TIMER_SLICE_MS, HOLD_WAKE_LIMIT, HOLD_WORKER_STALE_MS, judgeHold, key, liveTicket, maintenanceTicket, releasedHold, ticketIdMatches, waitsForPerson, watchedTickets } from '../../core/index.ts'
+import { BLOCKED_REVIEW_RESUBMIT_MS, HOLD_RECHECK_TIMER_SLICE_MS, judgeHold, key, latestAssignment, liveTicket, maintenanceTicket, releasedHold, ticketIdMatches, ticketStage, waitsForPerson, watchedTickets } from '../../core/index.ts'
 import type { Ticket } from '../../core/index.ts'
 import { approvalQueueText, boardSummary } from '../../app/swarm.ts'
 import type { BoardState, SeatEvent, SeatView, TaskEvent, TaskView } from '../../swarm/board.ts'
 import { settled } from '../../swarm/board.ts'
 import type { ApprovalPacket } from '../../swarm/approval.ts'
 import type { SchedulerAction, SchedulerState } from '../../swarm/scheduler.ts'
-import { DEFAULT_SCHEDULER_CONFIG, reanchorScheduler, stepScheduler } from '../../swarm/scheduler.ts'
-import { SWARM_TICK_MS } from './constants.ts'
+import { cardsOfSeat, DEFAULT_SCHEDULER_CONFIG, reanchorScheduler, stepScheduler } from '../../swarm/scheduler.ts'
+import { QUEUE_IDLE_REDRIVE_MS, SWARM_TICK_MS } from './constants.ts'
 import { ExecutorCore, now } from './core.ts'
 import { deliveryMode, reviewSessionId, workerSessionId } from './ids.ts'
 /** Swarm-board scheduling, seat messaging and hold-wake handling for the DSH executor. */
@@ -22,6 +22,12 @@ export abstract class ExecutorSwarm extends ExecutorCore {
   private readonly blockedReviewResubmits = new Map<string, number>()
   /** blocked 僵死单 30min 复查定时器，不与 hold 的 swarmTimers 冲突。 */
   private readonly blockedReviewTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Seats already re-prompted after an interrupted turn, per ticket / task / revision, so an abort storm cannot loop. */
+  private readonly seatResumes = new Set<string>()
+  /** 队列续接提示已入队的请求 id，避免每 2 秒的 pass 重复进入 ensureReview。 */
+  private readonly queueDrives = new Set<string>()
+  /** 暂停中的工单上次探测的调度状态，避免无意义地每 2 秒重跑一次 tick。 */
+  private readonly queueProbes = new Map<string, string>()
 
   // ---- 蜂群宿主接线（架构卷宗 §2.2、§3.1）----
   //
@@ -89,13 +95,10 @@ export abstract class ExecutorSwarm extends ExecutorCore {
         if (timer !== undefined) { clearTimeout(timer); this.swarmTimers.delete(ticketId) }
         return
       }
-      if (ticket.hold.kind === 'waiting_external' && !ticket.attention) {
-        const recheck = await this.maybeRecheckExternalHold(ticket)
-        if (recheck !== 'skip') { this.scheduleHoldCheck(this.host.store.tickets.get(ticketId) ?? ticket); return }
-      }
       const holdAt = ticket.hold.at
+      // 2026-12-27：hold 只能等前置工单；前置未全部结束时保持等待，由前置结案事件与 holdHealth 再解冻。
       const released = this.wakeHeld(ticket)
-      if (!released) { this.scheduleHoldCheck(ticket); return }
+      if (!released) return
       ticket = released
       void this.background(this.announceHoldWake(released, holdAt, released.holdReleases?.at(-1)?.why ?? ''))
     }
@@ -122,7 +125,7 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     // 活会话集合一处读：停滞判定与席位对账都用它，不各自去问一遍。
     const live = this.host.sessions.liveSessions(board.state.seatOrder)
     const { state: next, actions } = stepScheduler(state, { now, board: board.state, activity: this.swarmLiveActivity(board.state, now, live),
-      liveSeats: live, pendingClose: ticket.pendingClose !== undefined })
+      liveSeats: live, pendingClose: ticket.pendingClose !== undefined, authorizedAt: ticket.authorizedAt })
     // 每个 30 秒 tick 都保存一次会把同一份状态反复写库；只有真变了才落盘，重试窗口由下一次 tick 再判。
     if (JSON.stringify(next) !== JSON.stringify(state)) this.host.swarm.save(ticketId, next)
     for (const action of actions) {
@@ -284,25 +287,16 @@ export abstract class ExecutorSwarm extends ExecutorCore {
 
   /**
    * After a reload: continue scheduling from the replayed board unless a hold or a person owns the next step.
-   * A hold whose wait already ended is released first (see `wakeHeld`). waiting_external 到期则复查唤醒并续排，不释放。
+   * A hold whose prerequisites already ended (or which is not a prerequisite hold) is released first (see `wakeHeld`).
    */
   protected async resumeSwarm(ticket: Ticket): Promise<void> {
     if (ticket.attention) return
     if (ticket.hold) {
-      if (ticket.hold.kind === 'waiting_external') {
-        const recheck = await this.maybeRecheckExternalHold(ticket)
-        const latest = this.host.store.tickets.get(ticket.id) ?? ticket
-        if (recheck !== 'skip') { this.scheduleHoldCheck(latest); return }
-        // 并发改写：按最新状态决定是续排还是继续调度。
-        ticket = latest
-        if (ticket.hold) { this.scheduleHoldCheck(ticket); return }
-      } else {
-        const holdAt = ticket.hold.at
-        const released = this.wakeHeld(ticket)
-        if (!released) { this.scheduleHoldCheck(ticket); return }
-        ticket = released
-        void this.background(this.announceHoldWake(released, holdAt, released.holdReleases?.at(-1)?.why ?? ''))
-      }
+      const holdAt = ticket.hold.at
+      const released = this.wakeHeld(ticket)
+      if (!released) return
+      ticket = released
+      void this.background(this.announceHoldWake(released, holdAt, released.holdReleases?.at(-1)?.why ?? ''))
     }
     // 重载前的静默不是这一实例判过的：持有窗口从重载时刻重新起算、旧提醒作废（retries 不动），再接着调度。
     this.host.swarm.save(ticket.id, reanchorScheduler(this.host.swarm.state(ticket.id), Date.now()))
@@ -311,21 +305,17 @@ export abstract class ExecutorSwarm extends ExecutorCore {
 
 
   /**
-   * Releases a hold whose wait can no longer end on its own (2026-12-19, hold-wake): its executors were stopped by a
-   * reload or all ended, every watched ticket ended, or its wake time passed. The release is recorded on the ticket
-   * (`holdReleases`), so the same hold is released once, and a ticket released `HOLD_WAKE_LIMIT` times in a row is left to
-   * the maintenance probe instead of being woken in a storm.
+   * Releases a hold that is no longer a valid wait (2026-12-27): a hold without a watched prerequisite, or one whose
+   * every watched ticket has ended. The release is recorded on the ticket (`holdReleases`), so the same hold is released
+   * once. A prerequisite-based release is never capped: the queue must be able to dispatch the waiting ticket.
    */
   protected wakeHeld(ticket: Ticket): Ticket | undefined {
     const hold = ticket.hold
     if (!hold || ticket.attention) return undefined
     const tickets = this.host.store.tickets.list()
-    const executors = this.host.sessions.executorSessions(ticket.id)
-    const live = this.host.sessions.liveSessions(executors)
-    const verdict = judgeHold(ticket, { now: Date.now(), ...live ? { liveSessions: live } : {}, executorSessions: executors,
+    const verdict = judgeHold(ticket, { now: Date.now(),
       ended: id => { const watched = tickets.find(item => ticketIdMatches(id, item.id)); return watched ? watched.ended !== undefined : undefined } })
     if (verdict.state !== 'wake') return undefined
-    if (holdReleaseStreak(ticket) >= HOLD_WAKE_LIMIT) return undefined
     const at = now()
     const why = `hold（${hold.kind ?? '无结构 kind'}，at ${hold.at}）自动解除：${verdict.why}`
     let released: Ticket | undefined
@@ -350,16 +340,15 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     if (this.host.closing()) return
     // 维修单没有 review 层：解除通知交给开单的 orchestrator，不建 review 会话（2026-12-20，117f0b6b 实测出多余会话）。
     if (maintenanceTicket(ticket)) {
-      this.host.sessions.relay(key('hold-wake', ticket.id, holdAt), `【hold 自愈】维修单 ${ticket.id} 的挂起已自动解除：${why || '等待对象已结束'}`)
+      this.host.sessions.relay(key('hold-wake', ticket.id, holdAt), `【hold 解冻】维修单 ${ticket.id} 的挂起已自动解除：${why || '前置工单已完成'}`)
       return
     }
     try {
       if (!this.host.context.agents.get(reviewSessionId(ticket.id) as SessionId)) await this.ensureReview(ticket)
       await this.promptReview(ticket, key('hold-wake', ticket.id, holdAt),
-        `【hold 自愈】工单 ${ticket.id} 的挂起已自动解除：${why || '等待对象已结束'}\n`
-        + '续接：先核对执行体与看板（list_agents，看板摘要随消息带来）：仍在跑的是真实工作，不要重复派工，也不要停它们；'
-        + '没活可干就推进下一步；要重新等，用 orchestrator_review_result 标注 blocked，由 orchestrator 决定挂起'
-        + '（waiting_workers / waiting_tickets / waiting_schedule / waiting_external）。')
+        `【hold 解冻·断点续接】工单 ${ticket.id} 的前置工单已全部结束（${why || '前置工单已完成'}）。\n`
+        + '从断点续接，不要从头重做：先核对执行体与看板（list_agents，看板摘要随消息带来）：仍在跑的是真实工作，'
+        + '不要重复派工，也不要停它们；按当前目标继续下一步。要重新等待，只能由 orchestrator 落 hold 并指明前置工单。')
     } catch (error) { this.host.context.logger.warn('dsh-superagent: announcing the hold release of %s failed: %s', ticket.id, String(error)) }
   }
 
@@ -372,8 +361,6 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     if (this.host.closing()) return
     for (const ticket of this.host.store.tickets.list()) {
       if (!ticket.hold || ticket.ended || ticket.attention) continue
-      const kind = ticket.hold.kind
-      if (kind && kind !== 'waiting_tickets') continue
       const watched = watchedTickets(ticket)
       if (!watched.ids.some(id => ticketIdMatches(id, endedTicketId))) continue
       const holdAt = ticket.hold.at
@@ -385,24 +372,75 @@ export abstract class ExecutorSwarm extends ExecutorCore {
   }
 
   /**
-   * Periodic hold floor run by the executor's pass: wake a hold whose wait already ended, and re-check a due
-   * waiting_external hold. This also covers maintenance tickets (which never enter runSwarmTick) and re-arms the
-   * schedule after a hold's nextCheckAt / wakeAt was refreshed by the orchestrator (an old timer alone cannot).
+   * Periodic hold floor run by the executor's pass: wake a hold whose prerequisites already ended, or that no longer
+   * names prerequisites. This also covers maintenance tickets (which never enter runSwarmTick).
    */
   holdHealth(): void {
     if (this.host.closing() || this.host.paused()) return
     for (const ticket of this.host.store.tickets.open()) {
       if (!liveTicket(ticket) || !ticket.hold || ticket.attention) continue
-      if (ticket.hold.kind === 'waiting_external') {
-        // A maintenance ticket has no review layer: its recheck must go to the orchestrator, never ensureReview.
-        if (!maintenanceTicket(ticket)) void this.background(this.maybeRecheckExternalHold(ticket).then(() => undefined))
-        continue
-      }
       const holdAt = ticket.hold.at
       const released = this.wakeHeld(ticket)
       if (!released) continue
       void this.background(this.announceHoldWake(released, holdAt, released.holdReleases?.at(-1)?.why ?? ''))
       this.requestSwarmTick(ticket.id)
+    }
+  }
+
+  /**
+   * 队列保活（2026-12-27）：工单仍显示执行中（最新 Assignment 已 decided、review 已授权、无 hold/attention/预结案/待投递输入），
+   * 但没有 review、席位或 worker 在跑时，补一条续接提示把 review 叫醒。蜂群里没有 worker 会话，review 自己的
+   * `orchestrator_review_result(passed=false)` 或 authorize 指令不会自动投给任何人；它只回文字结束轮次后队列会永远空转。
+   * 同一状态只投一次（request id 含 stepOf，投递层按 id 去重）；调度器暂停的残留交给最近一次新授权解除，不硬唤醒待批的暂停。
+   */
+  protected queueHealth(): void {
+    if (this.host.closing() || this.host.paused() || !this.swarm()) return
+    const now = Date.now()
+    for (const ticket of this.host.store.tickets.open()) {
+      if (!liveTicket(ticket) || maintenanceTicket(ticket)) continue
+      if (!ticket.authorizedAt || ticket.hold || ticket.attention || ticket.pendingClose || ticket.undelivered.length) continue
+      const latest = latestAssignment(ticket)
+      if (latest?.state !== 'ended' || latest.endedReason !== 'decided') continue
+      if (ticketStage(ticket).stage !== 'working') continue
+      if (now - Date.parse(ticket.updatedAt) < QUEUE_IDLE_REDRIVE_MS) continue
+      if (this.host.effects.pending('launch', latest.id) || this.host.effects.pending('delivery', ticket.id)) continue
+      if (this.settling.has(ticket.id)) continue
+      const executors = this.host.sessions.executorSessions(ticket.id)
+      const live = this.host.sessions.liveSessions(executors)
+      if (live === undefined || executors.some(id => live.has(id))) continue
+      const scheduler = this.host.swarm.state(ticket.id)
+      if (scheduler.paused) {
+        if (!scheduler.escalations.length) {
+          const probe = `${ticket.authorizedAt}:${scheduler.wakes}:${JSON.stringify(scheduler.retries)}:${scheduler.review?.at ?? ''}`
+          if (this.queueProbes.get(ticket.id) !== probe) {
+            this.queueProbes.set(ticket.id, probe)
+            this.requestSwarmTick(ticket.id)
+          }
+        }
+        continue
+      }
+      if (now - (scheduler.review?.at ?? 0) < QUEUE_IDLE_REDRIVE_MS) continue
+      const requestId = key('queue-stall', ticket.id, this.stepOf(ticket))
+      if (this.queueDrives.has(requestId)) continue
+      this.queueDrives.add(requestId)
+      const board = this.host.swarm.board(ticket.id)
+      const text = `【工单队列续接】工单 ${ticket.id} 在队列里仍标着「执行中」，但检查发现 review、席位与 worker 都没有在跑，也没有待投递输入（已静默 ${Math.round((now - Date.parse(ticket.updatedAt)) / 60_000)} 分钟）。上一轮可能只回了文字，或把返工写成不会投递的指令。\n`
+        + `复核状态：${ticket.reviewState?.state ?? '无'}；调度：wakes ${scheduler.wakes}，paused false。\n\n`
+        + `${boardSummary(board.state, { expand: true, scheduler })}\n\n`
+        + '请立刻按实况推进，不要只回文字：\n'
+        + '- 仍有验收缺口：用 swarm_board add 建返工卡，或用 send_message 让原席位继续；蜂群里没有 worker 会话，orchestrator_review_result(passed=false) 写下的 instruction 不会自动投给谁。\n'
+        + '- 卡片全部 done 且验收通过：调 orchestrator_review_result(passed=true) 交预结案（followups 一并列出）。\n'
+        + '- 需要等前置工单或要人拍板：按现有规则交 orchestrator 落 hold 或提交 blocked（question + attention_check），不要只回文字。\n'
+        + '只处理当前这一步。'
+      void this.background((async () => {
+        try {
+          if (!this.host.context.agents.get(reviewSessionId(ticket.id) as SessionId)) await this.ensureReview(ticket)
+          await this.promptReview(ticket, requestId, text)
+        } catch (error) {
+          this.queueDrives.delete(requestId)
+          this.host.context.logger.warn('dsh-superagent: queue-stall re-drive of %s failed: %s', ticket.id, String(error))
+        }
+      })())
     }
   }
 
@@ -438,84 +476,6 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     timer.unref?.()
     this.blockedReviewTimers.set(ticket.id, timer)
   }
-
-  /**
-   * waiting_external 到期复查：只唤醒 review 做一手只读复查，不释放 hold。未满足时原地续排（指数退避封顶 24h）。
-   * @returns `rechecked` 已触发复查并续排；`waiting` 未到期；`skip` 非 external / 不适用 / 已被并发改写。
-   */
-  private async maybeRecheckExternalHold(ticket: Ticket): Promise<'rechecked' | 'waiting' | 'skip'> {
-    const hold = ticket.hold
-    if (!hold || hold.kind !== 'waiting_external' || ticket.attention) return 'skip'
-    const nextAt = hold.nextCheckAt ? Date.parse(hold.nextCheckAt) : NaN
-    const base = Date.parse(hold.lastCheckedAt ?? hold.at)
-    const every = hold.recheckEveryMs ?? HOLD_EXTERNAL_RECHECK_MS
-    const dueMs = Number.isFinite(nextAt) ? nextAt : (Number.isFinite(base) ? base + every : 0)
-    if (dueMs > Date.now()) return 'waiting'
-    // 到期：先 bump（atomic）再通知 review。即使通知失败，下次 tick 也按新的 nextCheckAt 排期，不会风暴重发。
-    const at = now()
-    const nextEvery = Math.min((hold.recheckEveryMs ?? HOLD_EXTERNAL_RECHECK_MS) * 2, HOLD_EXTERNAL_RECHECK_MAX_MS)
-    const nextCheckAt = new Date(Date.parse(at) + nextEvery).toISOString()
-    let bumped = false
-    this.host.store.atomic(() => {
-      const current = this.host.store.tickets.get(ticket.id)
-      if (!current || current.ended || current.hold?.at !== hold.at || current.hold.kind !== 'waiting_external') return
-      // 只刷新复查排期字段；不改 at/sinceAt/reason/kind/watchTickets/wakeAt/staleAfterMs。
-      current.hold = { ...current.hold, lastCheckedAt: at, recheckEveryMs: nextEvery, nextCheckAt }
-      current.updatedAt = at
-      this.host.store.tickets.save(current)
-      bumped = true
-    })
-    if (!bumped) return 'skip'
-    const keyDue = Number.isFinite(dueMs) && dueMs > 0 ? dueMs : Date.parse(at)
-    try {
-      if (!this.host.context.agents.get(reviewSessionId(ticket.id) as SessionId)) await this.ensureReview(ticket)
-      await this.promptReview(ticket, key('hold-recheck', ticket.id, hold.at, String(keyDue)),
-        `【hold 外部等待复查】工单 ${ticket.id} 的外部等待已到复查点（hold at ${hold.at}，本次排期 ${new Date(keyDue).toISOString()}）。\n`
-        + `等待原因：${hold.reason}\n`
-        + '请先做一手只读复查：条件已满足就用 orchestrator_authorize 写明下一步恢复执行（会解除 hold）；需要结单按既有流程。'
-        + '若未满足，不要调用 orchestrator_review_result 或 orchestrator_authorize，也不要重挂/修改 hold；hold 保持不动，'
-        + '本轮直接结束即可，调度器已续排下一次复查；不要打扰前厅/主人，不要重复派工。')
-    } catch (error) { this.host.context.logger.warn('dsh-superagent: the external-hold recheck prompt for %s failed: %s', ticket.id, String(error)) }
-    return 'rechecked'
-  }
-
-
-  /**
-   * Keeps one check alive for a hold that may end by itself (a wake time, watched tickets, executors going quiet), so a
-   * ticket nobody writes to is still re-judged: the event path stays first, this is the periodic floor.
-   * waiting_external 不释放 hold，但也要周期复查：nextCheckAt 到点唤醒 review 复查，未满足再由 review 续挂并退避。
-   * 所有定时器统一 6h 分片，避免 Node.js 32 位 setTimeout 溢出（超 ~24.8 天会立即误触发）。
-   */
-  private scheduleHoldCheck(ticket: Ticket): void {
-    const hold = ticket.hold
-    if (!hold) return
-    let delay: number
-    if (hold.kind === 'waiting_external') {
-      const nextAt = hold.nextCheckAt ? Date.parse(hold.nextCheckAt) : NaN
-      if (Number.isFinite(nextAt)) {
-        delay = nextAt - Date.now()
-      } else {
-        // 缺失 nextCheckAt 的旧 hold：按 lastCheckedAt/at + recheckEveryMs 推算；算不出就视为立即到期。
-        const base = Date.parse(hold.lastCheckedAt ?? hold.at)
-        const every = hold.recheckEveryMs ?? HOLD_EXTERNAL_RECHECK_MS
-        delay = Number.isFinite(base) ? base + every - Date.now() : 1_000
-      }
-    } else {
-      const silence = holdSilenceMs(ticket, Date.now())
-      const wakeAt = hold.kind === 'waiting_schedule' && hold.wakeAt ? Date.parse(hold.wakeAt) : NaN
-      // 至少隔一分钟：达到解冻上限的 hold 不会被这里带成每轮立即重排的死循环。
-      delay = Number.isFinite(wakeAt) ? Math.max(1_000, wakeAt - Date.now())
-        : hold.kind === 'waiting_tickets' ? HOLD_WORKER_STALE_MS
-          : Math.max(60_000, (hold.staleAfterMs ?? HOLD_WORKER_STALE_MS) - silence)
-    }
-    const slice = Math.min(Math.max(1_000, delay), HOLD_RECHECK_TIMER_SLICE_MS)
-    const pending = this.swarmTimers.get(ticket.id)
-    if (pending !== undefined) clearTimeout(pending)
-    const timer = setTimeout(() => { this.swarmTimers.delete(ticket.id); this.requestSwarmTick(ticket.id) }, slice)
-    timer.unref?.()
-    this.swarmTimers.set(ticket.id, timer)
-  }
-
 
   /**
    * After a review stamping call: a passing verdict records the board's closing event, and every call is a chance to
@@ -600,6 +560,32 @@ export abstract class ExecutorSwarm extends ExecutorCore {
   }
 
 
+  /**
+   * Immediately continues an interrupted seat from its breakpoint (2026-12-27): the seat's turn ended aborted while a
+   * task card is still `doing` under it, so the same Session is re-prompted instead of waiting out the stall window.
+   * Runs at most once per task revision (`seatResumes`); the normal scheduler nudge / reclaim still owns later silence.
+   */
+  protected async resumeInterruptedSeat(ticketId: string, agent: Agent): Promise<void> {
+    if (this.host.closing() || this.host.paused() || !this.swarm()) return
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket)) return
+    const board = this.host.swarm.board(ticketId).state
+    const task = cardsOfSeat(board, agent.id).find(card => card.state === 'doing')
+    if (!task) return
+    const keyOf = `${ticketId}:${task.taskId}:${task.rev}`
+    if (this.seatResumes.has(keyOf)) return
+    this.seatResumes.add(keyOf)
+    this.swarmActivity.set(agent.id, Date.now())
+    this.swarmActivity.set(task.taskId, Date.now())
+    const delivered = await this.promptSeat(agent.id, key('swarm-nudge', ticketId, task.taskId, task.rev),
+      `【断点续接】你上一轮被中断了，看板任务 ${task.taskId}「${task.title}」仍在你手上（doing）。`
+      + '从断点继续，不要从头重做；完成后用 swarm_board done 并附证据，做不下去用 drop 写清 why。'
+      + `工单目标：${ticket.mandate.scope}`)
+    if (!delivered) {
+      this.seatResumes.delete(keyOf)
+      this.host.context.logger.warn('dsh-superagent: seat %s of %s could not be continued after an interrupted turn', agent.id, ticketId)
+    }
+  }
   /** The message that hands one task to a seat. */
   private pushText(ticket: Ticket, task: TaskView, retry: boolean): string {
     const needs = task.needs.length ? `依赖（已满足）：${task.needs.join(', ')}` : '依赖：无'

@@ -1,10 +1,10 @@
 /** Overview view: active system problems, tickets awaiting human action, executor load, and 24-hour trigger flow. */
-import { reasonText, ticketStage, type Decision, type Thread } from '../../core/index.ts'
+import { holdCovers, reasonText, ticketIdMatches, ticketStage, watchedTickets, type Decision, type Thread, type Ticket } from '../../core/index.ts'
 import type { Health } from '../../sources/host.ts'
 import type { SetupProblem } from '../../setup.ts'
 import { anyoneAllowed } from '../../policy.ts'
 import type { Store } from '../store.ts'
-import { awaitingEval, dayAgo, newestFirst, ownersOf, snapshot, threadSummary, type ViewHost } from './records.ts'
+import { awaitingEval, dayAgo, newestFirst, ownersOf, snapshot, threadSummary, type Snapshot, type ViewHost } from './records.ts'
 import { sourceHealth, type HealthMap } from './sources.ts'
 import { ticketRow, type ExecutorLoad } from './tickets.ts'
 import { preview } from './text.ts'
@@ -30,6 +30,39 @@ export function evalsHealth(store: Store, now = Date.now()): Health {
   const latest = open[0]!.decision
   return { state: 'error', at: latest.at, detail: `${open.length} Eval(s) unavailable in the last hour without a later judgement; `
     + `the latest on ${latest.threadKey}: ${reasonText(latest.reason)}` }
+}
+/**
+ * The overview's ticket queue (2026-12-27): every open ticket, with `phase` `running` for working tickets and `waiting`
+ * for the rest (idle, a person's answer, a review's pre-close). `parent` names the live prerequisite ticket a covering
+ * hold waits for (the first watched ticket), so the panel shows it as that ticket's second-level queue; a root entry has
+ * `parent: null`. A cycle falls back to roots, so every ticket stays visible exactly once. Entries are in acceptance order.
+ */
+export function ticketQueue(view: Snapshot, open: readonly Ticket[]) {
+  const raw = new Map<string, string | null>()
+  for (const ticket of open) {
+    const watches = ticket.hold && holdCovers(ticket) ? watchedTickets(ticket).ids : []
+    const parent = watches.flatMap(id => {
+      const target = open.find(item => ticketIdMatches(id, item.id))
+      return target && target.id !== ticket.id ? [target.id] : []
+    })[0] ?? null
+    raw.set(ticket.id, parent)
+  }
+  const parentOf = (id: string): string | null => {
+    const start = raw.get(id) ?? null
+    const seen = new Set([id])
+    let current = start
+    while (current) {
+      if (seen.has(current)) return null
+      seen.add(current)
+      current = raw.get(current) ?? null
+    }
+    return start
+  }
+  return [...open].sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id)).map(ticket => ({
+    ticket: ticketRow(view, ticket),
+    phase: ticketStage(ticket).stage === 'working' ? 'running' as const : 'waiting' as const,
+    parent: parentOf(ticket.id),
+  }))
 }
 /**
  * Builds the operator overview: active system problems, tickets awaiting human action, executor load, and 24-hour trigger flow.
@@ -71,7 +104,7 @@ export function overview(host: ViewHost, health: HealthMap, policyVersionValue: 
   const judgement = store.read.flow(since)
   return {
     problems,
-    person: open.filter(ticket => ticketStage(ticket).stage === 'person').map(ticket => ticketRow(view, ticket)),
+    queue: ticketQueue(view, open),
     executor: { ...load, maxWorkers: settings.executor.maxWorkers, idle: open.filter(ticket => ticketStage(ticket).stage === 'idle').length },
     flow: { received, filtered, triggers: received - filtered, judged: judgement.judged, accepted: judgement.accepted,
       evaluating: evaluating.length, dropped: store.read.droppedSince(since) },

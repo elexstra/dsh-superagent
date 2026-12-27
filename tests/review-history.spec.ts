@@ -79,3 +79,17 @@ it('shows a candidate card the open tickets that live outside its own thread', a
   const card = h.relays(h.runtime.masterId).filter(item => item.kind === 'candidate').at(-1) as { open_tickets?: { title: string; ticket_id: string }[] }
   expect(card.open_tickets?.map(item => item.title)).toContain('@bot 修一下回归')
 })
+
+it('shows close-guard refusals as a read-only fact', async () => {
+  const older = await accepted('@bot 触发关单门卫', 'guarded')
+  const ticket = h.runtime.store.tickets.get(older.id)!
+  ticket.closeGuard = [{ at: '2026-12-27T02:00:00.000Z', entry: 'review', blocking: 't-1(doing), seat-1(busy)', code: 'swarmNotSettled' }]
+  h.runtime.store.tickets.save(ticket)
+  const current = await accepted('@bot 看看门卫记录', 'read-guard')
+  const whole = await h.runTool(`review-${current.id}`, 'orchestrator_review_history', { ticket_id: older.id }) as {
+    close_guard_refusals?: { at: string; entry: string; blocking: string; code: string }[]
+  }
+  expect(whole.close_guard_refusals).toEqual([
+    { at: '2026-12-27T02:00:00.000Z', entry: 'review', blocking: 't-1(doing), seat-1(busy)', code: 'swarmNotSettled' },
+  ])
+})

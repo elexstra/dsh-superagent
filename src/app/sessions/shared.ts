@@ -343,7 +343,7 @@ export function reviewPrompt(ticket: Ticket): string {
   // 2026-12-07 蜂群：派发面是「起自己的子代理」，其余判据与审查不变。
   // 派发细则只在工单启动消息（`DshExecutor.startReview`）里写一份：这里每轮都进静态前缀，重复一遍就重复付税
   // （tax 口径见 tests/tax.spec.ts）。这里只留每轮都要在的骨架，核心动作不丢。
-  const dispatch = `先读工单与判据，再按写面拆活，用 subagent 起执行体（一个执行体一个 worktree）。席位自带 dsh-superagent-swarm 技能与看板工具，宿主调度器负责派发与回收。派完结束本轮，不要 wait；继续等：用 orchestrator_review_result 的 question+attention_check 标 blocked，写明建议的 hold 形态（kind、watch_tickets 或 wake_at、stale_after_ms），由 orchestrator 落 hold；只回文字不算决策`
+  const dispatch = `先读工单与判据，再按写面拆活，用 subagent 起执行体（一个执行体一个 worktree）。席位自带 dsh-superagent-swarm 技能与看板工具，宿主调度器负责派发与回收。派完结束本轮，不要 wait；继续等：用 orchestrator_review_result 的 question+attention_check 标 blocked；若确需等另一张工单，写明建议的前置工单 id（watch_tickets，hold 必须带前置工单）；子代理在跑时不需要 hold，结束本轮即可（完成通知会送达），由 orchestrator 落 hold；只回文字不算决策`
   return `你是 dsh-superagent 的 review 层，负责工单 ${ticket.id} 直到问题修复闭环。
 
 工单要求：${ticket.mandate.scope}

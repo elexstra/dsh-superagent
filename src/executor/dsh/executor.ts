@@ -12,6 +12,7 @@ import { watchForgeReviews } from '../forge-cr.ts'
 import { now } from './core.ts'
 import { reviewOfSession, ticketOfSession, workerSessionId } from './ids.ts'
 import { ExecutorModel } from './model.ts'
+import { interrupted } from './turns.ts'
 import { STAMP_TOOLS } from './stamps.ts'
 /**
  * Executes ticket assignments in persistent per-ticket DSH worker sessions and isolated workspace directories.
@@ -65,7 +66,11 @@ export class DshExecutor extends ExecutorModel implements Executor {
       // 跳过它，免得主会话每次收尾都去扫一遍在办工单。
       if (agent.session?.header?.parentSession !== undefined) {
         const seatTicket = this.seatTicketOf(agent)
-        if (seatTicket !== undefined) this.requestSwarmTick(seatTicket)
+        if (seatTicket !== undefined) {
+          this.requestSwarmTick(seatTicket)
+          // 2026-12-27（快速断点续接）：席位上一轮被中断且名下的 doing 卡还在，立即续接同一会话（每任务版本一次）。
+          if (interrupted(agent)) void this.background(this.resumeInterruptedSeat(seatTicket, agent))
+        }
       }
     }))
     // A person's message typed into a worker's Session, which the ticket does not record.
@@ -208,8 +213,7 @@ export class DshExecutor extends ExecutorModel implements Executor {
       // 蜂群模式下普通工单没有 worker 会话，链条停在 review 层：它欠着一步、或被重载打断了轮次时，由这里续上。
       if (swarm && !maintenanceTicket(ticket)) {
         // 热重载后从 KV 重放看板与调度器状态，接着调度；已 hold / 在等人的单不唤醒，由人的回答或新授权再触发。
-        // 2026-12-19（hold-wake）：hold 若已等不到它的等待对象（执行体随重载停了、前置单结了、wakeAt 过了），
-        // 先解除再续接，不再一律跳过（见 `wakeHeld`）。
+        // 2026-12-27：hold 只等前置工单；前置单已全部结束或 hold 没指名前置单时先解除再续接（见 `wakeHeld`）。
         const holdAt = ticket.hold?.at
         const woken = this.wakeHeld(ticket)
         if (woken && holdAt) void this.background(this.announceHoldWake(woken, holdAt, woken.holdReleases?.at(-1)?.why ?? ''))

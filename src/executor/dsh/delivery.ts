@@ -6,13 +6,14 @@
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { latestAssignment, liveTicket, maintenanceTicket, PREPARE_FAILED, processErrorCode, runningAssignment, waitsForPerson } from '../../core/index.ts'
 import type { AssessmentOutcome, Assignment, InterruptionCause, Ticket, TicketInput } from '../../core/index.ts'
 import { runAsWorker, verifyDirectory } from '../../infra/environment.ts'
 import { noticeText } from '../../infra/text.ts'
 import { KV } from '../../kv.ts'
 import { Later } from '../../app/effects.ts'
+import { executionRoot } from '../../app/execution-environment.ts'
 import { reanchorScheduler } from '../../swarm/scheduler.ts'
 import { agentsOf, collectJob, runningJobs, stopBackground, stopSubagents, until } from '../background.ts'
 import { bindForgeChangeRequest } from '../forge-cr.ts'
@@ -91,7 +92,15 @@ export abstract class ExecutorDelivery extends ExecutorSwarm {
   prepareFollowup(ticket: Ticket, source: Ticket): Ticket {
     const from = source.execution!
     const name = `${from.name}-followup-${ticket.id.slice(0, 8)}`
-    return { ...ticket, execution: { name, directory: join(dirname(from.directory), name),
+    // A source that sits directly in the execution root has no workspace folder (the pre-floor layout). Keeping the
+    // follow-up in that same root would pile more ticket dirs there, so fall back to `maintenance` like ordinary accepts.
+    const root = executionRoot(this.host.store.settings(), this.host.machine.stateDir)
+    const parent = dirname(from.directory)
+    const inRoot = process.platform === 'win32'
+      ? resolve(parent).toLowerCase() === resolve(root).toLowerCase()
+      : resolve(parent) === resolve(root)
+    const directory = join(inRoot ? join(root, 'maintenance') : parent, name)
+    return { ...ticket, execution: { name, directory,
       assignment: `Take up what ticket ${source.id} listed as follow-ups outside its mandate; this ticket's first Input carries them.` } }
   }
 
@@ -127,6 +136,7 @@ export abstract class ExecutorDelivery extends ExecutorSwarm {
    */
   reconcile(): void {
     this.holdHealth()
+    this.queueHealth()
     if (this.host.closing() || this.host.paused() || this.swarm()) return
     const now = Date.now()
     for (const ticket of this.host.store.tickets.open()) {

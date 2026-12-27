@@ -9,7 +9,7 @@ import { key, latestAssignment, latestReport, liveTicket, maintenanceTicket, MIS
 import type { Assignment, Ticket } from '../../core/index.ts'
 import { boardSummary } from '../../app/swarm.ts'
 import { killJobs, runningJobs, untilQuiet } from '../background.ts'
-import { BACKGROUND_LIMIT_MS, REVIEW_STALL_REDRIVE_MS } from './constants.ts'
+import { BACKGROUND_LIMIT_MS, RESUME_INTERRUPT_LIMIT, REVIEW_STALL_REDRIVE_MS } from './constants.ts'
 import { ExecutorDelivery } from './delivery.ts'
 import { deliveryMode, reviewKey, reviewSessionId, workerSessionId } from './ids.ts'
 import { STAMP_LIMIT, STAMP_TOOLS, type StampRole } from './stamps.ts'
@@ -26,9 +26,10 @@ export abstract class ExecutorRounds extends ExecutorDelivery {
    * turn ended normally. A held ticket, or one waiting on a person, keeps waiting: only a person's answer is a step
    * there, as `pendingReview` judges.
    * @param why - 'reload' after a reload or restart, 'stall' for the periodic re-drive of a review nothing wakes any
-   * more (see `stallReview`): only the continuation text differs, the delivery is the same one.
+   * more (see `stallReview`), 'interrupt' for the immediate continuation of an aborted review turn: only the
+   * continuation text differs, the delivery is the same one.
    */
-  protected async resumeReview(ticket: Ticket, why: 'reload' | 'stall' = 'reload'): Promise<void> {
+  protected async resumeReview(ticket: Ticket, why: 'reload' | 'stall' | 'interrupt' = 'reload'): Promise<void> {
     // 重载续接与周期重叫可能在同一毫秒里各走一条路进来（`resume()` 与蜂群 tick）：只让先到的投一投。否则两次各自算出
     // 的「已投次数」相同、拿到同一个 message id，投递层按 id 去重后留下的那一条文案不一定对得上来源。
     if (this.delivering.has(ticket.id)) return
@@ -37,7 +38,7 @@ export abstract class ExecutorRounds extends ExecutorDelivery {
   }
 
   /** The continuation delivery itself, once no other one for this ticket is in flight (see `resumeReview`). */
-  private async deliverContinuation(ticket: Ticket, why: 'reload' | 'stall'): Promise<void> {
+  private async deliverContinuation(ticket: Ticket, why: 'reload' | 'stall' | 'interrupt'): Promise<void> {
     const reviewId = reviewSessionId(ticket.id)
     const agent = this.host.context.agents.get(reviewId as SessionId)
     const pendingStep = this.pendingReview(ticket)
@@ -211,7 +212,13 @@ export abstract class ExecutorRounds extends ExecutorDelivery {
     // 2026-12-19（维修单 a288f82a）：被 abort 的轮次不是 review 的选择。蜂群里它由 `resumeReview` 从落盘历史续接，
     // 门槛既不该记一次漏戳，也不该发那条误导性的打回；正常结束的轮次照旧过 2026-11-24 的硬门槛。
     // 非蜂群没有这条续接，照旧打回，免得工单卡死。
-    if (this.swarm() && interrupted(agent)) return
+    if (this.swarm() && interrupted(agent)) {
+      // 2026-12-27（快速断点续接）：review 轮次被中断时当场续接同一会话，不再静默等 10 分钟的 stall 重叫；
+      // 同一 step 的快速续接次数由 RESUME_INTERRUPT_LIMIT 限住，之后交给 stall 节流。
+      const attempts = resumeDeliveries(agent, stored.id, this.stepOf(stored), step).count
+      if (attempts < RESUME_INTERRUPT_LIMIT) await this.resumeReview(stored, 'interrupt')
+      return
+    }
     this.missed(stored, agent.id, 'review', this.reviewText(step, stored))
   }
 

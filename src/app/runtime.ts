@@ -817,8 +817,7 @@ export class Runtime extends Service implements SourceHost {
     /** 主会话这一轮留给防空喊守卫的读数：轮次、调过的工具（callId → 名字）、是否成功动过手、最后一条正文、是否已纠偏（见 `correctAirAsk`）。 */
     const airAsk = { turn: 0, calls: new Map<string, string>(), acted: false, lastText: '', corrected: false }
     ctx.on('session/event', (session, event) => {
-      // 执行体完成/退出通知（source kind `subagent-settled` / `tool-jobs`）也喂快通道：waiting_workers 假挂起即时解冻，
-      // 不等下一轮 15 分钟巡检（架构 §3.1）。
+      // 执行体完成/退出通知（source kind `subagent-settled` / `tool-jobs`）也喂快通道，不等下一轮 15 分钟巡检（架构 §3.1）。
       if (event.type === 'user/message') {
         const settled = (event.data.source as { kind?: string } | undefined)?.kind
         if (settled === 'subagent-settled' || settled === 'tool-jobs') this.maintenance?.onEvent('executor-settled')
@@ -1079,17 +1078,34 @@ export class Runtime extends Service implements SourceHost {
       if (!maintenanceTicket(ticket) || ticket.ended || ticket.revoked || ticket.hold || ticket.attention) continue
       const assignment = latestAssignment(ticket)
       const report = assignment?.report
-      if (!assignment || report?.state !== 'ready') continue
+      if (!assignment || !report) continue
       const reportAt = Date.parse(report.at)
       if (!Number.isFinite(reportAt) || nowMs - reportAt < MAINTENANCE_REPORT_NUDGE_MS) continue
-      const reportKey = `${assignment.id}:${report.at}`
+      const reportKey = `${assignment.id}:${report.state}:${report.at}`
       const last = this.maintenanceNudges.get(ticket.id)
       if (last?.key === reportKey && nowMs - last.at < MAINTENANCE_REPORT_NUDGE_MS) continue
-      this.maintenanceNudges.set(ticket.id, { key: reportKey, at: nowMs })
-      this.sessions.relay(key('maintenance-nudge', ticket.id, reportKey, String(Math.floor(nowMs / MAINTENANCE_REPORT_NUDGE_MS))),
-        `【维修单续办】维修单 ${ticket.id} 的 worker 已报 ready（assignment ${assignment.id}，${report.at}），但工单仍未关闭。\n`
-        + `报告摘要：${report.summary.slice(0, 1500)}\n`
-        + '请按维护流程复核并调用 orchestrator_maintenance_close（带重跑命令与实际输出）关单，或用 orchestrator_authorize 继续派工；不要只结束本轮。')
+      const window = String(Math.floor(nowMs / MAINTENANCE_REPORT_NUDGE_MS))
+      if (report.state === 'ready') {
+        this.maintenanceNudges.set(ticket.id, { key: reportKey, at: nowMs })
+        this.sessions.relay(key('maintenance-nudge', ticket.id, reportKey, window),
+          `【维修单续办】维修单 ${ticket.id} 的 worker 已报 ready（assignment ${assignment.id}，${report.at}），但工单仍未关闭。\n`
+          + `报告摘要：${report.summary.slice(0, 1500)}\n`
+          + '请按维护流程复核并调用 orchestrator_maintenance_close（带重跑命令与实际输出）关单，或用 orchestrator_authorize 继续派工；不要只结束本轮。')
+      } else if ((report.state === 'blocked' || report.state === 'failed')
+        && assignment.state === 'running' && ticket.undelivered.length === 0
+        && this.ctx.agents.get(workerSessionId(ticket.id) as SessionId)?.status !== 'running') {
+        // 2026-12-27（维修单 6ae40692）：worker 报 blocked/failed 后工单归 orchestrator 裁决；它可能把工单挂在
+        // 前置工单的 hold 上，而前置结案解除 hold 后没有任何输入会再叫醒 worker，orchestrator 又误以为它会自己复测。
+        // 在这里补一条待指令提醒，逼它 authorize 下一步或按 ready 报告关单，不再让维修单在队列里空转。
+        const release = ticket.holdReleases?.at(-1)
+        this.maintenanceNudges.set(ticket.id, { key: reportKey, at: nowMs })
+        this.sessions.relay(key('maintenance-wait', ticket.id, reportKey, release?.at ?? '', window),
+          `【维修单待指令】维修单 ${ticket.id} 的 worker 已报 ${report.state} 后停住（assignment ${assignment.id}，${report.at}），`
+          + `当前无 hold、无待投递输入，worker 也不在运行${release ? `；上次 hold 已于 ${release.at} 自动解除` : ''}。它不会自己复测或交 ready。\n`
+          + `报告摘要：${report.summary.slice(0, 1500)}\n`
+          + '请裁决：要它继续就用 orchestrator_authorize 把下一步写成 instruction（例如按一手来源重跑探针并报 ready）；'
+          + '只有最新报告是 ready 后才能用 orchestrator_maintenance_close 关单，确需人拍板的按既有提问流程上报。')
+      }
     }
   }
 

@@ -89,12 +89,11 @@ export function canRetry(ticket: Ticket): boolean {
   return !ticket.ended && (waitsForPerson(ticket) || !!ticket.delivery)
 }
 
-// ---- hold 自愈（2026-12-19，hold-wake）----
+// ---- hold 判定与释放（2026-12-19，2026-12-27 收紧为前置工单依赖）----
 //
-// The review layer's hold used to be a wall: after a reload every held ticket was skipped, so a hold waiting on
-// executors that the reload had stopped (or on prerequisite tickets that had already ended) never woke again. These are
-// the pure judgements shared by the executor that releases a hold, the inspection probe that reports one, and the
-// repair bridge that thaws it; each caller only supplies what it can read.
+// A hold now only waits for the prerequisite tickets it names (watchTickets): the executor releases it as soon as they
+// all ended, and releases a hold that names none at all. These are the pure judgements shared by the executor that
+// releases a hold, the inspection probe that reports one, and the repair bridge that thaws it.
 
 /** Silence after which a hold on internal work counts as abandoned: the executors are gone and nothing moved it. */
 export const HOLD_WORKER_STALE_MS = 30 * 60_000
@@ -144,11 +143,6 @@ export interface HoldJudgement {
 const TICKET_ID_IN_TEXT = /\b(?=[0-9a-f]*\d)[0-9a-f]{8}(?:[0-9a-f]{24})?\b/gi
 /** Whether `id` names `ticketId`: the same id, or the 8-character prefix an old reason printed. */
 export const ticketIdMatches = (id: string, ticketId: string): boolean => id === ticketId || (id.length === 8 && ticketId.startsWith(id))
-/** Words a reason uses when it waits on executors or seats, which a reload can stop. */
-const WAITING_WORKERS_TEXT = /执行体|席位|子代理|子会话|worker|subagent|seat|executor/i
-/** Words a reason uses when it declares an external wait, which this installation cannot end. */
-const EXTERNAL_WAIT_TEXT = /外部|上游|宿主|窗口|计划|定时|备份|等人|等待人|人工|审批|部署|发布|恢复启动|external|schedule|backup|waiting for a person/i
-
 const hours = (ms: number): string => (ms / 3_600_000).toFixed(1)
 /**
  * The watched tickets of a hold: its structured `watchTickets`, or for an old record the 8-character ticket ids its
@@ -200,69 +194,22 @@ export function holdReleaseStreak(ticket: Pick<Ticket, 'holdReleases'>, windowMs
 }
 
 /**
- * Whether a ticket's executors count as alive: a running executor Session when the caller can read both the live
- * Sessions and the ticket's executor list, else an open assignment. The live set alone decides nothing about a ticket
- * whose executors are unknown: with no list it would read as "no executor alive" and thaw a hold that may be working.
- */
-function liveExecutors(ticket: Ticket, input: HoldJudgement): boolean {
-  const executors = input.executorSessions
-  if (input.liveSessions && executors?.length) return executors.some(id => input.liveSessions!.has(id))
-  return ticket.assignments.some(assignment => assignment.state === 'running' || assignment.state === 'pending')
-}
-
-/**
  * Judges a hold that still covers its step (see `holdCovers`):
- * - `waiting_external`, or an old reason declaring an external wait, is a legitimate wait (`waiting`);
- * - `waiting_schedule` wakes once `wakeAt` plus the grace passed, and warns when it has no readable `wakeAt`;
- * - `waiting_tickets` wakes once every watched ticket ended (structured, or read from an old reason's ticket ids);
- * - `waiting_workers` (or an old reason about executors) wakes when no executor Session is alive and it has been silent
- *   for `staleAfterMs` (30 minutes by default); given only `liveSessions` without the ticket's executor list it keeps the
- *   assignment inference, so an unreadable Session table never thaws a hold by itself;
- * - a hold with no structure warns after 6 hours and is a mismatch after 24, unless its reason declares an external wait.
+ * - a hold that names no ticket to wait for is not an allowed wait any more (2026-12-27): `wake` releases it;
+ * - `wake` once every watched ticket ended (only the structured `watchTickets` field counts; a legacy reason's text
+ *   never makes a hold wait, and ids from it — including dates like 20261226 — cannot pin a ticket);
+ * - otherwise `waiting`.
  * A hold no later report, Input or authorization covers is `none`: it already moved on and is judged as before.
  */
 export function judgeHold(ticket: Ticket, input: HoldJudgement): HoldVerdict {
   const hold = ticket.hold
   if (!hold || ticket.ended || !holdCovers(ticket)) return { state: 'none' }
-  const silence = holdSilenceMs(ticket, input.now), holdAt = hold.at
-  // waiting_external 的周期复查由 executor 的 scheduleHoldCheck/runSwarmTick 负责（到点唤醒 review 复查、续排 nextCheckAt），
-  // 不是“等待已结束”——judgeHold 永远不把它判成 wake。
-  if (hold.kind === 'waiting_external') return { state: 'waiting', why: 'hold 声明等待外部事件（waiting_external）' }
-  if (hold.kind === 'waiting_schedule') {
-    const wakeAt = hold.wakeAt === undefined ? NaN : Date.parse(hold.wakeAt)
-    if (!Number.isFinite(wakeAt)) return { state: 'warn', why: 'hold 声明 waiting_schedule 但没有可解析的 wakeAt' }
-    const grace = input.scheduleGraceMs ?? 0
-    if (input.now < wakeAt + grace) return { state: 'waiting', why: `等待计划窗口 ${hold.wakeAt}` }
-    return { state: 'wake', kind: 'schedule', why: `wakeAt ${hold.wakeAt} 已到期 ${hours(input.now - wakeAt)}h 未唤醒`, holdAt }
+  const holdAt = hold.at
+  const watched = [...new Set((hold.watchTickets ?? []).map(id => id.trim()).filter(Boolean))]
+  if (!watched.length) {
+    return { state: 'wake', kind: 'tickets', why: 'hold 没有指名任何前置工单，无条件挂起已不允许', holdAt }
   }
-  if (hold.kind === 'waiting_tickets') {
-    const watched = watchedTickets(ticket)
-    if (!watched.ids.length) return { state: 'warn', why: 'hold 声明 waiting_tickets 但没有 watchTickets，reason 里也认不出 8 位单号' }
-    const open = watched.ids.filter(id => input.ended?.(id) !== true)
-    if (!open.length) return { state: 'wake', kind: 'tickets', why: `等待的前置单 ${watched.ids.join(', ')} 均已结束`, holdAt }
-    return { state: 'waiting', why: `仍在等前置单 ${open.join(', ')}` }
-  }
-  if (hold.kind === 'waiting_workers' || (!hold.kind && WAITING_WORKERS_TEXT.test(hold.reason))) {
-    if (liveExecutors(ticket, input)) return { state: 'waiting', why: '关联执行体/席位仍在跑' }
-    const threshold = hold.staleAfterMs ?? input.workerStaleMs ?? HOLD_WORKER_STALE_MS
-    if (silence < threshold) return { state: 'waiting', why: `无活执行体，静默 ${hours(silence)}h 未达阈值 ${hours(threshold)}h` }
-    return { state: 'wake', kind: 'workers', why: `等执行体但无活执行体/活席位，静默 ${hours(silence)}h ≥ ${hours(threshold)}h`, holdAt }
-  }
-  if (!hold.kind) {
-    const watched = watchedTickets(ticket)
-    if (watched.from === 'reason' && watched.ids.length) {
-      const open = watched.ids.filter(id => input.ended?.(id) !== true)
-      if (!open.length) return { state: 'wake', kind: 'tickets', why: `旧 hold 的 reason 点名前置单 ${watched.ids.join(', ')}，均已结束`, holdAt }
-      return { state: 'waiting', why: `旧 hold 仍在等前置单 ${open.join(', ')}` }
-    }
-    if (EXTERNAL_WAIT_TEXT.test(hold.reason)) return { state: 'waiting', why: 'reason 声明外部等待' }
-    if (silence >= (input.unstructuredStuckMs ?? HOLD_UNSTRUCTURED_STUCK_MS)) {
-      return { state: 'stuck', why: `无结构 hold 静默 ${hours(silence)}h ≥ ${hours(input.unstructuredStuckMs ?? HOLD_UNSTRUCTURED_STUCK_MS)}h 且未声明外部等待` }
-    }
-    if (silence >= (input.unstructuredWarnMs ?? HOLD_UNSTRUCTURED_WARN_MS)) {
-      return { state: 'warn', why: `无结构 hold 静默 ${hours(silence)}h ≥ ${hours(input.unstructuredWarnMs ?? HOLD_UNSTRUCTURED_WARN_MS)}h，未声明外部等待，请复核` }
-    }
-    return { state: 'waiting', why: '无结构 hold，静默尚短' }
-  }
-  return { state: 'waiting', why: `hold 声明 ${hold.kind}` }
+  const open = watched.filter(id => input.ended?.(id) !== true)
+  if (!open.length) return { state: 'wake', kind: 'tickets', why: `等待的前置工单 ${watched.join(', ')} 均已结束`, holdAt }
+  return { state: 'waiting', why: `仍在等前置工单 ${open.join(', ')}` }
 }

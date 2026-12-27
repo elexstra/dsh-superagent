@@ -11,7 +11,7 @@ import { decisionView, snapshot, threadSummary, ticketSummary, triggerView } fro
 import { basisFacts, executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
 import { threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
-import { overview } from '../src/app/views/overview.ts'
+import { overview, ticketQueue } from '../src/app/views/overview.ts'
 import { markdown, plain } from '../src/app/views/text.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { KV } from '../src/kv.ts'
@@ -477,4 +477,32 @@ it('projects the contract mailbox read-only: every envelope field, grouped by st
   expect(store.contracts.get(answered.id)).toEqual(answered)
   expect(store.contracts.list().map(item => item.status).sort())
     .toEqual(['answered', 'awaiting_owner', 'expired', 'open', 'superseded'])
+})
+
+
+it('projects the ticket queue: every open ticket, running or waiting, with the prerequisite ticket it waits under', () => {
+  const host = views()
+  live('a'); live('b'); live('c')
+  const future = new Date(Date.now() + 1000).toISOString()
+  const holdOn = (id: string, watch: string) => store.tickets.save({ ...store.tickets.get(id)!,
+    hold: { at: future, sinceAt: future, reason: `等 ${watch}`, kind: 'waiting_tickets', watchTickets: [watch] } })
+  store.tickets.save({ ...store.tickets.get('a')!, assignments: [{ id: 'asg', state: 'running', createdAt: at }] })
+  holdOn('b', 'a'); holdOn('c', 'b')
+  const view = snapshot(host)
+  const queue = ticketQueue(view, store.tickets.open())
+  expect(queue.map(item => [item.ticket.id, item.phase, item.parent as string | null]))
+    .toEqual([['a', 'running', null], ['b', 'waiting', 'a'], ['c', 'waiting', 'b']])
+  // A cycle in prerequisite links never hides a ticket: every member falls back to a root.
+  store.tickets.save({ ...store.tickets.get('a')!,
+    hold: { at: future, sinceAt: future, reason: '等 c', kind: 'waiting_tickets', watchTickets: ['c'] } })
+  expect(ticketQueue(snapshot(host), store.tickets.open()).map(item => [item.ticket.id, item.parent as string | null]))
+    .toEqual([['a', null], ['b', null], ['c', null]])
+  // A hold the ticket moved past (a newer report) no longer nests it under the old prerequisite.
+  const past = new Date(Date.now() - 1000).toISOString()
+  store.tickets.save({ ...store.tickets.get('b')!,
+    hold: { at: past, sinceAt: past, reason: '等 a', kind: 'waiting_tickets', watchTickets: ['a'] },
+    assignments: [{ id: 'asg2', state: 'running', createdAt: at,
+      report: { state: 'progress', summary: 'moved', at: new Date().toISOString() } }],
+    updatedAt: new Date().toISOString() })
+  expect(ticketQueue(snapshot(host), store.tickets.open()).find(item => item.ticket.id === 'b')!.parent).toBeNull()
 })

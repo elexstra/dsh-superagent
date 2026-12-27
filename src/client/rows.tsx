@@ -1,5 +1,5 @@
 /** Shared list rows for Tickets, Threads, and Decisions, plus Source fact chips and automated-message run folding. */
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { DecisionRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
 import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
@@ -7,10 +7,12 @@ import { usePanel } from './provider.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
 
-export function TicketLine({ ticket, question, onChanged, context, openPage = 'execution' }: {
+export function TicketLine({ ticket, question, onChanged, context, openPage = 'execution', children }: {
   ticket: TicketRow; question?: boolean; onChanged?: () => Promise<void>; context?: boolean
   /** Page the Ticket title opens; the maintenance page keeps its own records there. */
   openPage?: 'execution' | 'maintenance'
+  /** A second-level queue shown under this ticket (tickets whose prerequisite this ticket is). */
+  children?: ReactNode
 }) {
   const { t, call, navigate } = usePanel()
   const status = ticketMark(t, ticket)
@@ -57,6 +59,7 @@ export function TicketLine({ ticket, question, onChanged, context, openPage = 'e
           message={t('stopConfirm', { title: ticket.title })}
           onConfirm={() => after(call('POST tickets/:id/stop', { id: ticket.id }))} />}
       </>}</div>
+      {children && <div className="dt-ticket-subqueue">{children}</div>}
     </div>
   </li>
 }

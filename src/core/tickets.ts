@@ -15,7 +15,7 @@ import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import { publicChannel } from './channels.ts'
 import type { Replies } from './replies.ts'
-import { canRetry, holdCovers } from './stage.ts'
+import { canRetry, holdCovers, ticketIdMatches } from './stage.ts'
 import { isTerminal, settled as boardSettled } from '../swarm/board.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
@@ -940,11 +940,6 @@ export class Tickets extends EnginePart {
       this.repo.tickets.save(ticket)
       this.emit('ticket.review_settled', { ticketId, review: 'completed', outcome: pending.outcome, summary: pending.summary })
     } else {
-      // 2026-12-24（维修单 d930d160，来源 5fb17fca 07:46Z）：waiting_external hold 仍覆盖当前步时，
-      // review 的 passed=false 不是返工授权——外部等待复查未满足时常被用来写「保持等待」，照旧 authorize 会先
-      // 把 hold 删掉（authorizedAt 越过 hold.at，工单无 hold 无执行体，2h 后 stale-ticket 误报）。保持 hold 不动；
-      // 条件满足要恢复执行由 orchestrator_authorize 明确授权（它会解除 hold 并推进下一步）。
-      if (ticket.hold?.kind === 'waiting_external' && holdCovers(ticket)) return this.require(ticketId)
       // 退回 worker 继续：review 状态记 reworking，订单本身的生命周期状态不动（不 hold、不中断）。
       ticket.reviewState = { state: 'reworking', at: this.now() }
       this.repo.tickets.save(ticket)
@@ -973,6 +968,7 @@ export class Tickets extends EnginePart {
    * 关单门卫（2026-12-23，工单 2d820e5a）：预结案（`review` 通过）与正式关单（`close`）共用这一条判据。看板还有没做完
    * 的活（`settled` 为假：有卡不是 done/retired，或有卡停在 need）或还有席位正忙时拒收；没有看板、空看板与已结案
    * 的看板放行，普通工单不受影响。事故：05e9bfab 在子卡 doing、席位 busy 时被关成 completed（已 revoked）。
+   * 这里只做检查并抛错；拒收记录由 engine 层在 atomic 回滚之后落盘（见 `recordCloseGuardRefusal`），避免记录随回滚丢失。
    * @throws UserError 看板未收束（`swarmNotSettled`），值里点名阻塞的任务卡与席位。
    */
   private assertSwarmSettled(ticketId: string): void {
@@ -988,6 +984,19 @@ export class Tickets extends EnginePart {
     // 终态与 need 的口径只认 board.ts 的 `settled`，这里不另写一份。
     if (boardSettled(board) && !seats.length) return
     throw new UserError('swarmNotSettled', { blocking: [...cards, ...seats].join(', ') })
+  }
+
+  /**
+   * 记录一次关单门卫拒收（2026-12-27，工单 a18b06dd/cd9ef8c3）：由 engine 在 review/close 的 atomic 回滚之后调用，
+   * 独立提交，保证拒收事实不随失败事务丢失；只保留最近 5 条。放行路径不调用。
+   */
+  recordCloseGuardRefusal(ticketId: string, entry: 'review' | 'close', blocking: string): void {
+    this.repo.atomic(() => {
+      const ticket = this.require(ticketId)
+      const at = this.now()
+      ticket.closeGuard = [...(ticket.closeGuard ?? []), { at, entry, blocking, code: 'swarmNotSettled' as const }].slice(-5)
+      this.repo.tickets.save(ticket)
+    })
   }
 
   /**
@@ -1431,30 +1440,35 @@ export class Tickets extends EnginePart {
     return this.require(ticketId)
   }
   /**
-   * Record the orchestrator's decision that an open ticket keeps waiting (`orchestrator_authorize` with `hold`, 2026-12-09):
-   * nothing is delivered to the worker, no Assignment starts and `authorizedAt` stays, so the report the decision answered
-   * needs no verdict (see `DshExecutor.pendingReview`). 2026-12-20：只有 orchestrator（及人的明确指令）能落 hold，review
-   * 侧的调用由工具拒收；`hold.sinceAt` 记首次连续挂起的起点，反复续写不重置（见 `Ticket.hold`）。
-   * @throws UserError when the ticket is unknown or has ended.
+   * Record the orchestrator's decision that an open ticket waits for prerequisite tickets (`orchestrator_authorize` with
+   * `hold`, 2026-12-09; rewritten 2026-12-27). A hold only ever waits for live tickets: `watchTickets` is required,
+   * names other tickets that have not ended, and ending all of them activates this ticket. Unconditional holds (no
+   * prerequisite) and the old worker / schedule / external waits are refused. Nothing is delivered to the worker, no
+   * Assignment starts and `authorizedAt` stays, so the report the decision answered needs no verdict (see
+   * `DshExecutor.pendingReview`). The review layer cannot call this (see `orchestrator_authorize`).
+   * `sinceAt` is the start of the continuous stretch and is kept while the same step is still covered.
+   * @throws UserError when the ticket is unknown or has ended, the request is unconditional, or a watched ticket is
+   * unknown, this ticket itself, or already ended.
    */
   hold(ticketId: string, reason: string, request: HoldRequest = {}): Ticket {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (request.kind !== undefined && request.kind !== 'waiting_tickets') throw new UserError('holdPrerequisite')
+    const ids = [...new Set((request.watchTickets ?? []).map(id => id.trim()).filter(Boolean))]
+    if (!ids.length) throw new UserError('holdPrerequisite')
+    const all = this.repo.tickets.list()
+    const watchTickets = ids.map(id => {
+      const watched = all.find(item => ticketIdMatches(id, item.id))
+      if (!watched) throw new UserError('unknownTicket')
+      if (watched.id === ticketId) throw new UserError('holdSelf', { ticket: id })
+      if (watched.ended) throw new UserError('holdWatchEnded', { ticket: watched.id })
+      return watched.id
+    })
     const at = this.now()
-    const watchTickets = [...new Set((request.watchTickets ?? []).map(id => id.trim()).filter(Boolean))]
     // 2026-12-20：sinceAt 是首次连续进入 hold 的起点。旧 hold 仍覆盖当前这一步时沿用（刷新 / 续写不重置）；
     // 被新报告、Input 或授权推进过（等于已恢复执行），或根本没有旧 hold 时，从这一刻重新起算。
     const sinceAt = ticket.hold && holdCovers(ticket) ? ticket.hold.sinceAt ?? ticket.hold.at : at
-    // 2026-12-24：waiting_external 默认周期复查（2h），落 lastCheckedAt/nextCheckAt；显式传入字段照存。
-    const isExternal = request.kind === 'waiting_external'
-    const recheckEveryMs = isExternal ? (request.recheckEveryMs ?? HOLD_EXTERNAL_RECHECK_MS) : request.recheckEveryMs
-    const lastCheckedAt = isExternal ? (request.lastCheckedAt ?? at) : request.lastCheckedAt
-    const nextCheckAt = isExternal
-      ? (request.nextCheckAt ?? new Date(Date.parse(at) + (recheckEveryMs ?? HOLD_EXTERNAL_RECHECK_MS)).toISOString())
-      : request.nextCheckAt
-    ticket.hold = { at, sinceAt, reason, ...(request.kind ? { kind: request.kind } : {}), ...(watchTickets.length ? { watchTickets } : {}),
-      ...(request.wakeAt ? { wakeAt: request.wakeAt } : {}), ...(request.staleAfterMs === undefined ? {} : { staleAfterMs: request.staleAfterMs }),
-      ...(recheckEveryMs === undefined ? {} : { recheckEveryMs }), ...(lastCheckedAt ? { lastCheckedAt } : {}), ...(nextCheckAt ? { nextCheckAt } : {}) }
+    ticket.hold = { at, sinceAt, reason, kind: 'waiting_tickets', watchTickets: [...new Set(watchTickets)] }
     ticket.updatedAt = at
     this.repo.tickets.save(ticket)
     return this.require(ticketId)

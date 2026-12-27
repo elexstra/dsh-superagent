@@ -290,7 +290,7 @@ export function deadHoldOf(ticket: Ticket, input: HoldJudgement): DeadHoldVerdic
   if (verdict.state === 'wake') {
     const code = verdict.kind === 'workers' ? 'dead_hold_workers' : verdict.kind === 'tickets' ? 'dead_hold_prereq' : 'dead_hold_schedule'
     const summary = code === 'dead_hold_workers' ? `挂起等执行体但无活执行体/活席位（${ticket.id}）`
-      : code === 'dead_hold_prereq' ? `挂起等前置单但所引前置单均已结束（${ticket.id}）`
+      : code === 'dead_hold_prereq' ? `挂起的前置工单条件不成立（没有指名或所引前置单均已结束）（${ticket.id}）`
         : `挂起的 wakeAt 已过期未唤醒（${ticket.id}）`
     return { state: 'problem', code, errorCode: code, severity: 'mismatch', summary, why: verdict.why }
   }
@@ -355,11 +355,10 @@ const sessionStaleTicket: Probe = { id: 'session.stale-ticket', category: 'sessi
 } }
 
 /**
- * Open tickets whose hold waits on something already gone (2026-12-19, hold-wake): executors stopped by a reload, every
- * watched ticket ended, a wake time long overdue, or an unstructured hold silent for hours without declaring an external
- * wait. Since 2026-12-20 a declared wait is also judged by its length: a hold on executors over four hours without
- * progress, or any other hold over twelve (warn) and twenty-four hours (mismatch), is an anomaly instead of a licence
- * to wait for ever. A maintenance ticket is skipped, as in the stall probe: the repair must not open a repair for itself.
+ * Open tickets whose hold is not a valid wait (2026-12-27: a hold waits only for the prerequisite tickets it names):
+ * none named, or every watched ticket ended. A hold still waiting on a live prerequisite is also judged by its length:
+ * over twelve (warn) and twenty-four hours (mismatch) is an anomaly instead of a licence to wait for ever. A
+ * maintenance ticket is skipped, as in the stall probe: the repair must not open a repair for itself.
  */
 const sessionDeadHold: Probe = { id: 'session.dead-hold', category: 'session', run(deps, at) {
   if (deps.paused?.()) return healthy(this, at, '处理已暂停：暂停期间不判挂起')

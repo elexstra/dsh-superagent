@@ -506,6 +506,18 @@ describe('调度器', () => {
     expect(rejected.escalations).toEqual([])
     expect(rejected.grants).toEqual({})
   })
+
+  it('驳回的熔断暂停只被判决之后的新授权解除', () => {
+    const packet = { approvalId: 'ap:ticket:retry-cap:t1:1', ticketId: 'ticket', taskId: 't1', seatId: 'host', tier: 'bear' as const,
+      action: '任务 t1 已失败 / 回收 1 次（上限 1），是否继续重试或返工', risk: '无', evidence: 'head → 仍在',
+      options: [{ id: 'retry', label: '再试一次' }], createdAt: timeOf(6) }
+    const ask = { ...stamp(6, 'ask-1'), kind: 'ask' as const, packet, verdict: { state: 'revise' as const, by: 'review', at: timeOf(8) } }
+    const board = boardOf([open(1), seat(2, 'a'), add(3, 't1'), ask])
+    const paused: SchedulerState = { ...initialSchedulerState(), paused: true }
+    expect(stepScheduler(paused, { now: NOW, board, authorizedAt: timeOf(7) }).state.paused).toBe(true)
+    expect(stepScheduler(paused, { now: NOW, board }).state.paused).toBe(true)
+    expect(stepScheduler(paused, { now: NOW, board, authorizedAt: timeOf(9) }).state.paused).toBe(false)
+  })
 })
 
 describe('席位对账（僵尸 busy 自愈）', () => {

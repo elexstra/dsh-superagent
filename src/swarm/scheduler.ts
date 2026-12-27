@@ -258,6 +258,8 @@ export interface SchedulerTick {
    * 已经问满的次数照旧生效，不会被这一跳绕过。
    */
   pendingClose?: boolean
+  /** The ticket's latest authorization time; one newer than the last escalation verdict lifts a rejected / revise pause. */
+  authorizedAt?: string
 }
 
 function resolveConfig(partial: Partial<SchedulerConfig> | undefined): SchedulerConfig {
@@ -366,7 +368,9 @@ export function stepScheduler(state: SchedulerState, tick: SchedulerTick, partia
   // 0.5 已批复的熔断包不再扣着派发：answerEscalation 本该在批复时清包并重开窗口，但重载或写回丢失后
   //     paused 会永久 latch（维修单 a17d5bad：done 的 maxRetries=0 卡每轮都判触顶）。只有确实没有触顶任务
   //     时才清，否则第 3 步会重发同一审批通知；rejected / revise 的包保持暂停，等新的计划或授权。
-  if (next.paused && next.escalations.length) {
+  // 2026-12-27（队列维修）：旧的熔断包已移出而 paused 残留时，晚于最后判决的新授权就是「新的计划或授权」；
+  // 还要求唤醒预算有余量且没有触顶任务，否则下一轮会立即再次熔断。
+  if (next.paused) {
     const stuck = board.taskOrder.some(taskId => {
       const task = board.tasks[taskId]
       if (!task || isTerminal(task)) return false
@@ -374,10 +378,16 @@ export function stepScheduler(state: SchedulerState, tick: SchedulerTick, partia
       return attempts > 0 && attempts >= capOf(task, config, next.grants[taskId] ?? 0)
     })
     if (!stuck) {
+      const hadEscalation = next.escalations.length > 0
       const approved = new Set(board.approvals.filter(approval => approval.state === 'approved').map(approval => approval.approvalId))
       const left = next.escalations.filter(packet => !approved.has(packet.approvalId))
       if (left.length !== next.escalations.length) next.escalations = left
-      if (!left.length) next.paused = false
+      if (hadEscalation && !left.length) next.paused = false
+      else if (!hadEscalation && next.wakes < config.wakeBudget) {
+        const authorizedAt = tick.authorizedAt ? Date.parse(tick.authorizedAt) : NaN
+        const verdicts = board.approvals.flatMap(approval => approval.verdict ? [Date.parse(approval.verdict.at)] : []).filter(Number.isFinite)
+        if (Number.isFinite(authorizedAt) && verdicts.length && authorizedAt > Math.max(...verdicts)) next.paused = false
+      }
     }
   }
   if (next.paused) return { state: next, actions }

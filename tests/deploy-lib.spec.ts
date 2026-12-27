@@ -170,6 +170,22 @@ deployTest('installs the main build, and the ledger matches the installed files'
   expect(checked.stdout).toContain('与台账一致')
 })
 
+deployTest('status warns and exits non-zero when shared checkout has tracked dirty changes', () => {
+  commitInSource()
+  expect(run().status).toBe(0)
+  // Dirty a tracked file in the shared checkout (lib/ is gitignored, so touch a tracked file).
+  writeFileSync(join(repo, 'README.md'), 'dirty\n')
+  const checked = run(['status'])
+  expect(checked.status, checked.stderr).toBe(1)
+  expect(checked.stdout).toContain('警告：共享 checkout 有跟踪改动')
+  expect(checked.stdout).toContain(repo)
+  expect(checked.stdout).toContain('README.md')
+  expect(checked.stdout).toContain('共享 checkout 只承载 lib')
+  expect(checked.stdout).toContain('不要覆盖/回滚别人的改动')
+  // The ledger report is still printed (the dirty warning does not replace it).
+  expect(checked.stdout).toContain('台账最后一条')
+})
+
 deployTest('refuses a second deployment while one holds the lock, and reports the holder', async () => {
   commitInSource()
   const started = join(root, 'build-started')
@@ -270,6 +286,21 @@ deployTest('refuses to merge or build when the main worktree is dirty', () => {
   const result = run()
   expect(result.status).toBe(1)
   expect(result.stderr).toContain('main 的 worktree 不干净')
+})
+
+deployTest('refuses deploy when shared checkout has tracked dirty changes, with recovery guidance', () => {
+  commitInSource()
+  writeFileSync(join(repo, 'README.md'), 'dirty\n')
+  const result = run()
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stderr).toContain('共享 checkout 有跟踪改动，拒绝覆盖别人的改动')
+  expect(result.stderr).toContain('README.md')
+  expect(result.stderr).toContain('共享 checkout 只承载 lib')
+  expect(result.stderr).toContain('不要覆盖/回滚别人的改动')
+  expect(result.stderr).toContain('改动放工单 worktree')
+  // Nothing was installed and no ledger entry was written.
+  expect(ledger()).toEqual([])
+  expect(existsSync(join(repo, 'lib'))).toBe(false)
 })
 
 deployTest('refuses a build that main moved past', () => {

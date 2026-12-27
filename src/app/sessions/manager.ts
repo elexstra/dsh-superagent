@@ -286,6 +286,17 @@ export class Sessions {
     return live
   }
   /**
+   * 注册记录里属于本单的 review/worker 会话若不在归档集合里，说明用户 unarchive 过它：注册整条保留，不重归档、不删
+   * （2026-12-06 的门禁，d87b4138 / 6754d6f；2026-12-27 恢复，并把「必须都在归档集合」收窄到本单的 review/worker）。
+   * seat/子分身会话从不由 `archiveTicket` 归档，永远不在集合里，所以不参与这条门禁、不阻塞删除。
+   */
+  private keepsUnarchivedOwn(accounted: readonly SessionId[], ticketId: string, archived: ReadonlySet<string>): boolean {
+    return accounted.some((id) => {
+      const name = String(id)
+      return (reviewOfSession(name) === ticketId || ticketOfSession(name) === ticketId) && !archived.has(name)
+    })
+  }
+  /**
    * Archive a ticket's Sessions when it ends and drop the Workspace registration that grouped them: the sidebar sheds
    * a finished ticket entirely, while its logs, its directory, and its archive-set membership stay intact. Ending must
    * never delete a Session log — a resumed ticket still needs the conversation it was working on — and dropping a
@@ -318,6 +329,9 @@ export class Sessions {
     const target = directory ? resolve(directory) : undefined
     /** The Sessions the registration's record accounts, or `undefined` when it exposes no record to judge ownership by. */
     const accounted = (item: Registration): readonly SessionId[] | undefined => item.record?.sessionIds
+    // 归档集合按需读：结案路径在归档完一个 Session 之后才判归属，快照会把刚归档的那个当成「用户 unarchive 过」。
+    const stillArchived = (): ReadonlySet<string> =>
+      new Set<string>((registry as { archivedSessionIds?: readonly string[] }).archivedSessionIds ?? [])
     const failures: string[] = []
     for (const id of Sessions.ticketSessions(ticketId)) {
       // A Session whose archive failed keeps its registration: it still shows, and dropping its group would orphan it.
@@ -345,7 +359,9 @@ export class Sessions {
         const owning = registry.list().filter((item: Registration) => {
           const raw = accounted(item)
           if (raw === undefined || !raw.every(accountedId => mine.has(accountedId))) return false
-          return raw.includes(id as SessionId) || (target !== undefined && samePath(item.path, target))
+          if (!(raw.includes(id as SessionId) || (target !== undefined && samePath(item.path, target)))) return false
+          // 2026-12-27：本单的 review/worker 会话被用户 unarchive 过（不在归档集合里）时，注册整条保留，与 prune 同口径。
+          return !this.keepsUnarchivedOwn(raw, ticketId, stillArchived())
         })
         for (const workspace of owning) await registry.delete(workspace.id)
       } catch (error) { failures.push(`${id}: ${describeError(error)}`) }
@@ -383,6 +399,8 @@ export class Sessions {
    * `review|worker-<32hex>`。`archiveTicket` 只归档 review 与 worker，seat 会话永远进不了归档集合，而注册
    * record 又会被 seat 会话粘住，两条旧判据互相兜不住：这类注册既不在结案路径被删，也熬过每次启动，侧栏留下
    * 一个可见会话为空的文件夹。可见与否因此不再是判据的一部分：归属已结束工单就删。
+   * 2026-12-27（恢复 2026-12-06 的门禁，d87b4138 / 6754d6f）：归档集合这一条只对本单的 review/worker 生效——
+   * 它们不在集合里就是用户 unarchive 过，注册整条保留；seat/子分身不要求进集合，不阻塞删除（见 `keepsUnarchivedOwn`）。
    */
   async pruneEndedRegistrations(): Promise<number> {
     const registry = this.ctx.workspaceRegistry
@@ -396,6 +414,8 @@ export class Sessions {
         .filter((directory): directory is string => typeof directory === 'string')
       const liveDirs = folderOf(live)
       const endedDirs = folderOf(ended)
+      // 启动清理不归档任何会话：一次快照即可。
+      const stillArchived = new Set<string>((registry as { archivedSessionIds?: readonly string[] }).archivedSessionIds ?? [])
       const endedById = new Map(ended.map(ticket => [ticket.id, ticket]))
       // 执行体会话集合按工单缓存：seat 会话的名字里没有工单 id，只能问看板要，这里对每张工单最多问一次。
       const executors = new Map<string, Set<string>>()
@@ -430,7 +450,12 @@ export class Sessions {
         // 空注册没有会话可判归属：只剩路径这一条兜底，要求与某张结束工单的目录同路径。
         if (accounted.length === 0) {
           if (!endedDirs.some(directory => samePath(directory, item.path))) continue
-        } else if (owner(accounted, item.path) === undefined) continue
+        } else {
+          const owning = owner(accounted, item.path)
+          if (owning === undefined) continue
+          // 2026-12-27：用户 unarchive 过的本单 review/worker 会话让注册整条保留（2026-12-06 的门禁，收窄到 review/worker）。
+          if (this.keepsUnarchivedOwn(accounted, owning.id, stillArchived)) continue
+        }
         try { await registry.delete(item.id as never); removed += 1 } catch (error) {
           this.ctx.logger.warn('dsh-superagent: dropping the registration of an ended ticket failed: %s', describeError(error))
         }

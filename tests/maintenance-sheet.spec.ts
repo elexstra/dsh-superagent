@@ -86,7 +86,7 @@ describe('inspection anchor', () => {
 describe('inspection sheet', () => {
   it('stores one sheet per round with its stall check, optimization paths and a unique id', async () => {
     store.saveSettings(SettingsSchema.parse({}))
-    store.tickets.save(ticket('held', { hold: { at: NOW, reason: 'waiting' } }))
+    store.tickets.save(ticket('held', { hold: { at: NOW, reason: '等前置单', kind: 'waiting_tickets', watchTickets: ['stuck'] } }))
     store.tickets.save(ticket('stuck', { updatedAt: '2026-12-17T12:00:00.000Z' }))
     const service = serviceOf(() => NOW)
     const round = await service.inspect({ autoRepair: false })
@@ -114,15 +114,15 @@ describe('inspection sheet', () => {
 
   it('hands the round the host live Session set and each ticket’s executor Sessions', async () => {
     const asked: string[] = []
-    store.tickets.save(ticket('held', { hold: { at: '2026-12-19T11:15:00.000Z', reason: '等执行体', kind: 'waiting_workers' },
+    store.tickets.save(ticket('held', { hold: { at: '2026-12-19T11:15:00.000Z', reason: '等执行体' },
       updatedAt: '2026-12-19T11:15:00.000Z', assignments: [{ id: 'a1', state: 'pending', createdAt: NOW }] }))
     const service = serviceOf(() => NOW, { sessions: { relay: () => {}, liveSessions: () => new Set(),
       executorSessions: id => { asked.push(id); return [`worker-${id}`] } } })
     await service.inspect({ autoRepair: false })
     const finding = store.maintenance.sheets.latest()!.findings
       .find(item => item.probeId === 'session.dead-hold' && item.severity === 'mismatch')
-    // The probe judged the pending Assignment by the host's live set, not by the Assignment state itself.
-    expect(finding).toMatchObject({ code: expect.stringContaining('dead_hold_workers') })
+    // A hold with no prerequisite is dead under the 2026-12-27 rule; the probe still records the live-session evidence.
+    expect(finding).toMatchObject({ code: expect.stringContaining('dead_hold_prereq') })
     expect(finding!.evidence).toContain('判据 活会话集合')
     expect(asked).toContain('held')
   })

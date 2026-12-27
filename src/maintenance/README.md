@@ -47,7 +47,7 @@
 ## 关键约定
 
 - 巡检单是每一轮的唯一记录，终态只有 `completed`（巡检正常）与 `repair_dispatched`（异常已发维修请求），两种都写 `archivedAt` 并进入已存档数据集；RSI 只读已存档的巡检单。
-- 长期 `hold` 以 `hold.sinceAt ?? hold.at` 计时：`waiting_workers` 连续 4 小时；其他类型按 hold 声明的 `staleAfterMs`（没声明时 12 小时 warn / 24 小时 mismatch，声明了则 mismatch 取它、warn 取 12 小时与它较小者）。判据在 `src/core/stage.ts` 的 `judgeHold`，这里只给探针口径与证据。
+- 长期 `hold` 以 `hold.sinceAt ?? hold.at` 计时（判据在 `src/core/stage.ts` 的 `judgeHold`）：生效的 hold 只按 `watchTickets` 判定（没有前置单或前置单均已结束 = dead，由 executor 每个 pass 解冻）；长期挂起按 12 小时 warn / 24 小时 mismatch，旧记录声明了 `staleAfterMs` 时阈值取它与 12 小时的较小者。这里只给探针口径与证据。
 - 维修请求按 `error_code` 去重：同类在办单只关联并追加证据，请求在途 1 小时内不重发；维修单结束后回写闭环并起 6 小时冷却。
 - RSI 评估单按风险分流：`low` / `medium` 不进前厅，直接构造内部 `Trigger` 经 `Passes.receive` 进「触发 → 评估 → 决策 → 建单」主管道；`high` 进 `pending_main_review`（可同时有多张：同类指纹互相冷却，队列不互锁），批准后同样走 Trigger，不再纯文本 relay。建出的工单由 `bindAssessmentTicket` 回写到评估单与提案的 `ticketId`，观察窗据此验效。
 - 外部原子提案（进件桥，`POST intake/proposals`）：服务端只做机械形状校验（必填、枚举、`upstream.path | commit` 至少一项），许可证闸门、指纹推导与业务冷却仍只在脚本侧 `proposal-shapes.js`。`low` / `medium` 用内容哈希的确定性 Trigger id 经 `Passes.receive` 进主管道（同内容重投被 Intake 判重）；`high` 写一张 `rsi-ext-*` 评估单进外部 lane 自己的 `pending_main_review` 槽，裁决与下放复用同一个 `Rsi.review`（`POST maintenance/rsi-assessments/:id/review`）。两条 lane 不互卡：外部待审不跳过 RSI 的动态触发合并（见下文「动态触发」，架构 §4.1），RSI 待审也不把外部提案挡成 409 `busy`；驳回冷却仍守 14 天。外部提案不进 7 天指标观察窗：评估单只写「验活由落地工单复核层按提案判据实跑」，下放后的提案记录带 `pointer: 'ticket'`，`verify` 不判它，工单号仍经 `bindAssessmentTicket` 回写评估单。落点按 `riskOfPath` 只会把自评风险升档、绝不降档，评估单与 paths 的风险用同一个判据。

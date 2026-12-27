@@ -1345,21 +1345,36 @@ describe('pre-close and controlled reopen', () => {
     expect(events.filter(event => event.type === 'ticket.review_settled').map(event => event.data))
       .toEqual([{ ticketId, review: 'blocked', summary: '要不要改桌面端？' }])
   })
-  it('keeps hold.sinceAt across a refreshed hold and starts it again once the ticket moved on', () => {
+  it('keeps hold.sinceAt across a refreshed prerequisite hold and starts it again once the ticket moved on', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
-    const first = h.engine.hold(ticketId, '等外部窗口', { kind: 'waiting_external' })
+    const prerequisite = accepted(h, '2').ticketId!
+    const first = h.engine.hold(ticketId, '等前置单', { watchTickets: [prerequisite] })
     const sinceAt = first.hold!.sinceAt!
     expect(sinceAt).toBe(first.hold!.at)
+    expect(first.hold).toMatchObject({ kind: 'waiting_tickets', watchTickets: [prerequisite] })
     h.tick(60)
-    const again = h.engine.hold(ticketId, '还是等外部窗口', { kind: 'waiting_external' })
-    expect(again.hold).toMatchObject({ sinceAt, kind: 'waiting_external' })
+    const again = h.engine.hold(ticketId, '还是等前置单', { watchTickets: [prerequisite] })
+    expect(again.hold).toMatchObject({ sinceAt, kind: 'waiting_tickets', watchTickets: [prerequisite] })
     expect(again.hold!.at).not.toBe(first.hold!.at)
     // 有新报告推进（等于恢复执行）之后再 hold：重新起算。
     h.tick(60); h.engine.report(ticketId, { state: 'progress', summary: 'moved' })
-    const fresh = h.engine.hold(ticketId, '新的等待', { kind: 'waiting_external' })
+    const fresh = h.engine.hold(ticketId, '新的等待', { watchTickets: [prerequisite] })
     expect(fresh.hold!.sinceAt).toBe(fresh.hold!.at)
     expect(fresh.hold!.sinceAt).not.toBe(sinceAt)
+  })
+  it('refuses an unconditional hold, a retired hold kind and a watched ticket that is the ticket itself, unknown or ended', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const prerequisite = accepted(h, '2').ticketId!
+    expect(() => h.engine.hold(ticketId, '无条件')).toThrow(new UserError('holdPrerequisite'))
+    expect(() => h.engine.hold(ticketId, '等外部', { kind: 'waiting_external' })).toThrow(new UserError('holdPrerequisite'))
+    expect(() => h.engine.hold(ticketId, '等外部', { kind: 'waiting_external', watchTickets: [prerequisite] })).toThrow(new UserError('holdPrerequisite'))
+    expect(() => h.engine.hold(ticketId, '等自己', { watchTickets: [ticketId] })).toThrow(new UserError('holdSelf', { ticket: ticketId }))
+    expect(() => h.engine.hold(ticketId, '等不存在', { watchTickets: ['nope'] })).toThrow(new UserError('unknownTicket'))
+    h.engine.stopTicket(prerequisite)
+    expect(() => h.engine.hold(ticketId, '等已结束', { watchTickets: [prerequisite] })).toThrow(new UserError('holdWatchEnded', { ticket: prerequisite }))
+    expect(h.repo.tickets.get(ticketId)!.hold).toBeUndefined()
   })
   it('reopens an ended ticket only with a reason, counts it, and emits ticket.resumed', () => {
     const events: { type: string; data: Record<string, unknown> }[] = []

@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
-import { ATTENTION_CHECK_MAX, ATTENTION_CLEARED, ATTENTION_HELD, ATTENTION_NONE, CONTRACT_KINDS, CONTRACT_VERDICTS, contractAttentionId, contractOf, contractWake, ERROR_CODE_LIMIT, HOLD_KINDS, MAINTENANCE_OCCURRENCES, REOPEN_LIMIT, REOPEN_REASONS, UserError, attentionVerdict, designProblem, followupChain, followupOwners, key, liveMaintenance, reasonText, unclaimedFollowups, unjudgedFollowups, type ContractEnvelope, type ContractResolution, type ContractVerdict, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ReceiveResult, type Ticket, type Trigger }
+import { ATTENTION_CHECK_MAX, ATTENTION_CLEARED, ATTENTION_HELD, ATTENTION_NONE, CONTRACT_KINDS, CONTRACT_VERDICTS, contractAttentionId, contractOf, contractWake, ERROR_CODE_LIMIT, MAINTENANCE_OCCURRENCES, REOPEN_LIMIT, REOPEN_REASONS, UserError, attentionVerdict, designProblem, followupChain, followupOwners, key, liveMaintenance, reasonText, unclaimedFollowups, unjudgedFollowups, type ContractEnvelope, type ContractResolution, type ContractVerdict, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ReceiveResult, type Ticket, type Trigger }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, RoutedSplitSchema, SplitRequestsSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
@@ -751,34 +751,24 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         ticket_id: z.string().min(1).describe('The ticket whose next step is authorized.'),
         instruction: z.string().min(1).max(20000).describe('What is authorized, in the words the worker should work from: the constraints and the next step.'),
         human_trigger_id: z.string().min(1).optional().describe('When instruction says a person confirmed, authorized or commanded it: the trigger id of that person\'s message, which must be a human trigger reachable from this ticket. Without it such an instruction is refused.'),
-        hold: z.boolean().optional().describe('Record that the ticket keeps waiting instead of resuming it, such as for a subscribed external trigger that will arrive by itself: nothing reaches the worker, no Assignment starts, and instruction says why it waits. The report this answers then needs no verdict; a new report, Input or authorization is judged as before. hold_kind, watch_tickets, wake_at and stale_after_ms are refused without it.'),
-        hold_kind: z.enum(HOLD_KINDS).optional()
-          .describe('With hold: what the wait is for. waiting_workers: executors or seats are still running; waiting_tickets: other tickets must end (name them in watch_tickets); waiting_schedule: a fixed time (wake_at); waiting_external: something this installation cannot end (a person, an external window, an upstream system). A hold without it is read by its instruction text, as old records are.'),
+        hold: z.boolean().optional().describe('Record that the ticket waits for its prerequisite tickets instead of resuming: name them in watch_tickets (required). Nothing reaches the worker and no Assignment starts; ending every watched ticket activates this ticket. Do not hold to wait for running subagents: end your turn, their completion arrives as a message. The report this answers needs no verdict; a later report, Input or authorization is judged as before.'),
         watch_tickets: z.array(z.string().min(1)).max(20).optional()
-          .describe('With hold_kind set to waiting_tickets: the ticket ids whose end releases the hold.'),
-        wake_at: z.string().min(1).optional()
-          .describe('With hold_kind set to waiting_schedule: when the wait is re-checked, ISO 8601.'),
-        stale_after_ms: z.number().int().positive().optional()
-          .describe('With hold: silence after which the hold counts as abandoned, in milliseconds; 30 minutes for internal work by default.'),
+          .describe('Required with hold: the live ticket ids (other than this ticket) whose end activates it; every one of them must end. An unconditional hold is refused.'),
         to_review: z.boolean().optional()
           .describe('Hand it to the ticket\'s review layer first; on a pre-close it withdraws it. Omitted: it goes to review when the ticket has a review layer (or is being resumed), else straight to the worker.'),
         reopen_reason: z.enum(REOPEN_REASONS).optional()
           .describe('For an ended ticket: leftover / rework / recurrence. Required; a new need opens a new ticket.'),
       }).strict()
         .superRefine((args, ctx) => {
-          // 2026-12-19（hold-wake）：结构化字段只在 hold 时合法，否则它们会被静默忽略，review 以为写了却没生效。
-          if (!args.hold && (args.hold_kind || args.watch_tickets || args.wake_at || args.stale_after_ms)) {
-            ctx.addIssue({ code: 'custom', message: 'hold_kind / watch_tickets / wake_at / stale_after_ms only apply with hold: true' })
+          if (!args.hold && args.watch_tickets !== undefined) {
+            ctx.addIssue({ code: 'custom', path: ['watch_tickets'], message: 'watch_tickets only applies with hold: true' })
           }
           if (args.hold && (args.reopen_reason || args.to_review)) {
             ctx.addIssue({ code: 'custom', message: 'to_review / reopen_reason do not apply with hold: a hold starts no work' })
           }
-          if (args.hold && args.hold_kind === 'waiting_tickets' && !args.watch_tickets?.length) {
+          if (args.hold && !args.watch_tickets?.length) {
             ctx.addIssue({ code: 'custom', path: ['watch_tickets'],
-              message: 'waiting_tickets needs watch_tickets: the tickets whose end releases this hold, so a reload can check them instead of waiting forever' })
-          }
-          if (args.hold && args.hold_kind === 'waiting_schedule' && !args.wake_at) {
-            ctx.addIssue({ code: 'custom', path: ['wake_at'], message: 'waiting_schedule needs wake_at: the hold is re-checked at that time' })
+              message: 'hold needs watch_tickets: name the live prerequisite tickets whose end activates this ticket; unconditional holds are refused' })
           }
         }),
       execute: async args => {
@@ -786,12 +776,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (args.hold && reviewSession(agent.id)) throw new UserError('reviewHold')
         // hold 形态（2026-12-09 主人定案）：orchestrator 判定「继续等」时用同一个戳把决定落在工单上（review 只标 blocked，不落 hold），不投递 Input、不启动
         // Assignment、不唤醒 worker，authorizedAt 也不动（见 `Tickets.hold`）。
-        // 2026-12-19（hold-wake）：kind / watchTickets / wakeAt / staleAfterMs 一并落库，重载与巡检才能分辨
-        // 「等执行体、等前置单、等计划」这类自己能结束的等待，和真正的外部等待。
+        // 2026-12-27：hold 只能等前置工单（watch_tickets 必填）：它们全部结束后激活本单；无条件挂起与等执行体/计划/外部都被取消。
+        // 子代理还在跑时主会话直接结束本轮即可，结果会主动送达（不写 hold）。
         if (args.hold) {
-          const held = host.engine.hold(args.ticket_id, args.instruction, { ...(args.hold_kind ? { kind: args.hold_kind } : {}),
-            ...(args.watch_tickets ? { watchTickets: args.watch_tickets } : {}), ...(args.wake_at ? { wakeAt: args.wake_at } : {}),
-            ...(args.stale_after_ms === undefined ? {} : { staleAfterMs: args.stale_after_ms }) })
+          const held = host.engine.hold(args.ticket_id, args.instruction, { watchTickets: args.watch_tickets })
           return { ticket_id: held.id, ended: held.ended?.outcome ?? null, resumed: false, hold: held.hold }
         }
         // 主会话的授权是退回/追加给这张工单的：instruction 先交给它的 review 层，由 review 决定怎么落到 worker
@@ -950,7 +938,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_review_result',
-      description: 'The review layer\'s verdict on a ready report: pass settles it; fail resumes the worker with instruction, except a covering waiting_external hold stays (use orchestrator_authorize when it ends). Check the work against the mandate first.',
+      description: 'The review layer\'s verdict on a ready report: pass settles it; fail resumes the worker with instruction. Check the work against the mandate first.',
       schema: z.object({
         ticket_id: z.string().min(1).describe('The ticket whose ready report was reviewed.'),
         passed: z.boolean().describe('True when the delivered work satisfies the mandate; false sends it back.'),
@@ -992,13 +980,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           args.attention_check, args.human_trigger_id ? { triggerId: args.human_trigger_id, by: 'review' } : undefined,
           reviewSession(agent.id) ? 'review' : 'orchestrator')
         // 2026-12-20：通过只交预结案（pending_close），工单不结束也不恢复；不通过才带着 instruction 回到 worker。
-        // 2026-12-24（维修单 d930d160）：waiting_external hold 还覆盖当前步时，passed=false 保持挂起（见 Tickets.review），
-        // 不能在回包里谎报 resumed=true；要恢复执行须另用 orchestrator_authorize。
-        const holdKept = args.passed === false && ticket.hold?.kind === 'waiting_external'
         return { ticket_id: ticket.id, ended: ticket.ended?.outcome ?? null, pending_close: ticket.pendingClose !== undefined,
-          resumed: !ticket.ended && !ticket.pendingClose && !holdKept,
-          ...(holdKept ? { hold_kept: true, note: 'waiting_external hold 仍覆盖当前步：passed=false 未解除 hold、未恢复执行；外部条件满足后用 orchestrator_authorize 写明下一步。' } : {}),
-          followups: ticket.followups ?? [] }
+          resumed: !ticket.ended && !ticket.pendingClose, followups: ticket.followups ?? [] }
       },
     }),
     tool({

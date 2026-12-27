@@ -233,7 +233,7 @@ export function reviewSettledDecision(ticket: Ticket): { id: string; value: Reco
 /** The one step a review's block leaves the orchestrator: it alone decides continue, hold, a person, or a close. */
 const blockedAction = (ticketId: string): string =>
   `review 报阻，只标了这一轮的状态，订单没有挂起也没有转人工：由你裁决。要继续就用 orchestrator_authorize（ticket_id=${ticketId}，to_review=true，instruction=...）退回 review 换路径；`
-  + `要等就用同一个工具的 hold（hold_kind 写清等什么，sinceAt 记首次挂起）；要人拍板就把问题记成工单 attention（用 orchestrator_reply purpose=attention 登记 ticket_id=${ticketId} 与 human_action 逐字复制上面的问题；契约总线会直达前厅信箱，禁止重复调 orchestrator_reply 再发前厅纯文本），人的回答回到 review；范围已闭合就 orchestrator_verify（close=true）正式关单。`
+  + `要等另一张前置工单就用同一个工具的 hold（watch_tickets 必填，写仍在办的前置工单 id；它们全部结束后自动解冻续接；无条件 hold 已不允许，执行体/子代理在跑时不要 hold，直接结束本轮等通知）；要人拍板就把问题记成工单 attention（用 orchestrator_reply purpose=attention 登记 ticket_id=${ticketId} 与 human_action 逐字复制上面的问题；契约总线会直达前厅信箱，禁止重复调 orchestrator_reply 再发前厅纯文本），人的回答回到 review；范围已闭合就 orchestrator_verify（close=true）正式关单。`
 /**
  * What a review's blocked round leaves the main Session (2026-12-20，工单 ba989c31）：review no longer decides to wait for a
  * person or to interrupt the ticket; it records `reviewState: 'blocked'` with its first-hand check and hands the decision to

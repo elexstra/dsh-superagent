@@ -1,4 +1,4 @@
-/** Overview page: pending Tickets requiring human action, active system problems, 24-hour flow counts, and Executor load. */
+/** Overview page: the Ticket queue (executing and waiting, with prerequisite tickets nested), active system problems, 24-hour flow counts, and Executor load. */
 import type { ReactNode } from 'react'
 import { usePoll, type Problem } from './api.ts'
 import { Button, Icon } from './controls.tsx'
@@ -7,6 +7,7 @@ import { setupPage, settingsRoute, type Route } from './route.ts'
 import { TicketLine } from './rows.tsx'
 import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage } from './widgets.tsx'
+import type { ApiResponse } from '../app/api.ts'
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
   const { t, call, navigate } = usePanel()
@@ -58,6 +59,34 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
   }
 }
 
+type QueueEntry = ApiResponse<'GET overview'>['queue'][number]
+interface QueueNode { entry: QueueEntry; children: QueueNode[] }
+/**
+ * Groups the flat queue entries into second-level queues: an entry whose live prerequisite is another queue entry sits
+ * under that prerequisite, everything else is a root. An entry left out of every root chain (bad or cyclic data) is
+ * still shown as a root, so no open ticket is hidden.
+ */
+export function queueTree(entries: readonly QueueEntry[]): QueueNode[] {
+  const known = new Set(entries.map(entry => entry.ticket.id))
+  const childrenOf = (id: string): QueueEntry[] => entries.filter(entry => entry.parent === id)
+  const seen = new Set<string>()
+  const build = (entry: QueueEntry): QueueNode => {
+    seen.add(entry.ticket.id)
+    return { entry, children: childrenOf(entry.ticket.id).filter(child => known.has(child.ticket.id) && !seen.has(child.ticket.id)).map(build) }
+  }
+  const roots = entries.filter(entry => !entry.parent || !known.has(entry.parent))
+  const nodes = roots.filter(entry => !seen.has(entry.ticket.id)).map(build)
+  for (const entry of entries) if (!seen.has(entry.ticket.id)) nodes.push(build(entry))
+  return nodes
+}
+function QueueNodeLine({ node, onChanged }: { node: QueueNode; onChanged: () => Promise<void> }) {
+  return <TicketLine ticket={node.entry.ticket} question onChanged={onChanged}>
+    {node.children.length > 0 && <ul className="dt-list dt-cards dt-queue-children">
+      {node.children.map(child => <QueueNodeLine key={child.entry.ticket.id} node={child} onChanged={onChanged} />)}
+    </ul>}
+  </TicketLine>
+}
+
 export function OverviewPage() {
   const { t, call, navigate } = usePanel()
   const { setup } = usePanelData()
@@ -72,10 +101,10 @@ export function OverviewPage() {
     onClick={() => navigate(route)}>{t('details')}</button>
   return <>
     {error && <LoadState error={error} loading={false} />}
-    <Section title={t('pendingTickets')} count={data.person.length}>
-      {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
-        onChanged={reload} />)}</ul>
-        : <Hint>{t('needsYouNone')}</Hint>}
+    <Section title={t('ticketQueue')} count={data.queue.length}>
+      {data.queue.length ? <ul className="dt-list dt-cards dt-queue">
+        {queueTree(data.queue).map(node => <QueueNodeLine key={node.entry.ticket.id} node={node} onChanged={reload} />)}</ul>
+        : <Hint>{t('queueEmpty')}</Hint>}
     </Section>
     {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
       <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}

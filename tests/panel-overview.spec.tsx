@@ -10,7 +10,7 @@ it('leads the overview with the pending Tickets, then problems, the last day and
   await mount()
   expect(tab(zh['tab.overview']).getAttribute('aria-selected')).toBe('true')
   expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['概览', '来源', '触发', '评估', '执行', '维护', '关于', '设置'])
-  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['待处理工单2', '系统问题2', '过去 24 小时详情 ›', '执行器详情 ›'])
+  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['工单队列2', '系统问题2', '过去 24 小时详情 ›', '执行器详情 ›'])
   // 2026-11-24：blocked/failed 报告先到 review，工单显示「等待新触发」而不是「待处理失败」。
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual(['待回答', '等待新触发'])
   expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['飞书 来源异常', '评估未完成：这个文案好奇怪'])
@@ -126,7 +126,7 @@ it('words a refused retry in the interface language by its code', async () => {
 
 it('shows the overview in English', async () => {
   await mount(en)
-  expect(all('.dt-section-title').map(title => title.textContent)).toEqual([`${en.pendingTickets}2`, `${en.problems}2`,
+  expect(all('.dt-section-title').map(title => title.textContent)).toEqual([`${en.ticketQueue}2`, `${en.problems}2`,
     `${en.lastDay}${en.details}`, `${en['term.executor']}${en.details}`])
   // 2026-11-24：blocked/failed 报告先到 review，工单显示 idle 而不是「待处理失败」。
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual([en['stage.answer'], en['stage.idle']])
@@ -158,4 +158,18 @@ it('says when no Source is on, an Eval is past its deadline or a message keeps f
   await click(tab(zh['tab.overview']))
   await click('评估超时未决定：#9 迟迟未决')
   expect(server.requests.some(request => request.path.startsWith('threads/github:9'))).toBe(true)
+})
+
+it('renders the whole ticket queue and nests a ticket waiting on its prerequisite as a second-level queue', async () => {
+  const parent = server.person[0]!
+  const child = { ...server.person[1]!, id: 't5', title: '二级队列里的工单' }
+  server.queue = [
+    { ticket: parent, phase: 'running', parent: null },
+    { ticket: child, phase: 'waiting', parent: parent.id },
+  ]
+  await mount()
+  const list = document.querySelector('.dt-queue')!
+  expect([...list.children].filter(item => item.classList.contains('dt-ticket'))).toHaveLength(1)
+  expect(list.querySelector('.dt-queue-children')?.textContent).toContain('二级队列里的工单')
+  expect(all('.dt-queue .dt-ticket-stage').map(item => item.textContent)).toEqual(['待回答', '等待新触发'])
 })

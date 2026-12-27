@@ -260,7 +260,13 @@ function build(main) {
 /** 共享 checkout 只承载 lib：HEAD 对齐 main，有跟踪改动就拒绝。 */
 function alignShared(paths, commit) {
   const dirty = mustGit(paths.shared, 'status', '--porcelain', '--untracked-files=no')
-  if (dirty) fail(`共享 checkout 有跟踪改动，拒绝覆盖别人的改动：\n${dirty}`)
+  if (dirty) {
+    fail(
+      `共享 checkout 有跟踪改动，拒绝覆盖别人的改动：\n${dirty}\n`
+      + '  处理：共享 checkout 只承载 lib；不要在共享 checkout 并行改动/构建；改动放工单 worktree；'
+      + '若是别人未收尾的改动先由所属工单收尾/暂存，不要覆盖/回滚别人的改动。',
+    )
+  }
   const head = mustGit(paths.shared, 'rev-parse', 'HEAD')
   if (head !== commit) {
     console.log(`对齐共享 checkout HEAD：${short(head)} → ${short(commit)}（detached）…`)
@@ -352,6 +358,14 @@ function deploy(paths, ticket, force) {
 }
 
 function status(paths) {
+  const dirty = mustGit(paths.shared, 'status', '--porcelain', '--untracked-files=no')
+  if (dirty) {
+    console.log(`警告：共享 checkout 有跟踪改动，巡检应介入（${paths.shared}）`)
+    console.log('  处理：共享 checkout 只承载 lib；不要在共享 checkout 并行改动/构建；改动放工单 worktree；若是别人未收尾的改动先由所属工单收尾/暂存，不要覆盖/回滚别人的改动。')
+    console.log('  跟踪改动：')
+    for (const line of dirty.split(/\r?\n/).filter(Boolean)) console.log(`    ${line}`)
+    process.exitCode = 1
+  }
   const entries = readLedger(paths.ledger)
   const current = hashLib(join(paths.shared, 'lib'))
   const describe = (fingerprint) => fingerprint ? `${Object.keys(fingerprint.files).length} 个文件，index.js ${fingerprint.index}` : '不存在'

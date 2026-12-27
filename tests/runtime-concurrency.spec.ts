@@ -951,6 +951,12 @@ describe('the Executor\'s parts', () => {
       settings, '/state')
     expect(execution).toEqual(expect.objectContaining({ name: 'fix-typo-ticket-01234' }))
     expect(execution).not.toHaveProperty('session')
+    // No workspace means no valid folder: fall back to `maintenance` so ordinary accepts never pile up in the execution root.
+    expect(execution.directory).toMatch(/[\\/]maintenance[\\/]fix-typo-ticket-01234$/)
+    expect(execution.directory).not.toBe('/state/fix-typo-ticket-01234')
+    // An invalid workspace (path traversal) falls to the same floor instead of the root.
+    expect(ticketExecution(ticket, { kind: 'accept', title: 'Fix', scope: 'the typo', reason: 'r', name: 'fix-typo', workspace: '../escape' } as never,
+      settings, '/state').directory).toMatch(/[\\/]maintenance[\\/]fix-typo-ticket-01234$/)
     // A workspace puts the ticket's directory in that folder under the root, which is how maintenance work leaves the root itself alone.
     expect(ticketExecution(ticket, { kind: 'accept', title: 'Fix', scope: 'the typo', reason: 'r', name: 'fix-typo', workspace: 'maintenance' } as never,
       settings, '/state').directory).toMatch(/[\\/]maintenance[\\/]fix-typo-ticket-01234$/)
@@ -1117,4 +1123,23 @@ describe('the executor slots in the swarm', () => {
     }
     expect(idles()).toHaveLength(1)
   })
+})
+
+
+it('continues an interrupted seat immediately at its doing card (断点续接)', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const seat = await startSeat(one.ticket.id)
+  sessionStatus(`review-${one.ticket.id}`, 'idle')
+  const added = await h.runTool(seat, 'swarm_board', { op: 'add', title: '改 a', details: 'x', write_paths: ['src/a'] }) as { task_id: string }
+  await h.runTool(seat, 'swarm_board', { op: 'take', task_id: added.task_id })
+  h.persisted.set(seat, [...h.persisted.get(seat) ?? [], { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } }])
+  h.deliveries.mockClear()
+  h.ctx.emit('agent/status', { agent: h.agents.get(seat)!, status: 'idle' } as never)
+  await vi.waitFor(() => expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === seat && call.text.includes('断点续接'))).toBe(true))
+  const count = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === seat && call.text.includes('断点续接')).length
+  const once = count()
+  h.ctx.emit('agent/status', { agent: h.agents.get(seat)!, status: 'idle' } as never)
+  await h.runtime.idle()
+  expect(count()).toBe(once)
 })

@@ -442,10 +442,9 @@ export interface MaintenanceProblem { code: string; detail: string }
  */
 export interface Verification { state: 'pending' | 'passed' | 'rejected'; at: string; reason?: string }
 /**
- * What a hold waits for (2026-12-19, hold-wake): an internal wait (executors, other tickets), a scheduled re-check, or a
- * wait nothing here can end (an external window, a person, an upstream system). Absent on holds written before it
- * existed, whose reason text is read instead (see `judgeHold`). The list is the one definition: the type and the
- * authorize tool's `hold_kind` enum both derive from it.
+ * What an older hold record may name it waits for (2026-12-19, hold-wake). Since 2026-12-27 a hold is only allowed when
+ * it names the tickets that activate it (`watchTickets`): an unconditional wait is no longer accepted, so the
+ * authorize tool has no `hold_kind` field any more. The list stays the vocabulary for reading earlier records.
  */
 export const HOLD_KINDS = ['waiting_workers', 'waiting_tickets', 'waiting_schedule', 'waiting_external'] as const
 export type HoldKind = typeof HOLD_KINDS[number]
@@ -457,20 +456,24 @@ export const HOLD_RECHECK_TIMER_SLICE_MS = 6 * 3_600_000
 /** Silence after which a blocked ticket with no hold and no attention is resubmitted to the orchestrator once. */
 export const BLOCKED_REVIEW_RESUBMIT_MS = 30 * 60_000
 
-/** What a caller may set on a hold beyond the stamp and reason `Tickets.hold` writes. */
+/**
+ * What a caller may set on a hold beyond the stamp and reason `Tickets.hold` writes. A hold now waits on prerequisite
+ * tickets only: `watchTickets` is required, must name live tickets (not this ticket), and all of them ending is what
+ * activates the held ticket. The remaining fields stay as the record vocabulary of holds written before that rule.
+ */
 export interface HoldRequest {
   kind?: HoldKind
-  /** With `waiting_tickets`: the tickets whose end releases the hold. */
+  /** The live tickets whose end activates this ticket; required, at least one. */
   watchTickets?: readonly string[]
-  /** With `waiting_schedule`: when the wait should be re-checked (ISO 8601). */
+  /** Legacy record field: when an old scheduled wait should be re-checked (ISO 8601). */
   wakeAt?: string
-  /** Silence after which the hold counts as abandoned; the judgement's default applies when absent. */
+  /** Legacy record field: silence after which an old hold counted as abandoned. */
   staleAfterMs?: number
-  /** With `waiting_external`: how often to re-check the wait; defaults to `HOLD_EXTERNAL_RECHECK_MS`. */
+  /** Legacy record field: how often an old external wait was re-checked. */
   recheckEveryMs?: number
-  /** When the wait was last checked (ISO 8601). */
+  /** Legacy record field: when an old hold was last checked (ISO 8601). */
   lastCheckedAt?: string
-  /** When the next re-check should run (ISO 8601). */
+  /** Legacy record field: when the next re-check of an old hold should run (ISO 8601). */
   nextCheckAt?: string
 }
 /**
@@ -523,6 +526,16 @@ export interface PendingClose {
   /** 这份记录写入的时刻；与 `at` 相同，除非记录被重写过。 */
   proposedAt: string
 }
+/**
+ * 关单门卫拒收记录（2026-12-27，工单 a18b06dd）：review 预结案或正式 close 被 swarmNotSettled 拦下时写一条，
+ * 只保留最近 5 条。让只读窗口能事后复核「谁在什么时刻被拒、阻塞的是哪些卡/席位」；放行路径不写。
+ */
+export interface CloseGuardRefusal {
+  at: string
+  entry: 'review' | 'close'
+  blocking: string
+  code: 'swarmNotSettled'
+}
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
@@ -538,6 +551,11 @@ export interface Ticket {
    * orchestrator 可以正式关单（写 `ended`），也可以退回让它继续收尾（清掉本字段）。见 `PendingClose`。
    */
   pendingClose?: PendingClose
+  /**
+   * 关单门卫最近的拒收记录（2026-12-27，工单 a18b06dd）：review 预结案或正式 close 命中 swarmNotSettled 时写入，
+   * 只保留最近 5 条；放行路径不写。供 review-history 等只读窗口事后复核真实拦截。
+   */
+  closeGuard?: CloseGuardRefusal[]
   /**
    * review 这一轮的状态（2026-12-20）：它只改这一项，订单是否继续、挂起、中断或关单由 orchestrator 裁决（见 `ReviewState`）。
    */
@@ -615,17 +633,13 @@ export interface Ticket {
    */
   authorizedAt?: string
   /**
-   * The review layer's decision to leave the ticket waiting where it is (`orchestrator_authorize` with `hold`, 2026-12-09): the report this
-   * was decided on needs no verdict, and nothing reached the worker from it. `at` names the step it covers, so a later
-   * report, Input or authorization moves the ticket on and is judged as before.
-   * 2026-12-19 (hold-wake): the optional `kind` / `watchTickets` / `wakeAt` / `staleAfterMs` say what the wait is for, so a
-   * reload can release an internal wait whose executors are gone instead of skipping every hold. Records without `kind`
-   * keep the old plain-text meaning; `judgeHold` reads them by their reason (see `src/core/stage.ts`).
-   * 2026-12-20：`sinceAt` 是首次连续进入 hold 的起点。反复刷新 / 续写 hold 不重置它，只有真正恢复执行（旧 hold 被新
-   * 报告、Input 或授权推进覆盖，或 hold 被解除）后才重新起算；维护探针按它判长期挂起。旧记录没有它，按 `at` 读。
-   * 2026-12-24：`waiting_external` 的周期复查排期（`recheckEveryMs`/`lastCheckedAt`/`nextCheckAt`）只唤醒 review 复查，
-   * 不自动释放 hold；`judgeHold` 仍把它判成 waiting。复查未满足时 review 的 `passed=false` 也保持该 hold
-   * （`Tickets.review`），条件满足后由 `orchestrator_authorize` 显式授权恢复。
+   * The orchestrator's decision to leave the ticket waiting for prerequisite tickets (`orchestrator_authorize` with
+   * `hold`, 2026-12-09; rewritten 2026-12-27): nothing reached the worker from it and the report it answers needs no
+   * verdict. `at` names the step it covers, so a later report, Input or authorization moves the ticket on and is judged
+   * as before. `watchTickets` names the live tickets that activate it: all of them ending releases the hold.
+   * Unconditional holds (no prerequisite named) are no longer accepted; `kind` / `wakeAt` / the recheck fields stay as
+   * the vocabulary of records written before that rule (see `judgeHold` in `src/core/stage.ts`).
+   * `sinceAt` is the start of a continuous stretch and is not reset when the same hold is rewritten.
    */
   hold?: { at: string; sinceAt?: string; reason: string; kind?: HoldKind; watchTickets?: string[]; wakeAt?: string; staleAfterMs?: number
     recheckEveryMs?: number; lastCheckedAt?: string; nextCheckAt?: string }

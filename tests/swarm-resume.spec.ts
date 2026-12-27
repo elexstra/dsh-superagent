@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { KV } from '../src/kv.ts'
+import { initialSchedulerState, type SchedulerState } from '../src/swarm/scheduler.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -68,8 +69,9 @@ it('wakes a swarm review after a reload for a person\'s answer it never turned i
 it('leaves a held or person-waiting review alone after a reload', async () => {
   swarm(true)
   const held = await h.acceptedTicket(feishu('1', '@bot 修一'))
-  // 2026-12-20：hold 只有 orchestrator 能落，review 侧调用一律拒收。
-  await h.runTool(h.runtime.masterId, 'orchestrator_authorize', { ticket_id: held.ticket.id, instruction: '等已订阅的外部触发', hold: true })
+  // 2026-12-27：hold 只等仍在办的前置工单（必须指名 watch_tickets）；仍在等待时重载不唤醒这张单。
+  h.runtime.store.tickets.save({ ...held.ticket, id: 'watch-swarm-1', title: 'prerequisite for the hold' })
+  await h.runTool(h.runtime.masterId, 'orchestrator_authorize', { ticket_id: held.ticket.id, instruction: '等前置工单结束', hold: true, watch_tickets: ['watch-swarm-1'] })
   await h.runtime.idle()
   const waiting = await h.acceptedTicket(feishu('2', '@bot 修二'))
   h.runtime.engine.attention(waiting.ticket.id, '要不要也改桌面端？')
@@ -101,6 +103,20 @@ it('leaves a running swarm review turn alone without stopping its live executors
   // 执行体是真实工作：不重复派工，也不停它。
   expect(h.subagents.live(child)).toBe(true)
   expect(h.subagents.service.interrupt).not.toHaveBeenCalled()
+})
+
+it('continues an interrupted review turn immediately when the review goes idle (断点续接)', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const review = reviewOf(one.ticket.id)
+  settled(one.ticket.id)
+  turnEnded(review, 'aborted')
+  h.ctx.emit('agent/status', { agent: h.agents.get(review), status: 'running' } as never)
+  quiet(review)
+  h.deliveries.mockClear()
+  h.ctx.emit('agent/status', { agent: h.agents.get(review), status: 'idle' } as never)
+  await vi.waitFor(() => expect(resumed(one.ticket.id)).toHaveLength(1))
+  expect(resumed(one.ticket.id)[0]!.text).toContain('从断点续接')
 })
 
 it('wakes a swarm review whose turn a reload cut off, even when no notice was persisted', async () => {
@@ -278,4 +294,27 @@ it('re-drives a review that owes a verdict and has been silent past the stall wi
   quiet(review)
   await h.runtime.executor.swarmTick(one.ticket.id)
   expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === review && call.text.includes('已静默'))).toHaveLength(1)
+})
+
+it('re-drives a working swarm ticket that has no live session or queued input', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const id = one.ticket.id
+  const review = reviewOf(id)
+  quiet(review)
+  const scheduler = h.runtime.store.get(KV.swarm.scheduler(id)) as SchedulerState | undefined
+  h.runtime.store.set(KV.swarm.scheduler(id), { ...scheduler ?? initialSchedulerState(), review: null })
+  const stored = h.runtime.store.tickets.get(id)!
+  h.runtime.store.tickets.save({ ...stored, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
+  h.runtime.executor.reconcile()
+  const queueNotes = () => h.deliveries.mock.calls.map(([call]) => call)
+    .filter(call => call.sessionId === review && call.text.includes('【工单队列续接】'))
+  await vi.waitFor(() => expect(queueNotes()).toHaveLength(1))
+  expect(queueNotes()[0]!.text).toContain('swarm_board add')
+  expect(queueNotes()[0]!.text).toContain('review、席位与 worker 都没有在跑')
+  // 同一状态再扫一次不重复投递：请求 id 带着这一步的 stepOf，投递层按消息 id 去重。
+  h.runtime.executor.reconcile()
+  await h.runtime.idle()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(queueNotes()).toHaveLength(1)
 })

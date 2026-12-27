@@ -2,7 +2,7 @@
  * 2026-12-26 自愈回归：卡死的 review / hold / 维修 ready 报告不靠人工点击也能重新获得一次决定。
  * - blocked review 的重投换新决定/消息 id，不能被上次送达记录和 DSH 历史去重吞掉；
  * - 蜂群 review 自己的 failed 报告落在 pending Assignment 上时，resume/stall 仍要认出它欠一个 verdict；
- * - 每个 pass 都兜底 hold（不靠曾经挂过的定时器），包括维修单的到期 schedule 与到期的 external 复查；
+ * - 每个 pass 都兜底 hold：没有前置工单的旧式挂起直接解冻，维修单挂起交给 orchestrator；
  * - 维修单 ready 后久未关，定期提醒 orchestrator；
  * - review 后来的 blocked 新问题盖过旧 attention 时，旧提问被清掉（保留仍有效的当前提问）。
  */
@@ -71,21 +71,20 @@ it('re-delivers a blocked review with a fresh decision id instead of being swall
   expect(h.runtime.store.tickets.get(id)!.reviewState!.resubmitAt).not.toBe(firstResubmit)
 })
 
-it('checks due external holds and releases expired maintenance schedule holds on every pass', async () => {
+it('releases legacy unconditional holds on every pass and reports a released maintenance hold to the orchestrator', async () => {
   swarm(true)
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const id = one.ticket.id
   const review = `review-${id}`
   const past = minutesAgo(1)
+  const holdAt = new Date(Date.now() + 1000).toISOString()
   const { attention: _attention, hold: _hold, ...base } = h.runtime.store.tickets.get(id)!
   h.runtime.store.tickets.save({ ...base, updatedAt: past,
-    hold: { at: past, sinceAt: past, reason: '等上游回音', kind: 'waiting_external',
+    hold: { at: holdAt, sinceAt: holdAt, reason: '等上游回音', kind: 'waiting_external',
       lastCheckedAt: past, recheckEveryMs: 7_200_000, nextCheckAt: past } })
   h.runtime.executor.reconcile()
-  await vi.waitFor(() => expect(deliveries(review).some(call => call.text.includes('hold 外部等待复查'))).toBe(true))
-  const rechecked = h.runtime.store.tickets.get(id)!
-  expect(rechecked.hold).toMatchObject({ kind: 'waiting_external' })
-  expect(Date.parse(rechecked.hold!.nextCheckAt!)).toBeGreaterThan(Date.now())
+  await vi.waitFor(() => expect(deliveries(review).some(call => call.text.includes('hold 解冻'))).toBe(true))
+  expect(h.runtime.store.tickets.get(id)!.hold).toBeUndefined()
 
   const repair = h.runtime.engine.maintenanceTicket('probe:hold-health', '挂起等待窗口', 3)
   const repairNow = h.runtime.store.tickets.get(repair.id)!
@@ -93,7 +92,7 @@ it('checks due external holds and releases expired maintenance schedule holds on
     hold: { at: past, sinceAt: past, reason: '等窗口', kind: 'waiting_schedule', wakeAt: past } })
   h.runtime.executor.reconcile()
   await vi.waitFor(() => expect(deliveries(h.runtime.masterId)
-    .some(call => call.text.includes(`【hold 自愈】维修单 ${repair.id}`))).toBe(true))
+    .some(call => call.text.includes(`【hold 解冻】维修单 ${repair.id}`))).toBe(true))
   expect(h.runtime.store.tickets.get(repair.id)!.hold).toBeUndefined()
 })
 
@@ -107,6 +106,22 @@ it('nudges the orchestrator when an open maintenance ticket stays unclosed after
   const nudges = () => deliveries(h.runtime.masterId).filter(call => call.text.includes(`【维修单续办】维修单 ${repair.id}`))
   ;(h.runtime as unknown as { reconcileMaintenanceReports(): void }).reconcileMaintenanceReports()
   await vi.waitFor(() => expect(nudges()).toHaveLength(1))
+  ;(h.runtime as unknown as { reconcileMaintenanceReports(): void }).reconcileMaintenanceReports()
+  await h.runtime.idle()
+  expect(nudges()).toHaveLength(1)
+})
+
+it('nudges the orchestrator when a maintenance worker stays idle after a blocked report', async () => {
+  const repair = h.runtime.engine.maintenanceTicket('probe:blocked-nudge', '维修受阻待指令', 3)
+  const current = h.runtime.store.tickets.get(repair.id)!
+  const latest = latestAssignment(current)!
+  const at = minutesAgo(31)
+  h.runtime.store.tickets.save({ ...current, undelivered: [], updatedAt: at,
+    assignments: [...current.assignments.slice(0, -1), { ...latest, state: 'running', report: { state: 'blocked', summary: '需要复测', at } }] })
+  const nudges = () => deliveries(h.runtime.masterId).filter(call => call.text.includes(`【维修单待指令】维修单 ${repair.id}`))
+  ;(h.runtime as unknown as { reconcileMaintenanceReports(): void }).reconcileMaintenanceReports()
+  await vi.waitFor(() => expect(nudges()).toHaveLength(1))
+  expect(nudges()[0]!.text).toContain('orchestrator_authorize')
   ;(h.runtime as unknown as { reconcileMaintenanceReports(): void }).reconcileMaintenanceReports()
   await h.runtime.idle()
   expect(nudges()).toHaveLength(1)

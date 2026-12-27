@@ -559,6 +559,22 @@ it('keeps a contract ticket\'s follow-up beside it instead of in the ticket root
   expect(followup.directory).toBe(join(parent.folder, followup.name))
 })
 
+it('places a follow-up of a root-placed source under maintenance, not in the ticket root', async () => {
+  const { h, root } = await routedHost()
+  const { ticket: source } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // Simulate a legacy/root-placed source (pre-floor): its execution directory sits directly under the executor root.
+  const stored = h.runtime.store.tickets.get(source.id)!
+  h.runtime.store.tickets.save({ ...stored,
+    execution: { ...stored.execution!, directory: join(root, stored.execution!.name) } })
+  h.runtime.engine.reviewResult(source.id, true)
+  h.runtime.engine.closeTicket(source.id)
+  const opened = h.runtime.engine.followupTicket(source.id, ['把根层遗留补完'], '补完根层遗留') as { id: string }
+  const followup = placement(h, opened.id)
+  expect(dirname(followup.directory)).toBe(join(root, 'maintenance'))
+  expect(followup.directory).toBe(join(root, 'maintenance', followup.name))
+  expect(dirname(followup.directory)).not.toBe(root)
+})
+
 it('blocks followup_tail and attention plain-text replies to the front main session when the contract exists (any status)', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))

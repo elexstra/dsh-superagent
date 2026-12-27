@@ -4,6 +4,7 @@
  * 事故形态：第二张拆分子卡还在 doing、席位还 busy 时工单被关成 completed（05e9bfab，已 revoked）。
  */
 import { describe, expect, it } from 'vitest'
+import { reviewHistory } from '../src/app/review-history.ts'
 import { UserError } from '../src/core/index.ts'
 import type { BoardState, SeatEvent, SeatState, SwarmEvent, TaskEvent, TaskState } from '../src/swarm/board.ts'
 import { project } from '../src/swarm/board.ts'
@@ -195,5 +196,85 @@ describe('关单门卫的文案', () => {
   it('中英文案都在，并保留阻塞项占位符', () => {
     expect(zh['userError.swarmNotSettled']).toContain('{blocking}')
     expect(en['userError.swarmNotSettled']).toContain('{blocking}')
+  })
+})
+
+describe('关单门卫：拒收记录落盘', () => {
+  it('review 通过被拒时落盘 entry=review 记录并点名阻塞项', () => {
+    const h = swarmHarness()
+    const id = h.opened(boardOf({ 't-1': 'doing' }, { 'seat-1': 'busy' }))
+    const error = refusal(() => h.engine.reviewResult(id, true))
+    expect(error.code).toBe('swarmNotSettled')
+    expect(error.values.blocking).toContain('t-1(doing)')
+    expect(error.values.blocking).toContain('seat-1(busy)')
+    const ticket = h.repo.tickets.get(id)!
+    expect(ticket.closeGuard).toHaveLength(1)
+    expect(ticket.closeGuard![0]).toMatchObject({
+      entry: 'review',
+      code: 'swarmNotSettled',
+      blocking: error.values.blocking,
+    })
+    expect(ticket.closeGuard![0]!.at).toBeTruthy()
+    expect(ticket.pendingClose).toBeUndefined()
+  })
+
+  it('正式 close 被拒时落盘 entry=close 记录', () => {
+    const h = swarmHarness()
+    const id = h.opened()
+    h.engine.reviewResult(id, true)
+    expect(h.repo.tickets.get(id)!.pendingClose).toBeDefined()
+    h.boards.set(id, boardOf({ 't-1': 'open' }))
+    const error = refusal(() => h.engine.closeTicket(id))
+    expect(error.code).toBe('swarmNotSettled')
+    expect(error.values.blocking).toContain('t-1(open)')
+    const ticket = h.repo.tickets.get(id)!
+    expect(ticket.closeGuard).toHaveLength(1)
+    expect(ticket.closeGuard![0]).toMatchObject({
+      entry: 'close',
+      code: 'swarmNotSettled',
+      blocking: error.values.blocking,
+    })
+    expect(ticket.ended).toBeUndefined()
+    expect(ticket.pendingClose).toBeDefined()
+  })
+
+  it('卡 done、席位 idle 后放行且不写记录', () => {
+    const h = swarmHarness()
+    const id = h.opened(boardOf({ 't-1': 'done', 't-2': 'retired' }, { 'seat-1': 'idle' }))
+    h.engine.reviewResult(id, true)
+    const ticket = h.repo.tickets.get(id)!
+    expect(ticket.pendingClose).toBeDefined()
+    expect(ticket.closeGuard).toBeUndefined()
+
+    const h2 = swarmHarness()
+    const id2 = h2.opened()
+    h2.engine.reviewResult(id2, true)
+    h2.boards.set(id2, boardOf({ 't-1': 'done' }, { 'seat-1': 'idle' }))
+    h2.engine.closeTicket(id2)
+    const ticket2 = h2.repo.tickets.get(id2)!
+    expect(ticket2.ended).toMatchObject({ outcome: 'completed' })
+    expect(ticket2.closeGuard).toBeUndefined()
+  })
+
+  it('拒收记录只保留最近 5 条', () => {
+    const h = swarmHarness()
+    const id = h.opened(boardOf({ 't-1': 'doing' }))
+    for (let i = 0; i < 7; i++) refusal(() => h.engine.reviewResult(id, true))
+    const ticket = h.repo.tickets.get(id)!
+    expect(ticket.closeGuard).toHaveLength(5)
+    expect(ticket.closeGuard!.every(r => r.entry === 'review' && r.code === 'swarmNotSettled' && r.blocking.includes('t-1(doing)'))).toBe(true)
+  })
+
+  it('review-history 只读窗口暴露 close_guard_refusals', () => {
+    const h = swarmHarness()
+    const id = h.opened()
+    h.engine.reviewResult(id, true)
+    h.boards.set(id, boardOf({ 't-1': 'open' }))
+    refusal(() => h.engine.closeTicket(id))
+    const view = reviewHistory(h.repo, { ticket_id: id, offset: 0, limit: 10 }) as { close_guard_refusals?: { at: string; entry: string; blocking: string; code: string }[] }
+    expect(view.close_guard_refusals).toHaveLength(1)
+    expect(view.close_guard_refusals![0]).toMatchObject({ entry: 'close', code: 'swarmNotSettled' })
+    expect(view.close_guard_refusals![0]!.blocking).toContain('t-1(open)')
+    expect(view.close_guard_refusals![0]!.at).toBeTruthy()
   })
 })

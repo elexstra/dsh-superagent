@@ -67,12 +67,15 @@ export function currentRoute(agent: Agent, error: unknown): ModelSelection | und
  * The continuation message `resume` sends a review layer after a reload, per step it owes: what is left to do, and that
  * executors may still be running from before the reload, which it must neither dispatch again nor stop.
  */
-export function resumeText(step: ReviewStep, ticket: Ticket, why: 'reload' | 'stall' = 'reload', silenceMs = 0): string {
+export function resumeText(step: ReviewStep, ticket: Ticket, why: 'reload' | 'stall' | 'interrupt' = 'reload', silenceMs = 0): string {
   // 周期性重叫不是重载：说清工单静默了多久，免得 review 以为宿主刚重启过。
   const common = why === 'stall'
     ? `工单 ${ticket.id} 已静默 ${Math.round(silenceMs / 60_000)} 分钟没有新进展（最后更新 ${ticket.updatedAt}），这一步还欠着。先用 list_agents 核对这张工单的执行体：`
       + '仍在跑的是真实工作，不要重复派工，也不要停它们；没活可干就用 orchestrator_review_result 标注这一轮的状态并说明。'
-    : '插件重载/宿主重启之后的续接：你上一轮被打断了，这一步还欠着。先用 list_agents 核对这张工单的执行体：'
+    : why === 'interrupt'
+      ? '你上一轮被中断了，这一步还欠着：从断点续接，不要从头重做。先用 list_agents 核对这张工单的执行体：'
+        + '仍在跑的是真实工作，不要重复派工，也不要停它们；没活可干就用 orchestrator_review_result 标注这一轮的状态并说明。'
+      : '插件重载/宿主重启之后的续接：你上一轮被打断了，这一步还欠着。先用 list_agents 核对这张工单的执行体：'
       + '仍在跑的是真实工作，不要重复派工，也不要停它们；没活可干就用 orchestrator_review_result 标注这一轮的状态并说明。'
   if (step === 'dispatch') return `${common}\n工单 ${ticket.id} 还没有 authorize 派工：先读工单（mandate 与判据），用 orchestrator_authorize 把计划写清`
     + '（蜂群模式下它只把计划记进工单），再用 subagent 起执行体；席位带 dsh-superagent-swarm 技能，用 swarm_board 拆卡与认领，宿主调度器负责派发与回收。'

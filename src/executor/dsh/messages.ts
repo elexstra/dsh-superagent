@@ -47,8 +47,10 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = [ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim(), check].filter(Boolean).join('\n')
-  const folder = workspaceFolder(outcome.workspace)
-  return { name, directory: join(executionRoot(settings, stateDir), folder ?? '', name), assignment }
+  // A ticket never lands in the execution root itself: an explicit workspace wins, anything missing or invalid falls
+  // back to `maintenance` (the same floor contract claws use) so root-level clutter does not accumulate.
+  const folder = workspaceFolder(outcome.workspace) ?? 'maintenance'
+  return { name, directory: join(executionRoot(settings, stateDir), folder, name), assignment }
 }
 
 /** Returns `text` up to `limit` characters, or a truncated preview with total character count and the resource path to read the full text. */

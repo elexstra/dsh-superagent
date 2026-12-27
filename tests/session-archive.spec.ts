@@ -504,23 +504,35 @@ it('keeps a registration that carries a user Session the user unarchived, on the
   const user = 'session-55555555-5555-5555-5555-555555555555'
   const workspace = await h!.workspaceRegistry.create(cwd)
   workspace.record.sessionIds.unshift(user)
-  // 用户会话从来不在归档集合里（它不属于任何工单的执行体）：归属判定不看这个集合，也就不会因它而整条跳过。
+  // 用户会话从来不在归档集合里（它不属于任何工单的执行体）：归档集合这条门禁只查本单的 review/worker，所以它不会
+  // 让注册整条跳过；留下这条注册的是归属判定（record 里有别人的会话）。
   expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(user)
   expect(await h!.runtime.sessions.pruneEndedRegistrations()).toBe(0)
   expect(h!.workspaces.has(cwd)).toBe(true)
 })
 
-it('drops the ended ticket\'s registration even when the user unarchived one of its executor Sessions', async () => {
-  // 2026-12-24（工单 b6082fa28e53）：删除依据是会话归属，不再要求「每个会话都在归档集合里」。
-  // 旧判据把「用户 unarchive 过的执行体会话」当成主人的决定而整条跳过，于是 seat 会话在集合外时注册永远删不掉；
-  // 重开已结束工单走 `restoreTicket` 重建注册，不依赖残留的这条。
+it('keeps the registration of an ended ticket whose review Session the user unarchived', async () => {
+  // 2026-12-06 的门禁（d87b4138 / 6754d6f）恢复：用户 unarchive 过的本单 review/worker 会话是主人的决定，注册整条保留，
+  // 不重归档、不删。删除依据仍是会话归属，归档集合这一条只对本单的 review/worker 生效（2026-12-27，b6082fa28e53）。
   const { ticket, sessions } = await ended()
   await h!.workspaceRegistry.unarchiveSession(sessions[0]!)
   const workspace = await h!.workspaceRegistry.create(ticket.execution!.directory)
   workspace.record.sessionIds.unshift(sessions[0]!)
-  expect(await h!.runtime.sessions.pruneEndedRegistrations()).toBeGreaterThan(0)
-  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(false)
+  expect(await h!.runtime.sessions.pruneEndedRegistrations()).toBe(0)
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
   expect(h!.workspaceRegistry.archivedSessionIds).not.toContain(sessions[0])
+})
+
+it('keeps that registration when its record is an unarchived review Session plus the ticket\'s seat', async () => {
+  // seat 会话从不由 `archiveTicket` 归档、也不要求进归档集合，所以它不阻塞删除；让注册留下的是那条未归档的 review——
+  // 两者在同一条 record 里时，门禁按 review 判：注册整条保留。
+  const { ticket, sessions } = await ended()
+  await h!.workspaceRegistry.unarchiveSession(sessions[0]!)
+  const seat = seatOf(ticket.id)
+  const workspace = await h!.workspaceRegistry.create(ticket.execution!.directory)
+  workspace.record.sessionIds.push(sessions[0]!, seat)
+  expect(await h!.runtime.sessions.pruneEndedRegistrations()).toBe(0)
+  expect(h!.workspaces.has(ticket.execution!.directory)).toBe(true)
 })
 
 it('moves a new ticket workspace before the first existing one', async () => {

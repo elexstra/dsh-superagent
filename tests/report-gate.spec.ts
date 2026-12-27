@@ -210,13 +210,15 @@ it('holds a blocked ticket on the review layer\'s decision instead of bouncing i
   // The worker waits for a subscribed external trigger and says so; the report reaches the review layer.
   await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: '等日常跑完再来' })
   await vi.waitFor(() => expect(h.agents.get(review)!.status).toBe('running'))
-  // The orchestrator decides to keep waiting, and records that decision with its own stamp: authorize's hold form.
+  // The orchestrator decides to keep waiting on another ticket, and records that decision with its own stamp:
+  // authorize's hold form now names its prerequisite tickets (2026-12-27).
   // 2026-12-20：hold 只有 orchestrator 能落，review 侧调用一律拒收。
-  await h.runTool(h.runtime.masterId, 'orchestrator_authorize', { ticket_id: one.ticket.id, instruction: '等已订阅的日常完成，新 trigger 会自动投给 worker', hold: true })
+  h.runtime.store.tickets.save({ ...one.ticket, id: 'watch-report-1', title: 'prerequisite for the hold' })
+  await h.runTool(h.runtime.masterId, 'orchestrator_authorize', { ticket_id: one.ticket.id, instruction: '等前置工单完成后再继续', hold: true, watch_tickets: ['watch-report-1'] })
   idle(review)
   await h.runtime.idle()
   expect(bounces(review)).toEqual([])
-  expect(ticket().hold).toMatchObject({ reason: expect.stringContaining('等已订阅的日常完成') })
+  expect(ticket().hold).toMatchObject({ reason: expect.stringContaining('等前置工单完成'), watchTickets: ['watch-report-1'] })
   expect(latestAssignment(ticket())?.report?.state).toBe('blocked')
   // The hold covers the report it was decided on: another turn of the same step is left alone too.
   idle(review)

@@ -348,17 +348,18 @@ describe('assessment contents', () => {
   })
 
   it('keeps a dead-hold path only while its code still matches the current hold, under every prefix', async () => {
+    store.tickets.save(ticket('prereq-done', { ended: { at: '2026-12-18T00:00:00.000Z', by: 'executor', outcome: 'completed' } }))
     store.tickets.save(ticket('held', { updatedAt: '2026-12-17T12:00:00.000Z',
-      hold: { at: '2026-12-19T09:00:00.000Z', kind: 'waiting_workers', reason: '等执行体' } }))
-    const matching = ['probe:session:dead-hold:held:dead_hold_workers', 'stall:zombie:session:dead-hold:held:dead_hold_workers',
-      'probe:recurring:session:dead-hold:held:dead_hold_workers']
+      hold: { at: '2026-12-19T09:00:00.000Z', kind: 'waiting_tickets', reason: '等前置单', watchTickets: ['prereq-done'] } }))
+    const matching = ['probe:session:dead-hold:held:dead_hold_prereq', 'stall:zombie:session:dead-hold:held:dead_hold_prereq',
+      'probe:recurring:session:dead-hold:held:dead_hold_prereq']
     for (let seq = 1; seq <= 24; seq++) {
       store.maintenance.sheets.add(sheet(seq, NOW,
         [pathOf('probe:session:stale-ticket:held', 'mismatch'), ...matching.map(fingerprint => pathOf(fingerprint, 'mismatch'))]))
     }
     const assessment = (await rsiOf(() => NOW).rsi.cycle({ force: true }))!
-    // 当前 hold 仍判 dead_hold_workers：三种前缀是同一个 finding，聚合成一条不含工单号的类级 path。
-    expect(assessment.paths.map(path => path.fingerprint)).toEqual(['probe:session:dead-hold:dead_hold_workers'])
+    // 当前 hold 的前置单已结束，判 dead_hold_prereq：三种前缀是同一个 finding，聚合成一条不含工单号的类级 path。
+    expect(assessment.paths.map(path => path.fingerprint)).toEqual(['probe:session:dead-hold:dead_hold_prereq'])
     expect(assessment.droppedPaths?.map(item => item.fingerprint)).toEqual(['probe:session:stale-ticket:held'])
   })
 
@@ -371,9 +372,10 @@ describe('assessment contents', () => {
       hold: { at: '2026-12-18T00:00:00.000Z', kind: 'waiting_workers', reason: '旧 hold' },
       assignments: [{ id: 'a1', state: 'running', createdAt: '2026-12-18T00:00:00.000Z',
         report: { state: 'progress', summary: '继续跑', at: '2026-12-18T06:00:00.000Z' } }] }))
-    // 被替换成合法 hold：声明等待外部事件，未到长挂起阈值。
+    // 被替换成合法 hold：等一张仍在办的前置工单，未到长挂起阈值。
+    store.tickets.save(ticket('open-prereq'))
     store.tickets.save(ticket('external', { updatedAt: silent,
-      hold: { at: '2026-12-19T11:00:00.000Z', kind: 'waiting_external', reason: '等上游窗口' } }))
+      hold: { at: '2026-12-19T11:00:00.000Z', kind: 'waiting_tickets', reason: '等上游窗口', watchTickets: ['open-prereq'] } }))
     // 同一工单的当前判定是 dead_hold_workers，旧 path 记的却是 long_hold_workers。
     store.tickets.save(ticket('changed', { updatedAt: silent,
       hold: { at: '2026-12-19T09:00:00.000Z', kind: 'waiting_workers', reason: '等执行体' } }))
@@ -389,9 +391,9 @@ describe('assessment contents', () => {
     expect(reasonOf(named[1]!)).toContain('已被更晚的报告/输入/授权推进')
     expect(reasonOf(named[1]!)).toContain('不再覆盖当前步骤')
     expect(reasonOf(named[2]!)).toContain('仍是合法等待')
-    expect(reasonOf(named[2]!)).toContain('外部事件')
+    expect(reasonOf(named[2]!)).toContain('open-prereq')
     expect(reasonOf(named[3]!)).toContain('long_hold_workers')
-    expect(reasonOf(named[3]!)).toContain('dead_hold_workers')
+    expect(reasonOf(named[3]!)).toContain('dead_hold_prereq')
   })
 
   it('resolves a watched ticket by the probe short-id rule, so an ended prerequisite is kept instead of read as a legitimate wait', async () => {

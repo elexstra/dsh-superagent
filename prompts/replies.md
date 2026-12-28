@@ -1,6 +1,6 @@
 The reply tool enforces a purpose: result requires ticket readiness; attention requires the ticket's current structured request (ticket_id plus its exact question in human_action), even while running; answer must reference an original human question.
 For a structured request, pass ticket_id and copy the current ticket.attention.question into human_action.
-The host replies where the person who raised the question wrote, else to the original ticket source.
+The host replies where the person who raised the question wrote. For attention/followup with no channel or a public channel, it falls back to the ticket's own session channel, else to the front hall session (replySessionId, else masterId).
 An ordinary progress report without a request never authorizes attention.
 For an assigned ticket, answer also requires the worker to have reported reply_to_trigger_id for that question; the permission is consumed by one message, with identical transport retries deduplicated.
 Ordinary progress reports only update internal ticket records and never wake the orchestrator; a human_action request reaches it at once, which asks the person promptly.

@@ -388,7 +388,8 @@ export class Runtime extends Service implements SourceHost {
       // 硬闸问的是「这张工单的这类契约在不在」（任意状态），不是「最近的 N 件里有没有」：契约表没有保留期，
       // 按窗口回答会把它最旧的那件挤出去，闸门随之静默失效（2026-12-24 工单 3ad2c09d 退回项 1）。
       // `contracts.bySource` 按 kind + sourceTicketId 精确取，走表达式索引，不带条数上限。
-      const hasContract = (ticketId: string, kind: 'followup_tail' | 'attention'): boolean =>
+      // 2026-12-28（工单 7e31acbd）：只问 followup_tail。attention 的契约签名不是 ask，ask 必须另投前厅可回答路线。
+      const hasContract = (ticketId: string, kind: 'followup_tail'): boolean =>
         store.contracts.bySource(ticketId, kind).length > 0
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, masterId, paused: () => this.paused(),
         mainConversations, hasContract,
@@ -408,9 +409,12 @@ export class Runtime extends Service implements SourceHost {
         swarmBoard: ticketId => swarm.board(ticketId).state,
         reviewEndNotices: ticket => reviewEndNotices(ticket, requestText(ticket)),
         repliesTo: trigger => repliedTo({ store, sources }, trigger),
-        // 对内请示与超层尾巴在公开 GitHub 会话里没有落点时的内部去处：主会话。Outbox 会把 session 来源的消息改道到
-        // 「回复集中到」（见 Outbox.send），所以这里写 masterId 就够。
-        mainChannel: () => ({ source: 'session', thread: masterId, address: { sessionId: masterId } }),
+        // 对内请示与超层尾巴在公开 GitHub 会话里没有落点时的内部去处：前厅会话（replySessionId || masterId，见 frontSession）。
+        // Outbox 的 replySessionId 改道只改投递地址，不替代 mainChannel 本身；Router（masterId）无人值守，不得作为请人回答的落点。
+        mainChannel: () => {
+          const sessionId = frontSession(sources, masterId).sessionId
+          return { source: 'session', thread: sessionId, address: { sessionId } }
+        },
         mainConversations,
         hasContract,
         emit: event => {

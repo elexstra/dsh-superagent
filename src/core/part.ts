@@ -32,17 +32,18 @@ export interface EngineOptions {
   /** The Trigger a message replies to, as its Source names it: a Session's reply id or a Lark message's parent id. */
   repliesTo?: (trigger: Trigger) => Trigger | undefined
   /**
-   * The main Session's Channel: where an internal message is locked back to when the conversation it was meant for is a
-   * public GitHub repository (see `internalChannel` and `publicChannel`). The runtime knows the Session id; core does not.
+   * The front hall Session's Channel (replySessionId || masterId, see `frontSession`): where an internal
+   * attention/followup reply is routed when the conversation it was meant for is a public GitHub repository or absent.
+   * Router (masterId) is unattended and must not be this target when a front hall exists.
    */
   mainChannel?: () => ChannelRef | undefined
   /**
-   * The Session conversations the person reads the chain in (masterId and replySessionId): a followup/attention whose
-   * contract is already on the bus must not be delivered here as plain text too.
+   * The Session conversations the person reads the chain in (masterId and replySessionId): a followup whose
+   * contract is already on the bus must not be delivered here as plain text too. Attention asks are deliverable.
    */
   mainConversations: () => ReadonlySet<string>
-  /** Whether a contract of this kind exists for the ticket, in any status. */
-  hasContract?: (ticketId: string, kind: 'followup_tail' | 'attention') => boolean
+  /** Whether a followup_tail contract exists for the ticket, in any status. */
+  hasContract?: (ticketId: string, kind: 'followup_tail') => boolean
   /**
    * The receipt a review pass's completion owes the ticket's non-session channels (GitHub, Feishu), which have no Session
    * to read the chain from. The app layer writes their words and trims the title and summary to the IM word limit that the

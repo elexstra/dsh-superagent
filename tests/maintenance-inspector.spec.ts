@@ -204,10 +204,11 @@ describe('inspection probes', () => {
   })
 
   /**
-   * 2026-12-24（工单 3ad2c09d）：判据与闸门一致——契约在（任意状态）+ 目标前厅主会话 + purpose 是 followup/attention。
+   * 2026-12-24（工单 3ad2c09d）/ 2026-12-28（工单 7e31acbd）收窄：判据与闸门一致——契约在（任意状态）+ 目标前厅主会话 + purpose 是 followup_tail。
+   * attention ask 是前厅可回答路线（契约签名只是唤醒，不是 ask），不再算双发；探针只报 followup_tail。
    * 扫的是已落 receipt 的全部状态：待发（pending）与已发（sent）都算，sent 才是真双发发生的那一刻。
    */
-  it('channel: flags a delivered followup/attention receipt to the front main session when the same-matter contract exists', async () => {
+  it('channel: flags a delivered followup_tail receipt to the front main session when the same-matter contract exists (attention ask is not flagged)', async () => {
     store.set(KV.runtime.masterId, 'master')
     store.saveSettings({ ...store.settings(), sources: { session: { enabled: true, config: { replySessionId: 'front' } } } })
     // Same matter contract exists (the contract bus already carries it).
@@ -216,11 +217,11 @@ describe('inspection probes', () => {
     store.contracts.save({ id: 'c2', dedupeKey: 'attention:ticket-1:att-1', kind: 'attention', status: 'open',
       sourceTicketId: 'ticket-1', summary: 'ask', facts: 'f', createdAt: NOW })
     const probe = async () => of(await inspect(deps()), 'channel').filter(item => item.probeId === 'channel.front-contract-duplicate')
-    // 还没出门的那条：同样算双发风险。
+    // 还没出门的 followup_tail：同样算双发风险。
     const pending = { id: 'r1', channel: { source: 'session', thread: 'front', address: { sessionId: 'front' } },
       text: 'dup', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'followup' as const }
     store.receipts.add(pending)
-    // 已经出门的那条：真双发已发生，只看 waiting() 的旧判据会漏掉它。
+    // attention ask 已经出门：这是前厅可回答路线，不是双发（契约签名不是 ask）。
     const sent = { id: 'r2', channel: { source: 'session', thread: 'front', address: { sessionId: 'front' } },
       text: 'dup2', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const }
     store.receipts.add(sent)
@@ -230,11 +231,10 @@ describe('inspection probes', () => {
       text: 'side', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'followup' as const }
     store.receipts.add(side)
     const bad = await probe()
-    expect(bad.map(item => item.fingerprint).sort()).toEqual(['channel:front-contract-duplicate:r1', 'channel:front-contract-duplicate:r2'])
-    const delivered = bad.find(item => item.fingerprint.endsWith(':r2'))!
-    expect(delivered).toMatchObject({ severity: 'mismatch' })
-    expect(delivered.evidence).toContain('status=sent')
-    expect(delivered.evidence).toContain('ticket=ticket-1')
+    expect(bad.map(item => item.fingerprint)).toEqual(['channel:front-contract-duplicate:r1'])
+    expect(bad[0]).toMatchObject({ severity: 'mismatch' })
+    expect(bad[0]!.evidence).toContain('status=pending')
+    expect(bad[0]!.evidence).toContain('ticket=ticket-1')
   })
 
   it('channel: does not report the duplicate its own gate blocked, nor one whose contract is gone', async () => {
@@ -259,10 +259,10 @@ describe('inspection probes', () => {
 
   it('channel: counts only the main Session as the front hall when no replySessionId is configured', async () => {
     store.set(KV.runtime.masterId, 'master')
-    store.contracts.save({ id: 'c1', dedupeKey: 'attention:ticket-1:att-1', kind: 'attention', status: 'open',
-      sourceTicketId: 'ticket-1', summary: 'ask', facts: 'f', createdAt: NOW })
+    store.contracts.save({ id: 'c1', dedupeKey: 'followup-tail:ticket-1', kind: 'followup_tail', status: 'open',
+      sourceTicketId: 'ticket-1', summary: 'tail', facts: 'f', createdAt: NOW })
     const receipt = (id: string, sessionId: string) => ({ id, channel: { source: 'session', thread: sessionId, address: { sessionId } },
-      text: id, kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const })
+      text: id, kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'followup' as const })
     store.receipts.add(receipt('r1', 'master'))
     store.receipts.add(receipt('r2', 'front'))
     const bad = of(await inspect(deps()), 'channel').filter(item => item.probeId === 'channel.front-contract-duplicate')
@@ -279,10 +279,10 @@ describe('inspection probes', () => {
   it('channel: resolves the front reply Session through the Source registry, not the raw settings', async () => {
     store.set(KV.runtime.masterId, 'master')
     store.saveSettings({ ...store.settings(), sources: { session: { enabled: true, config: {} } } })
-    store.contracts.save({ id: 'c1', dedupeKey: 'attention:ticket-1:att-1', kind: 'attention', status: 'open',
-      sourceTicketId: 'ticket-1', summary: 'ask', facts: 'f', createdAt: NOW })
+    store.contracts.save({ id: 'c1', dedupeKey: 'followup-tail:ticket-1', kind: 'followup_tail', status: 'open',
+      sourceTicketId: 'ticket-1', summary: 'tail', facts: 'f', createdAt: NOW })
     const dup = { id: 'r1', channel: { source: 'session', thread: 'front', address: { sessionId: 'front' } },
-      text: 'dup', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const }
+      text: 'dup', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'followup' as const }
     store.receipts.add(dup)
     const bad = of(await inspect(deps({ sources: frontSources('front') })), 'channel')
       .filter(item => item.probeId === 'channel.front-contract-duplicate')

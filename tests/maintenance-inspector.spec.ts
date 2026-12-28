@@ -9,8 +9,10 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { z } from 'zod'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { SourceRegistry } from '../src/sources/registry.ts'
 import type { MainSessionPreset } from '../src/app/sessions.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { KV } from '../src/kv.ts'
@@ -44,8 +46,15 @@ function fakeFiles(entries: Record<string, string> = {}, listings: Record<string
     hash: async path => hashes[path] ?? createHash('sha256').update(entries[path] ?? '').digest('hex').toUpperCase(),
     size: async path => sizes[path] ?? 0 }
 }
-const deps = (overrides: Partial<InspectorDeps> = {}): InspectorDeps => ({ store, settings: () => store.settings(), machine: { stateDir: directory },
-  now: () => new Date(NOW), ...overrides })
+/** A Source registry with the Session kind only: `frontSession` resolves `replySessionId` through it, as the Runtime does. */
+const frontSources = (defaultReply = ''): SourceRegistry => {
+  const registry = new SourceRegistry(() => store.settings())
+  registry.register({ kind: 'session', title: { zh: '会话', en: 'Session' }, description: { zh: '', en: '' },
+    schema: z.object({ replySessionId: z.string().default(defaultReply) }).passthrough(), fields: [], health: [] })
+  return registry
+}
+const deps = (overrides: Partial<InspectorDeps> = {}): InspectorDeps => ({ store, settings: () => store.settings(),
+  sources: frontSources(), machine: { stateDir: directory }, now: () => new Date(NOW), ...overrides })
 const of = (findings: MaintenanceProbeFinding[], category: MaintenanceProbeFinding['category']) => findings.filter(item => item.category === category)
 
 describe('inspection probes', () => {
@@ -246,6 +255,38 @@ describe('inspection probes', () => {
     store.receipts.add(unrelated)
     store.receipts.settle(unrelated, 'sent')
     expect(await probe()).toMatchObject([{ severity: 'ok' }])
+  })
+
+  it('channel: counts only the main Session as the front hall when no replySessionId is configured', async () => {
+    store.set(KV.runtime.masterId, 'master')
+    store.contracts.save({ id: 'c1', dedupeKey: 'attention:ticket-1:att-1', kind: 'attention', status: 'open',
+      sourceTicketId: 'ticket-1', summary: 'ask', facts: 'f', createdAt: NOW })
+    const receipt = (id: string, sessionId: string) => ({ id, channel: { source: 'session', thread: sessionId, address: { sessionId } },
+      text: id, kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const })
+    store.receipts.add(receipt('r1', 'master'))
+    store.receipts.add(receipt('r2', 'front'))
+    const bad = of(await inspect(deps()), 'channel').filter(item => item.probeId === 'channel.front-contract-duplicate')
+    expect(bad.map(item => item.fingerprint)).toEqual(['channel:front-contract-duplicate:r1'])
+  })
+
+  it('channel: skips the front-contract probe when the host gives it no Source registry', async () => {
+    store.set(KV.runtime.masterId, 'master')
+    const findings = of(await inspect(deps({ sources: undefined })), 'channel')
+      .filter(item => item.probeId === 'channel.front-contract-duplicate')
+    expect(findings).toEqual([])
+  })
+
+  it('channel: resolves the front reply Session through the Source registry, not the raw settings', async () => {
+    store.set(KV.runtime.masterId, 'master')
+    store.saveSettings({ ...store.settings(), sources: { session: { enabled: true, config: {} } } })
+    store.contracts.save({ id: 'c1', dedupeKey: 'attention:ticket-1:att-1', kind: 'attention', status: 'open',
+      sourceTicketId: 'ticket-1', summary: 'ask', facts: 'f', createdAt: NOW })
+    const dup = { id: 'r1', channel: { source: 'session', thread: 'front', address: { sessionId: 'front' } },
+      text: 'dup', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const }
+    store.receipts.add(dup)
+    const bad = of(await inspect(deps({ sources: frontSources('front') })), 'channel')
+      .filter(item => item.probeId === 'channel.front-contract-duplicate')
+    expect(bad.map(item => item.fingerprint)).toEqual(['channel:front-contract-duplicate:r1'])
   })
 
   // 2026-12-19（工单 0d507abc）：同一批历史 trigger 每轮巡检都被重报，冷却过后又是一张新维修单。

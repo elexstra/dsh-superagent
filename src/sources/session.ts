@@ -388,8 +388,10 @@ export function apply(ctx: Context): void {
             },
             // 会话没有浏览器地址。给一个空 url：`link()` 的契约允许 url 为空
             // （`ChannelLink` 的注释：「`url` is empty when `links` lack the required deployment info」）。
-            link() {
-                return { url: '', label: { zh: 'DSH 会话', en: 'DSH session' } }
+            // 地址里有会话时给出 `sessionId`，面板据此用 `openSession` 打开会话；文件类 reminder 的地址为空，不给。
+            link(address) {
+                return { url: '', label: { zh: 'DSH 会话', en: 'DSH session' },
+                    ...address.sessionId ? { sessionId: address.sessionId } : {} }
             },
         },
     }

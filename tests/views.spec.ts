@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { z } from 'zod'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -8,7 +9,8 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { decisionView, snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
-import { basisFacts, executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+import type { ChannelLink } from '../src/sources/kind.ts'
+import { basisFacts, executorLoad, ticketDetail, ticketList, ticketRow } from '../src/app/views/tickets.ts'
 import { threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { overview, ticketQueue } from '../src/app/views/overview.ts'
@@ -29,7 +31,9 @@ beforeEach(() => {
   store = new Store(join(directory, 'orchestrator.sqlite'))
 })
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
-const links = (channel: ChannelRef) => (channel.source === 'feishu' ? feishuLink : githubLink)(channel.address, {})
+const links = (channel: ChannelRef): ChannelLink => channel.source === 'session'
+  ? { url: '', label: { zh: 'DSH 会话', en: 'DSH session' }, ...channel.address.sessionId ? { sessionId: channel.address.sessionId } : {} }
+  : (channel.source === 'feishu' ? feishuLink : githubLink)(channel.address, {})
 const drop = (id: string, channel: ChannelRef, ticketId?: string) => {
   const message = { id, channel, text: id, kind: 'reply' as const, ...ticketId ? { ticketId } : {} }
   store.receipts.add(message)
@@ -57,6 +61,15 @@ function views() {
   const sources = new SourceRegistry(() => store.settings())
   sources.register(feishuKind); sources.register(githubKind)
   return { store, sources, links }
+}
+/** 配好 Session 来源（回复集中到 `replySessionId`）与主会话 id 的视图宿主：无渠道的 attention 工单据此回落到前厅会话。 */
+function frontViews(replySessionId = '') {
+  const host = views()
+  host.sources.register({ kind: 'session', title: { zh: 'DSH 会话', en: 'DSH session' }, description: { zh: '', en: '' },
+    schema: z.object({ replySessionId: z.string().default('') }).passthrough(), fields: [], health: [] })
+  store.saveSettings({ ...store.settings(), sources: { ...store.settings().sources,
+    session: { enabled: true, config: replySessionId ? { replySessionId } : {} } } })
+  return { ...host, masterId: 'master' }
 }
 const at = new Date().toISOString()
 /** A live ticket with no Assignment, as a follow-up's owner needs one. */
@@ -505,4 +518,30 @@ it('projects the ticket queue: every open ticket, running or waiting, with the p
       report: { state: 'progress', summary: 'moved', at: new Date().toISOString() } }],
     updatedAt: new Date().toISOString() })
   expect(ticketQueue(snapshot(host), store.tickets.open()).find(item => item.ticket.id === 'b')!.parent).toBeNull()
+})
+
+it('points a Ticket with no Channel and an attention at the front-hall conversation in its row and detail', () => {
+  const host = frontViews('session-front')
+  live('t1')
+  store.tickets.save({ ...store.tickets.get('t1')!, attention: { id: 'a1', question: '需要回答吗？', askedAt: at } })
+  const front = { source: 'session', url: '', label: { zh: 'DSH 会话', en: 'DSH session' }, sessionId: 'session-front' }
+  // 配置了「回复集中到」：前厅就是它。
+  expect(ticketRow(snapshot(host), store.tickets.get('t1')!)).toMatchObject({ stage: 'person', action: 'answer', reply: front })
+  expect(ticketDetail(host, 't1')).toMatchObject({ reply: front })
+  // 没配置时回落到主会话（masterId）。
+  store.saveSettings({ ...store.settings(), sources: { ...store.settings().sources, session: { enabled: true, config: {} } } })
+  const main = { ...front, sessionId: 'master' }
+  expect(ticketRow(snapshot(host), store.tickets.get('t1')!)).toMatchObject({ reply: main })
+  expect(ticketDetail(host, 't1')).toMatchObject({ reply: main })
+})
+
+it('keeps the first Channel as the reply target when the Ticket has one', () => {
+  const host = frontViews('session-front')
+  live('t1')
+  store.tickets.save({ ...store.tickets.get('t1')!, channels: [feishuChannel('oc_1', 'om_1')],
+    attention: { id: 'a1', question: '需要回答吗？', askedAt: at } })
+  // 有渠道的工单一律回它问的地方，不因前厅配置而改道。
+  expect(ticketRow(snapshot(host), store.tickets.get('t1')!).reply).toMatchObject({ source: 'feishu',
+    url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1' })
+  expect(ticketDetail(host, 't1')!.reply).toMatchObject({ source: 'feishu' })
 })

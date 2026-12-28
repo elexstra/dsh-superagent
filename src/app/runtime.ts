@@ -40,6 +40,7 @@ import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import { readModelCatalog } from './model-catalog.ts'
+import { frontSession } from './front.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { batchNotice, closeRequestDecision, eventNotice, followupDecision, followupNotice, renderNotice,
@@ -384,8 +385,8 @@ export class Runtime extends Service implements SourceHost {
       // hands it to the maintenance fast channel (`channel.outbox` is already in `FAST_PROBES`), so a failing reply is
       // noticed in seconds instead of on the 15-minute slow round.
       const mainConversations = (): ReadonlySet<string> => {
-        const reply = sources.instance<{ replySessionId?: string }>('session')?.config.replySessionId
-        return new Set([masterId, ...reply ? [reply] : []])
+        const front = frontSession(sources, masterId)
+        return new Set([masterId, ...front.replySessionId ? [front.sessionId] : []])
       }
       // 硬闸问的是「这张工单的这类契约在不在」（任意状态），不是「最近的 N 件里有没有」：契约表没有保留期，
       // 按窗口回答会把它最旧的那件挤出去，闸门随之静默失效（2026-12-24 工单 3ad2c09d 退回项 1）。
@@ -549,10 +550,10 @@ export class Runtime extends Service implements SourceHost {
       // 「前厅」就是 Session 来源的回复集中目标 replySessionId，与 Outbox 认定的人读链条一致；没配置时回落到主会话 relay。
       // RSI 评审包与 dragon_report 的契约唤醒共用这一处：二者都只投内部会话，绝不落到 GitHub 或任何外部渠道。
       const deliverFront = (requestId: string, text: string): { channel: 'front'; sessionId: string } | { channel: 'relay' } => {
-        const reply = sources.instance<{ replySessionId?: string }>('session')?.config.replySessionId
-        if (!reply) { sessions.relay(requestId, text); return { channel: 'relay' } }
-        sessions.front(requestId, reply, text)
-        return { channel: 'front', sessionId: reply }
+        const front = frontSession(sources, masterId)
+        if (!front.replySessionId) { sessions.relay(requestId, text); return { channel: 'relay' } }
+        sessions.front(requestId, front.sessionId, text)
+        return { channel: 'front', sessionId: front.sessionId }
       }
       this.toolHost = { context: ctx, masterId: this.masterId, contracts: store.contracts, front: deliverFront, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         // The maintenance service is constructed after this host: the getter reads it when a tool runs, not when the host is built.
@@ -576,7 +577,7 @@ export class Runtime extends Service implements SourceHost {
         front: deliverFront,
         // 2026-12-20（卷宗 §2.4.3）：RSI 下放一律走正式管道，构造的 Trigger 由维护面给出，这里只接主管道的入口。
         receive: trigger => passes.receive(trigger),
-        views: () => ({ store, sources, links: this.links() }),
+        views: () => ({ store, sources, links: this.links(), masterId }),
         tax: () => staticPrefix(toolSurface()),
         events: () => this.maintenanceEvents(),
         mainPreset: () => sessions.mainPreset(),

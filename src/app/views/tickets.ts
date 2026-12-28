@@ -1,7 +1,8 @@
 /** Ticket list, ticket detail, mandate basis formatting, and executor load views. */
-import { maintenanceTicket, openStatus, threadKey, ticketStage, ticketStatus, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
-  type TicketStage } from '../../core/index.ts'
+import { maintenanceTicket, openStatus, threadKey, ticketStage, ticketStatus, type AcceptMode, type AdmissionCell, type ChannelRef,
+  type MandateBasis, type Ticket, type TicketStage } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
+import { frontSession } from '../front.ts'
 import type { Store } from '../store.ts'
 import { channelLink, decisionView, newestFirst, page, snapshot, threadSummary, ticketLine, type Snapshot,
   type ViewHost } from './records.ts'
@@ -62,10 +63,21 @@ export function ticketList(host: ViewHost, stage: 'open' | TicketStage['stage'],
   return { ...result, items: result.items.map(ticket => ticketRow(view, ticket)) }
 }
 export type TicketListView = ReturnType<typeof ticketList>
+/**
+ * Where a person's answer to the Ticket goes: its first Channel; with none, the front-hall conversation the contract bus
+ * delivered the question to (Session Source `replySessionId`, else the main Session) while the Ticket waits on `attention`.
+ */
+function answerChannel(view: Snapshot, ticket: Ticket): ChannelRef | undefined {
+  const channel = ticket.channels[0]
+  if (channel) return channel
+  if (!ticket.attention || view.masterId === undefined) return undefined
+  const id = frontSession(view.sources, view.masterId).sessionId
+  return { source: 'session', thread: id, address: { sessionId: id } }
+}
 export function ticketRow(view: Snapshot, ticket: Ticket) {
   const line = ticketLine(view, ticket)
-  const channel = ticket.channels[0]
-  const reply = line.stage === 'person' && channel ? channelLink(view, channel) : undefined
+  const channel = line.stage === 'person' ? answerChannel(view, ticket) : undefined
+  const reply = channel ? channelLink(view, channel) : undefined
   return { ...line, ...reply ? { reply } : {} }
 }
 /**
@@ -93,6 +105,7 @@ export function ticketDetail(host: ViewHost, id: string) {
   if (!ticket) return undefined
   const view = snapshot(host)
   const { stage } = ticketStatus(ticket, view.tickets())
+  const replyChannel = stage === 'person' ? answerChannel(view, ticket) : undefined
   const decision = store.decisions.get(ticket.decisionId)
   const input = (value: Ticket['inputs'][number]) => {
     const trigger = value.kind === 'trigger' ? store.triggers.get(value.triggerId) : undefined
@@ -108,6 +121,7 @@ export function ticketDetail(host: ViewHost, id: string) {
   // Only a follow-up names a source Ticket; kept alongside the detail so the panel can open it, from the same field the model's card uses.
   const followupOf = ticket.origin.followupOf
   return { ...ticketLine(view, ticket), ...followupOf ? { followupOf } : {},
+    ...replyChannel ? { reply: channelLink(view, replyChannel) } : {},
     mandate: { ...ticket.mandate, actor: view.actor(ticket.mandate.actor, human) },
     basis: basisFacts(ticket.mandate.basis, view.rule), paused: store.settings().paused,
     channels: ticket.channels.map(channel => channelLink(view, channel)),

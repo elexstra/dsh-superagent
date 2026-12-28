@@ -25,9 +25,11 @@ import { policyVersion, parseSettingsSnapshot } from '../policy.ts'
 import type { Machine } from '../deployment.ts'
 import type { ProcessErrorOccurrences } from '../app/process-errors.ts'
 import type { MainSessionPreset } from '../app/sessions.ts'
+import { frontSessions } from '../app/front.ts'
 import { withoutRetired, type Store } from '../app/store.ts'
 import type { PrefixMeasure, PrefixRole } from '../app/tax.ts'
 import type { MaintenanceProbeCategory, MaintenanceProbeFinding, MaintenanceSeverity } from '../app/views/maintenance.ts'
+import type { SourceRegistry } from '../sources/registry.ts'
 import { SEVERITY_RANK } from './summary.ts'
 import { FOLLOWUP_BACKLOG, TAX_PRESSURE } from './thresholds.ts'
 import { eachYielding, yieldTo } from './scheduling.ts'
@@ -47,6 +49,8 @@ export interface FileAccess {
 export interface InspectorDeps {
   store: Pick<Store, 'tickets' | 'threads' | 'read' | 'settings' | 'get' | 'keys' | 'blockRevision' | 'contracts' | 'receipts'>
   settings: () => Settings
+  /** The Source registry the Runtime resolves the front-hall conversation through; absent skips the front-contract probe. */
+  sources?: Pick<SourceRegistry, 'instance'>
   machine: Pick<Machine, 'stateDir'>
   /** The DSH profile directory whose YAML layers mount plugins; absent skips the mount probe. */
   profileDir?: string
@@ -582,9 +586,8 @@ const channelOutbox: Probe = { id: 'channel.outbox', category: 'channel', run(de
 export const FRONT_CONTRACT_SCAN = 2000
 const channelFrontContractDuplicate: Probe = { id: 'channel.front-contract-duplicate', category: 'channel', run(deps, at) {
   const masterId = deps.store.get(KV.runtime.masterId)
-  const sources = deps.settings().sources as Record<string, { config?: { replySessionId?: unknown } } | undefined> | undefined
-  const reply = typeof sources?.session?.config?.replySessionId === 'string' ? sources.session.config.replySessionId : ''
-  const front = new Set([masterId, reply].filter((v): v is string => typeof v === 'string' && v.length > 0))
+  if (!deps.sources || !masterId) return undefined
+  const front = frontSessions(deps.sources, masterId)
   if (!front.size) return undefined
   const scanned = deps.store.receipts.recent(FRONT_CONTRACT_SCAN).filter(r => {
     if (r.purpose !== 'followup' && r.purpose !== 'attention') return false

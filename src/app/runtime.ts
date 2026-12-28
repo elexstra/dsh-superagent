@@ -40,7 +40,7 @@ import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import { readModelCatalog } from './model-catalog.ts'
-import { frontSession } from './front.ts'
+import { frontSession, frontSessions } from './front.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { batchNotice, closeRequestDecision, eventNotice, followupDecision, followupNotice, renderNotice,
@@ -384,10 +384,7 @@ export class Runtime extends Service implements SourceHost {
       // Fast channel (架构 §3.1): a real outbox delivery failure raises the `outbox.failed` domain event, and the runtime
       // hands it to the maintenance fast channel (`channel.outbox` is already in `FAST_PROBES`), so a failing reply is
       // noticed in seconds instead of on the 15-minute slow round.
-      const mainConversations = (): ReadonlySet<string> => {
-        const front = frontSession(sources, masterId)
-        return new Set([masterId, ...front.replySessionId ? [front.sessionId] : []])
-      }
+      const mainConversations = (): ReadonlySet<string> => frontSessions(sources, masterId)
       // 硬闸问的是「这张工单的这类契约在不在」（任意状态），不是「最近的 N 件里有没有」：契约表没有保留期，
       // 按窗口回答会把它最旧的那件挤出去，闸门随之静默失效（2026-12-24 工单 3ad2c09d 退回项 1）。
       // `contracts.bySource` 按 kind + sourceTicketId 精确取，走表达式索引，不带条数上限。
@@ -571,7 +568,7 @@ export class Runtime extends Service implements SourceHost {
           review: main.filter(tool => REVIEW_TOOLS.has(tool.name)) }
       }
       const baseUrl = this.ctx.baseUrl
-      this.maintenance = new Maintenance({ store, engine, sessions, settings: () => store.settings(), machine,
+      this.maintenance = new Maintenance({ store, engine, sessions, sources, settings: () => store.settings(), machine,
         // 2026-12-20（卷宗 §2.4.2）：RSI 评审包交前厅主会话（人读的那条会话），不直通 orchestrator 调度会话。
         // 投递目标与 dragon_report 共用 `deliverFront`：经 `Effects` 持久有序投递（重启后重试），不是即发即忘的 prompt。
         front: deliverFront,

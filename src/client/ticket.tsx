@@ -267,9 +267,11 @@ export function TicketPage({ id }: { id: string }) {
         </tr>)}</tbody></table>
       </Details>}
       <Details icon="message" title={t('term.channel')}>
-        <ul className="dt-plain-list">{data.channels.map((item, index) => <li key={index}>
+        <ul className="dt-plain-list">{data.channels.map((item, index) => item.sessionId ? <li key={index}>
+          <SessionButton variant="outline" sessionId={item.sessionId} label={localized(t, item.label)} />
+        </li> : item.url ? <li key={index}>
           <ExternalLink href={item.url} icon={item.source === 'github' ? 'pull' : 'message'}>{localized(t, item.label)}</ExternalLink>
-        </li>)}</ul>
+        </li> : null)}</ul>
       </Details>
       {data.inputs.length > undelivered.length && <Details icon="inbox" title={t('deliveredInputs',
         { count: data.inputs.length - undelivered.length })}>

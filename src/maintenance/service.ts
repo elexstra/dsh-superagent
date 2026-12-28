@@ -21,6 +21,7 @@ import { followupPool, liveMaintenance, type Engine, type ReceiveResult, type Ti
 import type { Machine } from '../deployment.ts'
 import { LIMITS } from '../limits.ts'
 import type { Settings } from '../policy.ts'
+import type { SourceRegistry } from '../sources/registry.ts'
 import type { ViewHost } from '../app/views/records.ts'
 import type { MaintenanceCycleView, MaintenanceFastRound, MaintenanceFastRounds, MaintenanceInspectionView, MaintenanceMetricDay,
   MaintenanceOptimizationPath, MaintenanceProbeFinding, MaintenanceProposalView, MaintenanceRsiBatchView, MaintenanceSheetStatus,
@@ -77,6 +78,8 @@ export interface MaintenanceHost {
    */
   readonly receive?: (trigger: Trigger) => ReceiveResult
   readonly settings: () => Settings
+  /** The Source registry behind the settings; the front-contract probe resolves `replySessionId` through it. Absent skips that probe. */
+  readonly sources?: Pick<SourceRegistry, 'instance'>
   readonly machine: Pick<Machine, 'stateDir'>
   /** Builds the view host the maintenance ticket list needs. */
   readonly views: () => ViewHost
@@ -393,6 +396,7 @@ export class Maintenance {
     // A fast round runs only the event-driven subset; a slow round runs every probe (or the host's injected set).
     const probes = fast ? (this.host.probes ?? PROBES).filter(probe => FAST_PROBES.includes(probe.id)) : this.host.probes
     return { store: this.host.store, settings: this.host.settings, machine: this.host.machine,
+      ...this.host.sources ? { sources: this.host.sources } : {},
       ...this.host.profileDir ? { profileDir: this.host.profileDir } : {}, ...this.host.sharedDir ? { sharedDir: this.host.sharedDir } : {},
       ...this.host.files ? { files: this.host.files } : {}, ...this.host.tax ? { tax: this.host.tax } : {},
       // The dead-hold probe judges a hold's executors by the host's live Session table and the ticket's own Session

@@ -101,19 +101,30 @@ it('reports a missing Ticket instead of rendering an empty page', async () => {
 
 it('opens the Session a question waits in when its Channel has no browser link, and never renders an empty-href link', async () => {
   const reply = { source: 'session', url: '', label: { zh: 'DSH 会话', en: 'DSH session' }, sessionId: 'session-front' }
+  const channel = { source: 'session', url: '', label: { zh: 'DSH 会话', en: 'DSH session' }, sessionId: 'session-front' }
   server.person = [{ ...server.person[0]!, reply }, server.person[1]!]
   const t1 = server.ticketDetails.t1!
-  server.ticketDetails.t1 = { ...t1, stage: 'person', action: 'answer', attention: { id: 'q1', question: '需要确认按钮颜色' }, reply }
+  server.ticketDetails.t1 = { ...t1, stage: 'person', action: 'answer', attention: { id: 'q1', question: '需要确认按钮颜色' }, reply,
+    channels: [...t1.channels, channel] }
   await mount()
   // 概览队列行：有 sessionId 的 answerIn 是打开会话的按钮，不是 href="" 的死链。
   expect(all('.dt-ticket-actions a[href=""]')).toEqual([])
-  await click('去session回答')
+  expect(find('去会话回答', '.dt-ticket-actions button').textContent).toBe('去会话回答')
+  await click('去会话回答')
   expect(server.opened).toEqual(['session-front'])
   // 工单详情的 attention banner 同样打开会话。
   server.opened = []
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(all('.dt-banner a[href=""]')).toEqual([])
-  await click(find('去session回答', '.dt-banner-actions button'))
+  expect(find('去会话回答', '.dt-banner-actions button').textContent).toBe('去会话回答')
+  await click('去会话回答')
+  expect(server.opened).toEqual(['session-front'])
+  // Channels 折叠区：session 渠道用会话按钮，不是 href="" 的死链；飞书与 GitHub 链接照旧。
+  server.opened = []
+  await click(zh['term.channel'])
+  expect(all('.dt-disclosure-body a[href=""]')).toEqual([])
+  expect(all('.dt-disclosure-body a').map(link => link.textContent)).toEqual(['飞书消息', 'GitHub #42'])
+  await click('DSH 会话')
   expect(server.opened).toEqual(['session-front'])
 })
 

@@ -26,7 +26,17 @@ import { contractId } from '../src/core/index.ts'
 const NOW = '2026-12-19T12:00:00.000Z'
 let directory: string
 let store: Store
-beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-cycle-')); store = new Store(join(directory, 'orchestrator.sqlite')) })
+/**
+ * The clock the Store's retention reads (`metricDays` / `sheetDays`). It starts on the real clock so a test can move
+ * `vi.setSystemTime`, and `rsiOf` points it at the loop's injected clock so sheets and metric days the test writes on
+ * its fixed calendar are trimmed relative to that calendar, not to the day the suite happens to run.
+ */
+let storeClock: () => number = () => Date.now()
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-cycle-'))
+  storeClock = () => Date.now()
+  store = new Store(join(directory, 'orchestrator.sqlite'), () => {}, () => storeClock())
+})
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
 
 /** 高风险落点（权限与准入围栏，按影响面判高）：默认用它，让评审类用例仍走前厅；中低风险的直通另用 `autoPathOf`。 */
@@ -54,6 +64,8 @@ const stuckSheet = (seq: number, fingerprints: string[]): MaintenanceSheetView =
     unresolved: fingerprints.map(fingerprint => ({ fingerprint, probeId: 'session.stale-ticket', summary: `${fingerprint} 卡住` })) } })
 const rsiOf = (clock: () => string, extra: { sheetBatchSize?: number; staleMs?: number; executorLive?: (ticketId: string) => boolean
   fileLines?: (path: string) => number | undefined; rescanArchitecture?: () => Promise<ArchitectureSnapshot | undefined> } = {}) => {
+  // The Store's retention follows the loop's clock: sheets written at 12-10 stay while the scenario lives in December.
+  storeClock = () => Date.parse(clock())
   const relayed: { id: string; text: string }[] = []
   const front: { id: string; text: string }[] = []
   const triggers: Trigger[] = []

@@ -171,7 +171,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
 function routeTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_route',
-    description: 'Route candidates in one call, one item per trigger_id: accept, attach, stop or ignore, as dispatch says. An accept of a message carrying several separate requests passes split, one entry per request, opening a ticket for each. Items run in order, each answered on its own; a refusal leaves the others. Inferred candidates may be ignored here; accepting one goes through orchestrator_eval_decide.',
+    description: 'Route candidates in one call, one item per trigger_id: accept, attach, stop or ignore, as dispatch says. An accept of a message carrying several separate requests passes split, one entry per request, opening a ticket for each. Items run in order; a refusal leaves the others. Inferred candidates may be ignored here; accepting one goes through orchestrator_eval_decide.',
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()

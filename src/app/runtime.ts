@@ -735,10 +735,14 @@ export class Runtime extends Service implements SourceHost {
       this.scheduleSetupRetry()
       return
     }
+    // stop() may have run while setup awaited: the context is inactive by now, and touching it (ctx.on in watchCards)
+    // throws INACTIVE_EFFECT as an unhandled rejection. Leave before any further registration.
+    if (this.closing()) return
     // The pass `install` made before setup skipped the Sessions whose decoration reads the deployment (workers, see
     // `Sessions.configured`); complete them now, still before this method's other work.
     this.sessions.decorateOpen()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, mainSessionTitle(), 'orchestrator')
+    if (this.closing()) return
     this.watchCards()
     this.recoverAttentionReplies()
     await this.reconcileCandidates()
@@ -809,6 +813,7 @@ export class Runtime extends Service implements SourceHost {
    * left to wait.
    */
   private watchCards(): void {
+    if (this.closing()) return
     const ctx = this.ctx
     /** Cards this turn took into the history: once it ends they cannot be assessed any more. */
     const seenInTurn = new Set<string>()
@@ -890,7 +895,8 @@ export class Runtime extends Service implements SourceHost {
     ctx.on('agent/status', ({ agent, status }) => {
       // 执行体空转/退出：快通道接到就检查假挂起，不等慢通道的时间判定。蜂群里在跑的是 review 与席位，
       // 所以只在这一刻确实没有占槽工单（`activeCount` 已含蜂群活跃 review 与席位）时才叫醒维护轮（2026-12-24，工单 e26a8bc8）。
-      if (status === 'idle' && agent.id !== this.masterId && this.executor.activeCount() === 0) this.maintenance?.onEvent('executor-idle')
+      // A stopping instance has already released its Store: a late status emitted by a cancel must not read tickets.
+      if (status === 'idle' && agent.id !== this.masterId && !this.closing() && this.executor.activeCount() === 0) this.maintenance?.onEvent('executor-idle')
       // The pass after the main Session's turn decides a card left undecided while it ran (see `reconcileCandidates`).
       if (agent.id !== this.masterId || status !== 'idle' || this.closing()) return
       if (!this.store.threads.active().some(thread => thread.evaluating?.card && !thread.evaluating.delivered)) return

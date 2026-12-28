@@ -27,14 +27,14 @@ const NOW = '2026-12-19T12:00:00.000Z'
 let directory: string
 let store: Store
 /**
- * The clock the Store's retention reads (`metricDays` / `sheetDays`). It starts on the real clock so a test can move
- * `vi.setSystemTime`, and `rsiOf` points it at the loop's injected clock so sheets and metric days the test writes on
- * its fixed calendar are trimmed relative to that calendar, not to the day the suite happens to run.
+ * The clock the Store's retention reads (`metricDays` / `sheetDays`). It starts on this spec's fixed calendar (`NOW`)
+ * so sheets added before `rsiOf()` are trimmed relative to that calendar, not to the day the suite happens to run;
+ * `rsiOf` then points it at the loop's injected clock for the rest of the scenario.
  */
-let storeClock: () => number = () => Date.now()
+let storeClock: () => number = () => Date.parse(NOW)
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-cycle-'))
-  storeClock = () => Date.now()
+  storeClock = () => Date.parse(NOW)
   store = new Store(join(directory, 'orchestrator.sqlite'), () => {}, () => storeClock())
 })
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
@@ -1372,6 +1372,8 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     // and `list()` returns the survivors. Move that clock so the cutoff falls inside the baseline window, then seed
     // only what retention would keep: the store the loop reads is the retained one, not a mocked one.
     vi.useFakeTimers()
+    // This scenario trims against a moved wall clock: follow the fake timer until `rsiOf` takes over.
+    storeClock = () => Date.now()
     try {
       vi.setSystemTime(new Date('2027-03-01T00:00:00.000Z'))
       // The cutoff is 2026-12-01: a row older than it is deleted by the very next save, which this proves first.

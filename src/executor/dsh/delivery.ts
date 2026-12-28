@@ -505,22 +505,18 @@ export abstract class ExecutorDelivery extends ExecutorSwarm {
   }
 
   /**
-   * 蜂群里一张打开的工单是否占槽：review-<id> 的轮次在跑、看板上还有**存活**的席位、或处在 `settling` 收尾期，
+   * 蜂群里一张打开的工单是否占槽：review-<id> 的轮次在跑、它派出的席位还有在跑的、或处在 `settling` 收尾期，
    * 任一条成立即占槽。
    *
-   * 席位是否在跑，宿主会话表读得到时只认仍 `running` 的会话：看板的 `busy` 只在子代理正常收尾时才回 idle，
-   * 席位被 kill 或随重载消失时会永远留着 `busy`，按它判会把死席位永久计成占槽（8 张单的死席位就能占满
-   * `maxWorkers`，`launch` 永远 `Later`、`activeCount()` 永不回 0）。会话表读不到（`liveSessions` 的 undefined）
-   * 时保守回落看板的 `busy`，与 `swarmLiveActivity` 同一套口径：读不到不等于没有活会话。
+   * 席位是否在跑由 `seatsActive` 一处判：宿主会话表读得到时只认仍 `running` 的，读不到（`liveSessions` 的
+   * undefined）时保守回落看板的 `busy`，与 `swarmLiveActivity` 同一套口径。看板的 `busy` 只在子代理正常收尾时
+   * 才回 idle，死席位会永远留着它，所以读得到会话表时不能按看板判（8 张单的死席位就能占满 `maxWorkers`，
+   * `launch` 永远 `Later`、`activeCount()` 永不回 0）。
    */
   private swarmRunning(ticket: Ticket): boolean {
     if (this.settling.has(ticket.id)) return true
     if (this.host.context.agents.get(reviewSessionId(ticket.id) as SessionId)?.status === 'running') return true
-    const board = this.host.swarm.board(ticket.id).state
-    const live = this.host.sessions.liveSessions(board.seatOrder)
-    return live === undefined
-      ? board.seatOrder.some(seatId => board.seats[seatId]?.state === 'busy')
-      : board.seatOrder.some(seatId => live.has(seatId))
+    return this.seatsActive(ticket)
   }
 
   /** Marks a ticket failed after its launch fails; the ticket waits until new human input or an explicit retry arrives. */

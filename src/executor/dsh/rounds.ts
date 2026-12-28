@@ -247,8 +247,11 @@ export abstract class ExecutorRounds extends ExecutorDelivery {
     // 蜂群里执行体的结果由宿主以完成通知送进 review 会话（source kind `subagent-settled`），工单不记那一步：通知在授权
     // 之后到过、且不是 review 已经落过 hold 或已给过结论的那一步，才欠一个 verdict。执行体还在跑的轮次不欠，它的通知会
     // 自己把 review 叫醒（2026-12-12，摘 7afd445 的门槛锚点）。
+    // 2026-12-28（review-081e329e）：一个席位先交卷、别的席位还在跑时，review 结束本轮等它们是对这一步的选择——门槛不该
+    // 拿先到的完成通知把它打回。最后一个席位收工的通知会再叫醒 review，那时席位不再活跃（`seatsActive` 为假），verdict 才欠。
     if (settled !== undefined && (!ticket.authorizedAt || ticket.authorizedAt <= settled)
-      && (!ticket.hold || ticket.hold.at < settled)) return 'verdict'
+      && (!ticket.hold || ticket.hold.at < settled)
+      && !(this.swarm() && this.seatsActive(ticket))) return 'verdict'
     // A swarm ticket has no running worker Assignment: a review's own failed report lands on the latest pending one.
     // Without reading it here, the reload and stall re-drive could not see that the review still owes a verdict and the
     // ticket would sit silent after the review's model route failed (2026-12-24 5a9dfb4e).

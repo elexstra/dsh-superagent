@@ -12,24 +12,32 @@
  *    用的是同一个库）。第二个进程立刻失败并报出持有者（工单、提交、pid、开始时间）；
  *    持有者崩溃后，锁目录的 mtime 超过 stale 阈值即被下一次部署按 proper-lockfile 的
  *    stale 机制回收。
- * 2. 只从 main：锁内先把来源分支 ff-only 合入 main（来源落后或分叉时，先把 main merge 进
- *    来源分支，冲突就 abort 并拒绝），在 main 的 worktree 构建，安装前重读 main tip，
+ * 2. 只从 main，且 main 先对齐 origin/main：锁内先 `git fetch origin`（没有 origin 远端即拒绝），
+ *    本地 main 只允许 ff-only 前进到 origin/main；本地 main 领先或分叉于 origin/main 时拒绝，
+ *    因为它含未进入远端 main 的提交。构建只在 main 的 worktree 进行，安装前重读 main tip，
  *    构建提交必须等于它；main 在构建期间前进就拒绝并要求重建。main worktree 不干净时
  *    不合并、不构建。
- * 3. 归属：每次部署在台账追加一条（时间、工单、来源分支与提交、构建提交、逐文件哈希、
+ * 3. 来源必须已合并：来源 worktree 在 main 分支时直接构建已对齐的 main；来源是特性分支时
+ *    必须已进入 origin/main，且能在 origin 上查到该分支已合并的 PR（`gh pr list --head <branch>
+ *    --state merged`）。有未进 origin/main 的提交、查不到已合并 PR、gh 不可用或来源是 detached
+ *    HEAD 时一律拒绝。合流不再在本地发生，只经 PR 进入远端 main。
+ * 4. 归属：每次部署在台账追加一条（时间、工单、来源分支与提交、构建提交、逐文件哈希、
  *    index.js 哈希、pid）。安装前若 lib 与台账最后一条不一致（有人绕过入口覆盖过），
  *    报出差异并默认拒绝；只有显式 `--force` 才安装，并把被覆盖的内容记进台账。
- * 4. 共享 checkout 只承载 lib：共享 checkout 是 git 的主 worktree（`git-common-dir` 的上一级），
+ * 5. 共享 checkout 只承载 lib：共享 checkout 是 git 的主 worktree（`git-common-dir` 的上一级），
  *    但始终 detached，不承载 main 分支；main 的真实 worktree 是
  *    `vendor/superagent-wt/github-proxy`（`locate()` 按 `worktree list` 里的 `refs/heads/main`
  *    找，不按目录名猜）。安装时把它的 HEAD 对齐 main；有跟踪改动就拒绝，
  *    不覆盖别人的改动（`lib/` 被 gitignore，不算）。
- * 5. 来源必须有可部署内容：来源 worktree 就是共享 checkout、或来源是 detached HEAD 且与
- *    main 同 tip 时，拿锁之前就拒绝（否则只是把共享 lib 原样重装并触发一次无谓重载）。
+ * 6. 来源必须有可部署内容：来源 worktree 就是共享 checkout、或来源是 detached HEAD（与
+ *    main 同 tip 时没有新内容，其余情况无法证明经 PR 合并）时，拿锁之前就拒绝。
  *
  * 用法：
  *   node scripts/deploy-lib.mjs deploy --ticket <工单> [--force]
  *   node scripts/deploy-lib.mjs status
+ *
+ * 部署前先走「特性分支 → 开 PR → 合并到 origin/main」；deploy 只在本地 main 与 origin/main
+ * 齐平时构建，并把本地 main ff-only 对齐到 origin/main。
  *
  * 退出码：0 成功或台账一致；1 拒绝或出错；2 另一个部署持有锁。
  */
@@ -180,6 +188,10 @@ function refuseEmptySource(paths) {
   if (branchOf(paths.source)) return
   const mainTip = mustGit(paths.main, 'rev-parse', 'HEAD')
   if (sourceTip === mainTip) fail(`来源 worktree 是 detached HEAD（${paths.source}，${short(sourceTip)}）且与 main 同 tip（${short(mainTip)}）：没有可部署的新内容`)
+  fail(
+    `来源 worktree 是 detached HEAD（${paths.source}，${short(sourceTip)}）：无法证明改动已经 PR 合并，拒绝部署。\n`
+    + '  处理：切到已合并的特性分支，或在 main 的 worktree 部署；合流只经 PR 进入 origin/main。',
+  )
 }
 
 function holderText(paths) {
@@ -226,24 +238,79 @@ async function withLock(paths, holder, body) {
   }
 }
 
-/** 把来源分支合进 main：main 已前进时先把 main merge 进来源分支，再 ff-only 合入；不改写 main 历史。 */
-function mergeIntoMain(paths) {
-  const sourceBranch = branchOf(paths.source)
-  const mainTip = mustGit(paths.main, 'rev-parse', 'HEAD')
-  let sourceTip = mustGit(paths.source, 'rev-parse', 'HEAD')
-  if (sourceTip === mainTip) return
-  if (!isAncestor(paths.source, mainTip, sourceTip)) {
-    if (!sourceBranch) fail(`来源 worktree 是 detached HEAD（${short(sourceTip)}），落后或分叉于 main：先切到分支再部署`)
-    console.log(`来源分支落后或分叉于 main，先 merge main 进 ${sourceBranch}…`)
-    const merged = git(paths.source, ['merge', '--no-edit', 'main'])
-    if (merged.status !== 0) {
-      git(paths.source, ['merge', '--abort'])
-      fail(`来源分支合流 main 失败，已 abort（历史未改）：\n${(merged.stdout + merged.stderr).trim()}`)
-    }
-    sourceTip = mustGit(paths.source, 'rev-parse', 'HEAD')
+/** origin 的配置地址；没有 origin 远端时为 undefined。读配置值而不是 `git remote get-url`，避免被 url.insteadOf 改写。 */
+function originUrl(paths) {
+  const result = git(paths.main, ['config', '--get', 'remote.origin.url'])
+  return result.status === 0 ? result.stdout.trim() || undefined : undefined
+}
+
+/** 从远端地址取出 GitHub 的 owner/repo；不是 GitHub 地址时返回 undefined。 */
+function githubSlug(url) {
+  if (!url) return undefined
+  const match = /^(?:https?:\/\/|ssh:\/\/)?(?:[^@/]+@)?github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(url)
+  return match ? match[1] : undefined
+}
+
+/**
+ * 锁内先把本地 main 对齐 origin/main：先 fetch，只允许 ff-only 前进；本地 main 领先或分叉
+ * （含只在本地合并过的提交）一律拒绝，保证构建内容都经过远端 main。
+ */
+function syncMain(paths) {
+  if (!originUrl(paths)) {
+    fail(
+      '仓库没有 origin 远端，无法确认 main 已经 PR 合并到远端：拒绝部署。\n'
+      + '  处理：先 git remote add origin <url> 并推送 main；之后按\n'
+      + '        特性分支提交 → 开 PR → 合并 → git fetch origin && git merge --ff-only origin/main',
+    )
   }
-  console.log(`合流 ${sourceBranch ?? 'detached'}@${short(sourceTip)} → main ${short(mainTip)}（ff-only）…`)
-  mustGit(paths.main, 'merge', '--ff-only', sourceBranch ?? sourceTip)
+  const fetched = git(paths.main, ['fetch', 'origin'])
+  if (fetched.status !== 0) fail(`git fetch origin 失败（${paths.main}），无法确认远端 main：\n${(fetched.stderr || fetched.stdout).trim()}`)
+  const remoteTip = mustGit(paths.main, 'rev-parse', 'origin/main')
+  const mainTip = mustGit(paths.main, 'rev-parse', 'HEAD')
+  if (mainTip === remoteTip) return
+  if (isAncestor(paths.main, mainTip, remoteTip)) {
+    console.log(`对齐本地 main → origin/main：${short(mainTip)} → ${short(remoteTip)}（ff-only）…`)
+    mustGit(paths.main, 'merge', '--ff-only', 'origin/main')
+    return
+  }
+  fail(
+    `本地 main（${short(mainTip)}）领先或分叉于 origin/main（${short(remoteTip)}），拒绝部署：本地 main 不得含未进入 origin/main 的提交。\n`
+    + '  处理：把提交放到特性分支 → 开 PR → 合并 → git fetch origin && git merge --ff-only origin/main，再重新部署。',
+  )
+}
+
+/**
+ * 特性分支来源必须已经合并：本地先证来源提交已在 origin/main 里，再用 gh 查该分支的已合并 PR；
+ * gh 不可用、查询失败或查不到都拒绝。通过时返回用于日志的 PR 记录。
+ */
+function requireMergedSource(paths, branch) {
+  const sourceTip = mustGit(paths.source, 'rev-parse', 'HEAD')
+  const mainTip = mustGit(paths.main, 'rev-parse', 'HEAD')
+  if (!isAncestor(paths.source, sourceTip, mainTip)) {
+    fail(
+      `来源分支 ${branch}（${short(sourceTip)}）有未进入 origin/main（${short(mainTip)}）的提交，拒绝部署：\n`
+      + '  处理：先走特性分支 → 开 PR → 合并 → git fetch origin && git merge --ff-only origin/main，再从已合并的分支重新部署。',
+    )
+  }
+  const url = originUrl(paths)
+  const slug = githubSlug(url)
+  if (!slug) fail(`origin 不是 GitHub 仓库地址（${url ?? '未配置'}），无法用 gh 核实 ${branch} 的已合并 PR：拒绝部署`)
+  const args = ['pr', 'list', '--repo', slug, '--head', branch, '--state', 'merged', '--json', 'number,url,mergedAt']
+  const result = spawnSync('gh', args, { cwd: paths.main, encoding: 'utf8', windowsHide: true, shell: WINDOWS })
+  if (result.error) fail(`无法运行 gh，不能核实 ${branch} 的已合并 PR：${result.error.message}\n  处理：安装并登录 gh 后重试`)
+  if (result.status !== 0) fail(`gh pr list 失败（exit ${result.status}），不能核实 ${branch} 的已合并 PR：\n${(result.stderr || result.stdout).trim()}`)
+  let prs
+  try { prs = JSON.parse(result.stdout) }
+  catch (error) { fail(`gh pr list 的输出不是 JSON，不能核实 ${branch} 的已合并 PR：${error.message}`) }
+  const pr = Array.isArray(prs) ? prs.find(item => item && typeof item.number === 'number' && typeof item.url === 'string') : undefined
+  if (!pr) {
+    fail(
+      `来源分支 ${branch} 在 ${slug} 上没有已合并的 PR，拒绝部署：\n`
+      + '  处理：先走特性分支 → 开 PR → 合并 → git fetch origin && git merge --ff-only origin/main，再从已合并的分支重新部署。',
+    )
+  }
+  console.log(`来源分支 ${branch} 已合并：PR #${pr.number} ${pr.url}`)
+  return pr
 }
 
 /**
@@ -303,7 +370,11 @@ function deploy(paths, ticket, force) {
   const sourceDirty = mustGit(paths.source, 'status', '--porcelain', '--untracked-files=no')
   if (sourceDirty) fail(`来源 worktree 有未提交的跟踪改动，拒绝部署：\n${sourceDirty}`)
 
-  mergeIntoMain(paths)
+  syncMain(paths)
+  const sourceBranch = branchOf(paths.source)
+  if (sourceBranch === 'main') console.log(`来源 worktree 在 main 分支：构建与 origin/main 对齐的 main ${short(mustGit(paths.main, 'rev-parse', 'HEAD'))}`)
+  else if (sourceBranch) requireMergedSource(paths, sourceBranch)
+  else fail(`来源 worktree 是 detached HEAD：无法证明改动已经 PR 合并，拒绝部署。\n  处理：切到已合并的特性分支，或在 main 的 worktree 部署`)
   const buildTip = mustGit(paths.main, 'rev-parse', 'HEAD')
   build(paths.main)
   const tipAfterBuild = mustGit(paths.main, 'rev-parse', 'HEAD')

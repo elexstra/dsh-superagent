@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "repairBudget": 2,
   "predicates": [
     {
@@ -18,8 +18,15 @@
       "id": "github-team-policy-configurable",
       "class": "negative",
       "severity": "high",
-      "says": ["审查次数", "任务要求或仓库 AGENTS.md", "不自动合并 PR、关闭 Issue 或改写已有提交历史"],
+      "says": ["审查次数", "任务要求或仓库 AGENTS.md", "仓库或任务授权自动 PR 与自动合并时", "gh pr create", "gh pr merge --squash --delete-branch"],
       "gone": ["git filter-branch", "200 lines", "three review rounds"]
+    },
+    {
+      "id": "github-auto-merge-stays-authorized",
+      "class": "negative",
+      "severity": "high",
+      "says": ["未获授权、以及仓库清单或任务说明中列为禁止的仓库仍不自动合并、不关闭 Issue、不改写已有提交历史", "不得代替审阅人批准"],
+      "gone": ["自动合并所有 PR", "无需授权即可合并"]
     },
     {
       "id": "github-reads-pages-completely",

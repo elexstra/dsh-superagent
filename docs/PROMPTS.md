@@ -9,7 +9,7 @@
 | 哪些消息值得主动发起工作 | 设置 → 评估 → 接单规则 | Router；命中的规则也传给 Worker | 主动候选判断、所接任务的范围与附带要求 |
 | 通用语言、回复方式、打扰频率 | 更多设置 → 团队约定 → 沟通方式 | Router 与 Worker | 所有任务 |
 | 通用自主程度、任务边界、关键提问条件 | 更多设置 → 团队约定 → 工单范围 | Router 与 Worker | 所有任务；实际权限仍由宿主检查 |
-| 通用结果格式、验证与来源要求 | 更多设置 → 团队约定 → 交付要求 | Router 与 Worker | 所有任务 |
+| 通用结果格式、验证与来源要求，以及授权仓库的自动 PR 与合并要求 | 更多设置 → 团队约定 → 交付要求 | Router 与 Worker | 所有任务 |
 | 翻译、项目调研、知识库维护等详细流程 | 更多设置 → 技能 → 添加技能 | Router 与 Worker 可按需加载 | 技能写明的场景，不自动套用到所有任务 |
 | 角色、订阅、派工、回复和报告协议 | 更多设置 → 内置段落 | 按段落所属角色 | 通常保留默认；修改意味着覆盖这一整段 |
 | 这一次任务的特殊目标或限制 | 交办消息及后续补充 | 处理该工单的 Worker | 当前工单 |
@@ -52,7 +52,7 @@
 
 角色化对话是否构成请求，只由 Policy 的「角色回复里的需求」规则定义；主动评估提示（`prompts/admission.md`）不另写一套判定标准，只补不随会话形态变化的机制：有用户消息的一轮把人的话与这一轮助手的最后一条回复合成同一条输入、已有工单只覆盖 accepted scope 内的动作与交付物、定时任务的频率与时间属于执行方法。修改角色化判定时改规则，并同步 `prompts/admission.md` 对规则的引用口径。
 
-review 层的指令由代码内置（`src/app/sessions.ts` 的 `reviewPrompt`），不在上表可覆盖的段落里：核对判据、ready 自检清单与证据纪律只写在 `prompts/work.md`，review 引用它，不复制第二份；除要求落实外还做五项审查（事实唯一性、同类重叠、历史错误事实、代码精简、精简与存储，最后一项只查动过文件读写的工单），结果只写进 review 结论（instruction 或 followups），不改工单结论。工单的 `mandate.facts`（开单时记下的事实核对）、打回与不打回的判据、向人提问的 `attention_check` 实时核准、动规则/门禁/通知逻辑时查 `orchestrator_review_history`，都见 `src/app/sessions.ts`（`attention_check` 的判据在 `src/attention.ts`，记录随 attention 存成 `check`/`checked_at`，重问见 `src/app/notices.ts`；历史工具实现见 `src/app/review-history.ts`）。继续等时 review 不落 hold：它只把本轮标 blocked，hold 由 orchestrator 裁决（通道与写法见 `src/app/sessions.ts` 的 `reviewPrompt`）。报告写 blocked/failed/dropped 或「不建议落地」时的探测记录要求（报之前重跑一次阻塞探测，拿不到就标「未核」）、执行 oracle 的检查声明、以及「验收不留给宿主重启、下次计划任务」的时效要求只写在 `prompts/work.md` 的证据纪律一处，review 引用它。
+review 层的指令由代码内置（`src/app/sessions.ts` 的 `reviewPrompt`），不在上表可覆盖的段落里：核对判据、ready 自检清单与证据纪律只写在 `prompts/work.md`，review 引用它，不复制第二份；工单交付 PR 时，相关区与授权仓库自动合并的三道硬闸也按 GitHub 技能核对（CI 全绿后由 review 执行 `gh pr merge` 并同步本地主干）；除要求落实外还做五项审查（事实唯一性、同类重叠、历史错误事实、代码精简、精简与存储，最后一项只查动过文件读写的工单），结果只写进 review 结论（instruction 或 followups），不改工单结论。工单的 `mandate.facts`（开单时记下的事实核对）、打回与不打回的判据、向人提问的 `attention_check` 实时核准、动规则/门禁/通知逻辑时查 `orchestrator_review_history`，都见 `src/app/sessions.ts`（`attention_check` 的判据在 `src/attention.ts`，记录随 attention 存成 `check`/`checked_at`，重问见 `src/app/notices.ts`；历史工具实现见 `src/app/review-history.ts`）。继续等时 review 不落 hold：它只把本轮标 blocked，hold 由 orchestrator 裁决（通道与写法见 `src/app/sessions.ts` 的 `reviewPrompt`）。报告写 blocked/failed/dropped 或「不建议落地」时的探测记录要求（报之前重跑一次阻塞探测，拿不到就标「未核」）、执行 oracle 的检查声明、以及「验收不留给宿主重启、下次计划任务」的时效要求只写在 `prompts/work.md` 的证据纪律一处，review 引用它。
 
 review 通过时列出的 followups 默认由引擎聚合收成一张单（见下），主会话只在要拆开、点名并单或关掉时用 `orchestrator_followup`。开不开是主会话的判断，不是 review 的结论：review 只负责把超出本单范围的事项列出来，它不知道这条链已经走了多远。条目已在链上别的工单里做着、或这条链已离最初那件事太远，主会话带 `close` 与 `reason` 关掉它们——理由与被关的条目记在源工单的 `followupClosures` 上，`unclaimedFollowups` 从此不欠主会话，重启重放不会再问一遍；条目仍留在工单与卡片里，之后仍可再开，再开时新单的正文带出上次关掉它的理由。链条自己往下走最多 2 层（`src/core/tickets.ts` 的 `FOLLOWUP_CHAIN_DEPTH`，2026-12-12 主人定稿第 6 条），更深的层不开单、也不留 hold：条目原样留在池里，源单记下 `followupNeedsReply`，工具回 `needs_reply`，主会话改用 `orchestrator_reply` 的 `purpose=followup` 把这一层发回这条链最初的 trigger 所在会话；没有理由能放行这一层（`reason` 只用于 `close`）。判定只在 `Tickets.createFollowup` 与 `Tickets.closeFollowups` 两处，`prompts/orchestrator.md` 只写什么时候该关，不复述字段。
 
@@ -67,7 +67,7 @@ review 通过时列出的 followups 默认由引擎聚合收成一张单（见�
 ### 插件自带的来源技能
 
 - **飞书**：说明如何通过工单来源引用读取原消息、根消息、线程与分页；如何用 `orchestrator_feishu_api` 操作应用有权限访问的资源；如何保留原始消息链接并交回入口回复。配置飞书机器人后注册。
-- **GitHub**：说明 Issue、PR、审查和 CI 的读取方式、PR 与工单绑定、审查线程回复及来源交付。当前实现始终提供这一技能，Agent 在涉及 GitHub 的任务中按需读取。实际监听和仓库操作依赖 GitHub 配置与工具权限。
+- **GitHub**：说明 Issue、PR、审查和 CI 的读取方式、PR 与工单绑定、审查线程回复、按仓库授权自动合并的三道硬闸及来源交付。当前实现始终提供这一技能，Agent 在涉及 GitHub 的任务中按需读取。实际监听和仓库操作依赖 GitHub 配置与工具权限。
 
 这些技能包含 SuperAgent 自身的协议与工具用法，随插件提供，用户无需在 DSH 全局重复安装。它们也不等同于一套覆盖整个平台所有 API 的技能库。
 
@@ -131,7 +131,7 @@ flowchart TD
 - 团队约定中已经保存的文本也会保留；需要新默认时，在对应段落恢复默认并保存。历史页可查看版本、载入旧配置，载入后还需保存才生效。
 - 更新提示无法抹去会话中已经读过的历史消息、旧技能或原工单派工内容。新任务更适合验证新默认，已有任务则需同时查看原始范围与后续输入。
 
-插件每轮固定注入的静态部分——组合后的默认提示词分段、内置技能注册行、本插件注册给各角色的工具说明——有统一的上限（`src/limits.ts` 的 `LIMITS.staticPrefix`），`tests/tax.spec.ts` 是唯一测量点，每次运行打印每个角色的实测与上限，超限即测试失败。三个角色同口径：orchestrator 与 worker 用组合提示词分段，review 用 `reviewPrompt` 加它拿到的 `REVIEW_TOOLS` 四个工具说明（review 会话不挂 `dsh-superagent-policy` 段、不注册技能）；`reviewPrompt` 里的工单范围是随单变化的输入，按固定占位计。宿主的系统提示、工具 schema 与会话历史不在内。2026-12-27 实测（合流 main 3351f85、b093a008 的 origin/main 提示词与本次 hold/队列改动后，`pnpm exec vitest run tests/tax.spec.ts --reporter=verbose`）：orchestrator 25992/28900 字符、31518/37900 字节（89.9%/83.2%，低于 90% 阈值）；worker 8376/10100 字符、12780/16600 字节（82.9%/77.0%）；review 3116/3950 字符、5576/6700 字节（78.9%/83.2%）。三个角色都不超限，orchestrator 余量 10.1%/16.8%，worker 17.1%/23.0%，review 21.1%/16.8%，再往这几处加文字必须先删旧话。
+插件每轮固定注入的静态部分——组合后的默认提示词分段、内置技能注册行、本插件注册给各角色的工具说明——有统一的上限（`src/limits.ts` 的 `LIMITS.staticPrefix`），`tests/tax.spec.ts` 是唯一测量点，每次运行打印每个角色的实测与上限，超限即测试失败。三个角色同口径：orchestrator 与 worker 用组合提示词分段，review 用 `reviewPrompt` 加它拿到的 `REVIEW_TOOLS` 四个工具说明（review 会话不挂 `dsh-superagent-policy` 段、不注册技能）；`reviewPrompt` 里的工单范围是随单变化的输入，按固定占位计。宿主的系统提示、工具 schema 与会话历史不在内。2026-12-28 实测（基于 8299f89，`pnpm exec vitest run tests/tax.spec.ts`）：orchestrator 26340/28900 字符、32120/37900 字节（91.1%/84.8%）；worker 8580/10100 字符、13288/16600 字节（84.9%/80.0%）；review 3227/3950 字符、5839/6700 字节（81.7%/87.1%）。三个角色都在 `LIMITS.staticPrefix` 内，但 orchestrator 字符占比高于 90% 的巡检告警线（`src/maintenance/thresholds.ts` 的 `TAX_PRESSURE`）：余量 orchestrator 8.9%/15.2%，worker 15.1%/20.0%，review 18.3%/12.9%。再往这几处加文字必须先删旧话，不得上调上限。
 
 ## 0.2.2 的默认内容调整
 

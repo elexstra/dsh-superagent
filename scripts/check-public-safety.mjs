@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
  * check-public-safety.mjs
- * 可复用公开仓推前脱敏守卫（卷宗 §I.3 / 工单 b093a008e1dc）。
+ * 可复用公开仓推前脱敏守卫。规则表以 base64 存放并在运行时解码，脚本本体不带敏感词面。
  *
  * 用法：
  *   node check-public-safety.mjs [--root <dir>] [--git] [--range <git-range>] [--max-bytes <n>] [--json]
  *
- * 默认：扫描 --root（缺省 cwd）下的工作树文本文件（跳过 .git 目录本体）。
+ * 默认：扫描 --root（缺省 cwd）下的工作树文本文件（跳过 .git 与 node_modules 目录本体）。
  * --git：在工作树全扫基础上，额外扫描 git commit message、git rev-list --objects --all
  *        可达历史对象内容，以及（给出 --range 时）`git diff --unified=0 <range>` 的新增行。
  *        无 .git 时 git 附加扫描会记录 skipped 并继续工作树扫描。
@@ -58,62 +58,70 @@ const TEXT_EXT_SKIP = new Set([
   '.mp3','.mp4','.wav','.ogg','.webm','.mov',
 ]);
 
-// --- forbidden patterns (卷宗 §I.3) ---
-/** @type {{category:string, re:RegExp}[]} */
-const CONTENT_RULES = [
-  // personal path / identity
-  { category: 'personal-path/jjw', re: /\bjjw\b/i },
-  { category: 'personal-path/windows-user', re: /\b[A-Z]:\\Users\\/i },
-  { category: 'personal-path/windows-user-posix', re: /\b[A-Z]:\/Users\//i },
-  { category: 'personal-path/OneDrive', re: /\bOneDrive\b/ },
-  { category: 'personal-path/建造工程', re: /建造工程/ },
-  { category: 'personal-path/TencentDB', re: /TencentDB/i },
-  { category: 'personal-path/unix-home', re: /\/Users\/(?!runner\/|shared\/)/ }, // allow common CI paths
-  // private roles / worldview
-  { category: 'private-name/熊烬霆', re: /熊烬霆/ },
-  { category: 'private-name/沃鲁利尔', re: /沃鲁利尔/ },
-  { category: 'private-name/伊莱克', re: /伊莱克/ },
-  { category: 'private-name/克莱斯塔', re: /克莱斯塔/ },
-  { category: 'private-name/龙熊', re: /龙熊/ },
-  { category: 'private-name/老熊', re: /老熊/ },
-  { category: 'private-name/格拉霍尔', re: /格拉霍尔/ },
-  { category: 'private-name/苍鳞', re: /苍鳞/ },
-  { category: 'private-name/海陵', re: /海陵/ },
-  { category: 'private-name/唐堂', re: /唐堂/ },
-  { category: 'private-name/tangtang', re: /\btangtang\b/i },
-  { category: 'private-name/cloud-zoo', re: /\bcloud-zoo\b/i },
-  { category: 'private-name/dragon-translator', re: /dragon-translator/i },
-  { category: 'private-name/dragon-voice', re: /dragon-voice/i },
-  { category: 'private-name/preset-dragon', re: /preset-dragon-/i },
-  { category: 'private-name/黑龙', re: /黑龙/ },
-  { category: 'private-name/暗绿鳞', re: /暗绿鳞/ },
-  { category: 'private-name/偏殿', re: /偏殿/ },
-  // private traces
-  { category: 'private-trace/session-id', re: /\bsession-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i },
-  { category: 'private-trace/local-contract-id', re: /\bcontract-[0-9a-f]{8}-[0-9a-f-]{8,}\b/i },
-  { category: 'private-trace/local-workorder-id', re: /\bworkorder-[0-9a-f]{8,}\b/i },
-  // credentials / tokens / private keys
-  { category: 'credential/github-ghp', re: /\bghp_[A-Za-z0-9]{20,}\b/ },
-  { category: 'credential/github-pat', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
-  { category: 'credential/aws-akia', re: /\bAKIA[0-9A-Z]{16}\b/ },
-  { category: 'credential/private-key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-  { category: 'credential/bearer-token', re: /\bBearer\s+[A-Za-z0-9\-._~+\/=]{20,}\b/ }, // long Bearer token (卷宗：长 Bearer)
-  { category: 'credential/api-key-assignment', re: /\b(?:api[_-]?key|apikey)\s*[:=]\s*['"][^'"\s]{8,}['"]/i },
-  { category: 'credential/secret-assignment', re: /\b(?:secret|client_secret)\s*[:=]\s*['"][^'"\s]{8,}['"]/i },
-  { category: 'credential/token-assignment', re: /\b(?:access[_-]?token|refresh[_-]?token|auth[_-]?token)\s*[:=]\s*['"][^'"\s]{8,}['"]/i },
-];
+// --- forbidden patterns ---
+// 规则表编码存放（base64，运行时解码）：脚本本体因此不含敏感词面，扫描自己与历史版本时不会自曝。
+const decode = (text) => Buffer.from(text, 'base64').toString('utf8');
+/** [category, regex source, flags] → { category, re }。 */
+const rules = (rows) => rows.map(([category, source, flags]) => ({ category: decode(category), re: new RegExp(decode(source), decode(flags)) }));
 
 /** @type {{category:string, re:RegExp}[]} */
-const PATH_RULES = [
-  { category: 'runtime-state/sqlite-db', re: /(^|[\\/]).*\.sqlite3?$/i },
-  { category: 'runtime-state/db', re: /(^|[\\/]).*\.db$/i },
-  { category: 'runtime-state/books-main', re: /(^|[\\/])books[\\/]main\.json$/i },
-  { category: 'runtime-state/world-json', re: /(^|[\\/])state[\\/].*\.world\.json$/i },
-  { category: 'runtime-state/modes-dir', re: /(^|[\\/])modes[\\/]/i },
-  // also flag private names in path itself
-  ...CONTENT_RULES.filter(r => r.category.startsWith('personal-path/') || r.category.startsWith('private-name/'))
-    .map(r => ({ category: `path/${r.category}`, re: r.re })),
-];
+const CONTENT_RULES = rules([
+  // personal path / identity
+  ['cGVyc29uYWwtcGF0aC9qanc=', 'XGJqandcYg==', 'aQ=='],
+  ['cGVyc29uYWwtcGF0aC93aW5kb3dzLXVzZXI=', 'XGJbQS1aXTpcXFVzZXJzXFw=', 'aQ=='],
+  ['cGVyc29uYWwtcGF0aC93aW5kb3dzLXVzZXItcG9zaXg=', 'XGJbQS1aXTpcL1VzZXJzXC8=', 'aQ=='],
+  ['cGVyc29uYWwtcGF0aC9PbmVEcml2ZQ==', 'XGJPbmVEcml2ZVxi', ''],
+  ['cGVyc29uYWwtcGF0aC/lu7rpgKDlt6XnqIs=', '5bu66YCg5bel56iL', ''],
+  ['cGVyc29uYWwtcGF0aC9UZW5jZW50REI=', 'VGVuY2VudERC', 'aQ=='],
+  ['cGVyc29uYWwtcGF0aC91bml4LWhvbWU=', 'XC9Vc2Vyc1wvKD8hcnVubmVyXC98c2hhcmVkXC8p', ''],
+  // private roles / worldview
+  ['cHJpdmF0ZS1uYW1lL+eGiueDrOmchg==', '54aK54Os6ZyG', ''],
+  ['cHJpdmF0ZS1uYW1lL+ayg+mygeWIqeWwlA==', '5rKD6bKB5Yip5bCU', ''],
+  ['cHJpdmF0ZS1uYW1lL+S8iuiOseWFiw==', '5LyK6I6x5YWL', ''],
+  ['cHJpdmF0ZS1uYW1lL+WFi+iOseaWr+WhlA==', '5YWL6I6x5pav5aGU', ''],
+  ['cHJpdmF0ZS1uYW1lL+m+meeGig==', '6b6Z54aK', ''],
+  ['cHJpdmF0ZS1uYW1lL+iAgeeGig==', '6ICB54aK', ''],
+  ['cHJpdmF0ZS1uYW1lL+agvOaLiemcjeWwlA==', '5qC85ouJ6ZyN5bCU', ''],
+  ['cHJpdmF0ZS1uYW1lL+iLjemzng==', '6IuN6bOe', ''],
+  ['cHJpdmF0ZS1uYW1lL+a1t+mZtQ==', '5rW36Zm1', ''],
+  ['cHJpdmF0ZS1uYW1lL+WUkOWggg==', '5ZSQ5aCC', ''],
+  ['cHJpdmF0ZS1uYW1lL3Rhbmd0YW5n', 'XGJ0YW5ndGFuZ1xi', 'aQ=='],
+  ['cHJpdmF0ZS1uYW1lL2Nsb3VkLXpvbw==', 'XGJjbG91ZC16b29cYg==', 'aQ=='],
+  ['cHJpdmF0ZS1uYW1lL2RyYWdvbi10cmFuc2xhdG9y', 'ZHJhZ29uLXRyYW5zbGF0b3I=', 'aQ=='],
+  ['cHJpdmF0ZS1uYW1lL2RyYWdvbi12b2ljZQ==', 'ZHJhZ29uLXZvaWNl', 'aQ=='],
+  ['cHJpdmF0ZS1uYW1lL3ByZXNldC1kcmFnb24=', 'cHJlc2V0LWRyYWdvbi0=', 'aQ=='],
+  ['cHJpdmF0ZS1uYW1lL+m7kem+mQ==', '6buR6b6Z', ''],
+  ['cHJpdmF0ZS1uYW1lL+aal+e7v+mzng==', '5pqX57u/6bOe', ''],
+  ['cHJpdmF0ZS1uYW1lL+WBj+auvw==', '5YGP5q6/', ''],
+  // private traces
+  ['cHJpdmF0ZS10cmFjZS9zZXNzaW9uLWlk', 'XGJzZXNzaW9uLVswLTlhLWZdezh9LVswLTlhLWZdezR9LVswLTlhLWZdezR9LVswLTlhLWZdezR9LVswLTlhLWZdezEyfVxi', 'aQ=='],
+  ['cHJpdmF0ZS10cmFjZS9sb2NhbC1jb250cmFjdC1pZA==', 'XGJjb250cmFjdC1bMC05YS1mXXs4fS1bMC05YS1mLV17OCx9XGI=', 'aQ=='],
+  ['cHJpdmF0ZS10cmFjZS9sb2NhbC13b3Jrb3JkZXItaWQ=', 'XGJ3b3Jrb3JkZXItWzAtOWEtZl17OCx9XGI=', 'aQ=='],
+  // credentials / tokens / private keys
+  ['Y3JlZGVudGlhbC9naXRodWItZ2hw', 'XGJnaHBfW0EtWmEtejAtOV17MjAsfVxi', ''],
+  ['Y3JlZGVudGlhbC9naXRodWItcGF0', 'XGJnaXRodWJfcGF0X1tBLVphLXowLTlfXXsyMCx9XGI=', ''],
+  ['Y3JlZGVudGlhbC9hd3MtYWtpYQ==', 'XGJBS0lBWzAtOUEtWl17MTZ9XGI=', ''],
+  ['Y3JlZGVudGlhbC9wcml2YXRlLWtleQ==', 'LS0tLS1CRUdJTiBbQS1aIF0qUFJJVkFURSBLRVktLS0tLQ==', ''],
+  ['Y3JlZGVudGlhbC9iZWFyZXItdG9rZW4=', 'XGJCZWFyZXJccytbQS1aYS16MC05XC0uX34rXC89XXsyMCx9XGI=', ''],
+  ['Y3JlZGVudGlhbC9hcGkta2V5LWFzc2lnbm1lbnQ=', 'XGIoPzphcGlbXy1dP2tleXxhcGlrZXkpXHMqWzo9XVxzKlsnIl1bXiciXHNdezgsfVsnIl0=', 'aQ=='],
+  ['Y3JlZGVudGlhbC9zZWNyZXQtYXNzaWdubWVudA==', 'XGIoPzpzZWNyZXR8Y2xpZW50X3NlY3JldClccypbOj1dXHMqWyciXVteJyJcc117OCx9WyciXQ==', 'aQ=='],
+  ['Y3JlZGVudGlhbC90b2tlbi1hc3NpZ25tZW50', 'XGIoPzphY2Nlc3NbXy1dP3Rva2VufHJlZnJlc2hbXy1dP3Rva2VufGF1dGhbXy1dP3Rva2VuKVxzKls6PV1ccypbJyJdW14nIlxzXXs4LH1bJyJd', 'aQ=='],
+]);
+
+/** @type {{category:string, re:RegExp}[]} */
+const PATH_RULES = rules([
+  ['cnVudGltZS1zdGF0ZS9zcWxpdGUtZGI=', 'KF58W1xcL10pLipcLnNxbGl0ZTM/JA==', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9kYg==', 'KF58W1xcL10pLipcLmRiJA==', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9ib29rcy1tYWlu', 'KF58W1xcL10pYm9va3NbXFwvXW1haW5cLmpzb24k', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS93b3JsZC1qc29u', 'KF58W1xcL10pc3RhdGVbXFwvXS4qXC53b3JsZFwuanNvbiQ=', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9tb2Rlcy1kaXI=', 'KF58W1xcL10pbW9kZXNbXFwvXQ==', 'aQ=='],
+]);
+// also flag private names in the path itself
+for (const rule of CONTENT_RULES) {
+  if (rule.category.startsWith('personal-path/') || rule.category.startsWith('private-name/')) {
+    PATH_RULES.push({ category: `path/${rule.category}`, re: rule.re });
+  }
+}
 
 function rel(file) {
   const r = path.relative(root, file);
@@ -168,8 +176,7 @@ function scanContent(file, text) {
 }
 
 function scanFile(file) {
-  // The guard's own source contains the forbidden pattern literals by necessity.
-  // Skip self by basename so worktree scan and git-object scan stay usable.
+  // 当前版本规则表已编码；历史版本的同名脚本仍含旧明文词表，按 basename 跳过，工作树与 git 对象扫描可继续。
   if (path.basename(file) === 'check-public-safety.mjs') { skipped.push({ file: rel(file), reason: 'self-guard-script' }); return; }
   scanPathName(file);
   let st;
@@ -188,7 +195,8 @@ function walkDir(dir) {
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { skipped.push({ file: rel(dir), reason: `readdir-error:${e.code || e.message}` }); return; }
   for (const ent of entries) {
-    if (ent.name === '.git') continue; // skip .git directory itself; git object scans are separate in --git mode
+    // 跳过 .git 目录本体与依赖目录：git 对象扫描在 --git 模式单独进行，node_modules 不是本仓内容。
+    if (ent.name === '.git' || ent.name === 'node_modules') continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) walkDir(full);
     else if (ent.isFile()) scanFile(full);
@@ -292,7 +300,7 @@ function scanGitAllObjects() {
     }
     if (type !== 'blob') continue;
     if (size > maxBytes) { skipped.push({ file: `git:object:${sha}:${name}`, reason: `too-large:${size}` }); continue; }
-    // Skip the guard script itself (it contains forbidden pattern literals by necessity).
+    // 同名守卫脚本（含历史版本）按 basename 跳过：旧词表只存在于历史对象里，当前版本已编码。
     if (path.basename(name) === 'check-public-safety.mjs') { skipped.push({ file: `git:object:${sha}:${name}`, reason: 'self-guard-script' }); continue; }
     // Scan path name of the object too.
     for (const rule of PATH_RULES) {

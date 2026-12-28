@@ -8,7 +8,7 @@ import { decide, evaluate, loadContract, type PredicateResult } from './skill-co
 
 const SKILLS = ['feishu', 'github'] as const
 // 每个 skill 的契约版本在谓词变化时必须 bump，并同步更新这里的期望值。
-const CONTRACT_VERSIONS = { feishu: 1, github: 3 } as const
+const CONTRACT_VERSIONS = { feishu: 1, github: 4 } as const
 
 it('commits both shipped skills: every predicate of their contracts passes', () => {
   for (const name of SKILLS) {

@@ -35,6 +35,17 @@ const turnEnded = (sessionId: string, kind: 'aborted' | 'completed' | 'error') =
 }
 /** The review turn is over without DSH announcing it: the state a reload finds on its first apply. */
 const quiet = (sessionId: string) => { h.agents.get(sessionId)!.status = 'idle' }
+/** The stamp-gate prompts a review Session got for a turn that ended without one of its stamping tools. */
+const bounces = (ticketId: string) => h.deliveries.mock.calls.map(([call]) => call)
+  .filter(call => call.sessionId === reviewOf(ticketId) && call.text.includes('Your turn ended without a successful'))
+/** The review's turn starts and ends without a stamping call: `agent/status` idle is what `reviewIdle` gates. */
+const endTurn = (sessionId: string) => {
+  const agent = h.agents.get(sessionId)!
+  agent.status = 'running'
+  h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+  agent.status = 'idle'
+  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+}
 
 it('wakes a swarm review after a reload for the executor completion notice it never judged', async () => {
   swarm(true)
@@ -393,4 +404,45 @@ it('re-drives a working swarm ticket that has no live session or queued input', 
   await h.runtime.idle()
   await new Promise(resolve => setTimeout(resolve, 25))
   expect(queueNotes()).toHaveLength(1)
+})
+
+it('lets a swarm review end its turn while a seat it started is still running', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const id = one.ticket.id, review = reviewOf(id)
+  // 一个席位先交卷、另一个还在跑：完成通知已经到了，这一步还不是下结论的时候。
+  settled(id, 'settled-first')
+  const running = h.subagents.spawn(review)
+  h.deliveries.mockClear()
+  endTurn(review)
+  await new Promise(resolve => setTimeout(resolve, 25))
+  // 门槛不打回：review 结束本轮等那个席位，完成通知会再把它叫醒。
+  expect(bounces(id)).toHaveLength(0)
+  expect(h.subagents.live(running)).toBe(true)
+  // 待办没有丢：最后一个通知到了，门槛仍会要这份结论。
+  expect(h.runtime.store.get(KV.executor.review(id))).toMatchObject({ settled: expect.any(String) })
+  // 重载也不在这一刻叫醒它：这一步由还在跑的席位决定，不是欠结论。
+  h.deliveries.mockClear()
+  h.runtime.executor.resume()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === review
+    && call.text.includes('插件重载/宿主重启之后的续接'))).toHaveLength(0)
+})
+
+it('owes the verdict again once the last seat finishes, not while another is running', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const id = one.ticket.id, review = reviewOf(id)
+  settled(id, 'settled-first')
+  const seat = h.subagents.spawn(review)
+  h.deliveries.mockClear()
+  endTurn(review)
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(bounces(id)).toHaveLength(0)
+  // 最后一个席位收工：DSH 保留它的会话为 idle（可再续聊），它的完成通知到了——本轮无戳结束照旧打回。
+  h.agents.get(seat)!.status = 'idle'
+  settled(id, 'settled-last')
+  h.deliveries.mockClear()
+  endTurn(review)
+  await vi.waitFor(() => expect(bounces(id)).toHaveLength(1))
 })

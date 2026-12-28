@@ -7,6 +7,12 @@ Notable public changes to `dsh-superagent-general`.
 - Public baseline for the DSH SuperAgent runtime package.
 - Provides the orchestrator/worker prompt runtime, source integrations, ticket and contract bus, swarm coordination, and management panel.
 
+## 2026-12-28
+- 修复：蜂群里还有席位在跑时，review 结束本轮会被完成通知的 stamp 门槛打回（`review-081e329e`，同一张单两轮各打回一次）。
+  - **判据**：`pendingReview` 只要读到 `KV.executor.review.settled`（某个席位的 `subagent-settled` 到了）就判欠 `verdict`；review 当时在等其余席位，本轮只检查了进度、没有调戳工具，`reviewIdle` 于是把它当成漏戳打回。
+  - **修法**：`ExecutorSwarm.seatsActive` 沿 DSH 父链找本单 review 下仍 `running` 的子会话（并读看板已登记席位；宿主会话表读不到时回落看板 `busy`）；`pendingReview` 在席位活跃时不把 `settled` 判成欠 `verdict`，最后一个席位收工的完成通知再叫醒 review 后门槛照旧生效。重载续接与 stall 重叫读同一个 `pendingReview`，也不在席位活跃时叫醒。`swarmRunning` 的席位占槽判据改用同一函数。
+  - **测试**：`tests/swarm-resume.spec.ts` 增 2 条（席位还在跑时无戳结束不打回，重载也不续接；最后一个席位收工后照旧打回、结论仍欠）。
+
 ## 2026-12-27
 - 修复：review 会话刚结束一轮就被两条不同的激活通知重复叫醒（`reviewIdle` 的 stamp 门槛打回 + `stallReview` / `queueHealth` 的静默续接；message id 不同，投递层无法去重）。
   - **判据**：review 自己的状态 / 工具活动已记在 `swarmActivity` 里，但两个静默入口只按 `ticket.updatedAt` 起算；轮次结束的同一瞬间两条路径都满足，实测相差 32ms 各插一条 user message，同一待办连续开两轮。

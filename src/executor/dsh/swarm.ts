@@ -284,6 +284,32 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     return activity
   }
 
+  /**
+   * Whether the ticket's review layer still has a seat running: a Session below the review in the DSH parent chain (the
+   * relation `Sessions.limitSubagent` uses to decorate a seat) that is `running` now. A running child whose seat event
+   * has not reached the board yet still counts; the board's registered seats are read too, for a parent chain a reload
+   * left unloaded. With the host table unreadable (`liveSessions` undefined) the board's `busy` is the fallback, as in
+   * `swarmRunning`: unreadable is not "no seat is working". (2026-12-28，review-081e329e：席位还在跑时 review 可以结束
+   * 本轮等完成通知，门槛不拿先到的通知打回它；最后一个席位收工时它不再为真，verdict 才欠。)
+   */
+  protected seatsActive(ticket: Ticket): boolean {
+    const reviewId = reviewSessionId(ticket.id)
+    const agents = this.host.context.agents as { list?: () => Iterable<Agent> }
+    for (const agent of agents.list?.() ?? []) {
+      if (agent.status !== 'running' || agent.id === reviewId) continue
+      let parent = agent.session?.header?.parentSession
+      for (let depth = 0; parent !== undefined && depth < 8; depth++) {
+        if (parent === reviewId) return true
+        parent = this.host.context.agents.get(parent as SessionId)?.session?.header?.parentSession
+      }
+    }
+    const board = this.host.swarm.board(ticket.id).state
+    const live = this.host.sessions.liveSessions(board.seatOrder)
+    return live === undefined
+      ? board.seatOrder.some(seatId => board.seats[seatId]?.state === 'busy')
+      : board.seatOrder.some(seatId => live.has(seatId))
+  }
+
 
   /**
    * After a reload: continue scheduling from the replayed board unless a hold or a person owns the next step.

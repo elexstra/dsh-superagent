@@ -99,6 +99,24 @@ it('reports a missing Ticket instead of rendering an empty page', async () => {
   expect(document.querySelector('.dt-hint')?.textContent).toBe(zh.ticketNotFound)
 })
 
+it('opens the Session a question waits in when its Channel has no browser link, and never renders an empty-href link', async () => {
+  const reply = { source: 'session', url: '', label: { zh: 'DSH 会话', en: 'DSH session' }, sessionId: 'session-front' }
+  server.person = [{ ...server.person[0]!, reply }, server.person[1]!]
+  const t1 = server.ticketDetails.t1!
+  server.ticketDetails.t1 = { ...t1, stage: 'person', action: 'answer', attention: { id: 'q1', question: '需要确认按钮颜色' }, reply }
+  await mount()
+  // 概览队列行：有 sessionId 的 answerIn 是打开会话的按钮，不是 href="" 的死链。
+  expect(all('.dt-ticket-actions a[href=""]')).toEqual([])
+  await click('去session回答')
+  expect(server.opened).toEqual(['session-front'])
+  // 工单详情的 attention banner 同样打开会话。
+  server.opened = []
+  await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
+  expect(all('.dt-banner a[href=""]')).toEqual([])
+  await click(find('去session回答', '.dt-banner-actions button'))
+  expect(server.opened).toEqual(['session-front'])
+})
+
 it('links a question to its Channel, folds consecutive automated messages among Inputs, and shows field explanations in a hover tooltip',
   async () => {
   const ci = (id: string, at: string, failed: number) => ({ id, kind: 'trigger' as const, triggerId: `c${id}`, at, delivered: true,

@@ -118,6 +118,7 @@ export class Replies extends EnginePart {
     const channel = request.purpose === 'answer' ? trigger!.channel
       // 对内请示（attention）与超层尾巴（followup）不得落到公开 GitHub：链根来自公开仓库时，`asker.channel` 与
       // `sourceChannel` 都指回那个公开会话，这里改投内部会话（工单自己的 session 渠道，否则主会话），见 `internalChannel`。
+      // 契约来源的工单 `channels` 为空、来源 trigger 也没有 channel，同样经 `internalChannel` 回落到主会话。
       // 回答人的问题（answer）不在此列：它回到人问的地方。
       : request.purpose === 'followup' ? internalChannel(ticket && this.sourceChannel(ticket), ticket, this.options.mainChannel?.())
       : internalChannel(asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined), ticket, this.options.mainChannel?.())

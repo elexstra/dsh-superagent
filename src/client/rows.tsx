@@ -49,8 +49,11 @@ export function TicketLine({ ticket, question, onChanged, context, openPage = 'e
       </div>}
       {/* Always render the actions container so every Ticket row keeps a uniform three-line height. */}
       <div className="dt-ticket-actions">{onChanged && <>
-        {answer && <ActionLink href={answer.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source',
-          answer.source) })}</ActionLink>}
+        {answer && (answer.sessionId
+          ? <SessionButton variant="outline" sessionId={answer.sessionId} label={t('answerIn', { source: valueLabel(t, 'source',
+            answer.source) })} />
+          : answer.url ? <ActionLink href={answer.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source',
+            answer.source) })}</ActionLink> : null)}
         {ticket.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
           message={t('retryConfirm', { title: ticket.title })}
           onConfirm={() => after(call('POST tickets/:id/retry', { id: ticket.id }))} />}

@@ -189,7 +189,6 @@ export function TicketPage({ id }: { id: string }) {
       t('lang'))
     return reason ? t('endedAt', { time, outcome, reason }) : t('endedAtShort', { time, outcome })
   })()
-  const channel = data.channels[0]
   // The repair record of a maintenance Ticket, projected by `ticketLine` from `Ticket.maintenance` itself.
   const maintenance = data.maintenance
   return <>
@@ -223,9 +222,12 @@ export function TicketPage({ id }: { id: string }) {
     {ended && <Hint>{ended}</Hint>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
-      {channel && <div className="dt-banner-actions">
-        <ActionLink href={channel.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source', channel.source) })}</ActionLink>
-      </div>}</div>}
+      {data.reply && (data.reply.sessionId
+        ? <div className="dt-banner-actions"><SessionButton variant="outline" sessionId={data.reply.sessionId}
+          label={t('answerIn', { source: valueLabel(t, 'source', data.reply.source) })} /></div>
+        : data.reply.url ? <div className="dt-banner-actions">
+          <ActionLink href={data.reply.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source', data.reply.source) })}</ActionLink>
+        </div> : null)}</div>}
     {/* Ordinary progress stays in the Session/Channels; only a report that halted work (blocked/failed) is shown here. */}
     {data.actions.retry && data.summary && <p className={`dt-banner${failed ? ' dt-danger' : ''}${failedText ? ' dt-mono' : ''}`}>
       <span className="dt-banner-label">{t(failed ? 'failedPrefix' : 'blockedPrefix')}</span>{data.summary}

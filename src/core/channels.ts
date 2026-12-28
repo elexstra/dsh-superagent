@@ -15,10 +15,12 @@ export const publicChannel = (channel: ChannelRef): boolean =>
 
 /**
  * Where an internal message goes: `channel` itself unless it is a public conversation, in which case the ticket's own
- * Session conversation, or the main Session's (`main`) when the ticket has none. The GitHub conversation a ticket came
- * from stays the source of the work, never the place the workflow talks to itself.
+ * Session conversation, or the main Session's (`main`) when the ticket has none. A message with no `channel` at all
+ * (a ticket raised from a contract trigger, whose `channels` are empty) goes the same way: its Session conversation
+ * when it has one, else `main`. The GitHub conversation a ticket came from stays the source of the work, never the
+ * place the workflow talks to itself.
  */
 export const internalChannel = (channel: ChannelRef | undefined, ticket: Ticket | undefined, main?: ChannelRef): ChannelRef | undefined => {
-  if (!channel || !publicChannel(channel)) return channel
+  if (channel && !publicChannel(channel)) return channel
   return ticket?.channels.find(item => item.source === 'session') ?? main
 }

@@ -71,3 +71,4 @@ export function apply(ctx: Context): void {
 - `scope()` 决定「没被 @ 的消息算不算可观测」。桥没有 @ 这个概念，返回 `observed: true`，否则 `auto` 模式下消息会被判 `no_mention` 丢掉。
 - 出站不要回灌自己的入站口，否则一次回复会变成新的一条需求。`channel.send` 只发不回调。
 - 桥自己的会话上下文靠 `threadContext` 补，不补也能跑，只是评估时看不到前文。
+- `channel.link(address)` 的 `ChannelLink` 除 `url` / `label`（可选 `triggerId`）外还可带 `sessionId`：DSH 会话来源用它把面板的「去…回答」按钮接到 `openSession`；`url` 为空又没有 `sessionId` 时面板不渲染链接，别造空链接。

@@ -192,3 +192,15 @@ describe('session source: 同一轮已结构化交办就不再建候选', () => 
         expect(received(h)[0]!.text).toContain('帮我看看这个回归')
     })
 })
+
+describe('session source: 渠道链接', () => {
+    it('link 带出 sessionId 供面板打开会话，url 仍为空；地址没有会话时不给 sessionId', async () => {
+        const h = await startRuntime()
+        started.push(h)
+        applySessionSource(h.ctx)
+        const channel = h.runtime.sources.kind('session')!.channel!
+        expect(channel.link({ sessionId: 'session-1' }, {})).toEqual({ url: '', label: { zh: 'DSH 会话', en: 'DSH session' },
+            sessionId: 'session-1' })
+        expect(channel.link({}, {})).toEqual({ url: '', label: { zh: 'DSH 会话', en: 'DSH session' } })
+    })
+})

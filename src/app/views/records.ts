@@ -10,7 +10,11 @@ import type { Store } from '../store.ts'
 import { attribute, markdown, plain, preview, readable } from './text.ts'
 
 export type LinkTarget = (channel: ChannelRef) => ChannelLink
-export interface ViewHost { store: Store; sources: SourceRegistry; links: LinkTarget }
+/**
+ * What every view reads. `masterId` is the main Session's id, the front-hall fallback when no Session Source `replySessionId`
+ * is configured (see `frontSession`); optional so fixtures that never show a reply need not name one, but the host passes it.
+ */
+export interface ViewHost { store: Store; sources: SourceRegistry; links: LinkTarget; masterId?: string }
 export const page = <T>(items: T[], offset: number, limit: number) => ({ items: items.slice(offset, offset + limit), total: items.length, next_offset: offset + limit < items.length ? offset + limit : null })
 const DAY = 86_400_000
 export const dayAgo = () => new Date(Date.now() - DAY).toISOString()
@@ -198,8 +202,9 @@ export function threadSummary(view: Snapshot, thread: Thread) {
 export type ThreadSummaryView = ReturnType<typeof threadSummary>
 /** Resolves a channel link, preferring the specific trigger URL when the source link references a trigger. */
 export function channelLink({ store, links }: ViewHost, channel: ChannelRef) {
-  const { url, label, triggerId } = links(channel)
-  return { source: channel.source, url: (triggerId && store.triggers.get(triggerId)?.url) || url, label }
+  const { url, label, triggerId, sessionId } = links(channel)
+  return { source: channel.source, url: (triggerId && store.triggers.get(triggerId)?.url) || url, label,
+    ...sessionId ? { sessionId } : {} }
 }
 /** Parses stored assessment audit metadata, tolerating fields omitted or shaped differently by older versions. */
 const AuditSchema = z.object({

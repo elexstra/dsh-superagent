@@ -16,7 +16,7 @@ import { Store, SCHEMA_VERSION } from '../src/app/store.ts'
 import { REVIEW_TOOLS } from '../src/app/sessions.ts'
 import { mainTools, type MainToolsHost } from '../src/app/tools/main.ts'
 import type { MaintenanceRsiBatchView } from '../src/app/views/maintenance.ts'
-import { contractId, key, ticketStage, type ContractEnvelope } from '../src/core/index.ts'
+import { contractId, internalChannel, key, ticketStage, type ChannelRef, type ContractEnvelope, type Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { toolSurface } from './fixtures/tool-surface.ts'
@@ -754,4 +754,35 @@ it('refuses to act on a contract that already auto-settled as stale', async () =
   await expect(h.runTool('front-hall', 'dragon_decide',
     { contract_id: stale.id, verdict: 'open_ticket', instruction: '开单' })).rejects.toThrow('already settled (expired)')
   expect(h.runtime.store.tickets.list()).toHaveLength(0)
+})
+
+it('falls back to the ticket Session or the main Session when the source channel is missing', () => {
+  const main: ChannelRef = { source: 'session', thread: 'main', address: { sessionId: 'main' } }
+  const own: ChannelRef = { source: 'session', thread: 'own', address: { sessionId: 'own' } }
+  const ticket = { channels: [own] } as Ticket
+  // 渠道不存在（契约来源的工单 channels=[]）与公开 GitHub 一样回落到内部会话：工单自己的 session 渠道优先，否则主会话。
+  expect(internalChannel(undefined, ticket, main)).toEqual(own)
+  expect(internalChannel(undefined, { ...ticket, channels: [] }, main)).toEqual(main)
+  expect(internalChannel(undefined, undefined, main)).toEqual(main)
+  // 非公开渠道原样返回；公开 GitHub 渠道不接收对内消息。
+  const github: ChannelRef = { source: 'github', thread: 'acme/widgets#1', address: { number: '1' } }
+  expect(internalChannel(github, ticket, main)).toEqual(own)
+  const privateGithub: ChannelRef = { source: 'github', thread: 'acme/widgets#1', address: { number: '1', private: 'true' } }
+  expect(internalChannel(privateGithub, ticket, main)).toEqual(privateGithub)
+})
+
+it('drops a no-channel attention reply at the contract gate instead of throwing noChannel', async () => {
+  const h = await frontHost('session-front')
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 现场形态：工单没有渠道（channels=[]），来源 trigger 没有 channel（契约来源）。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+  const attentionId = withAttention(h, ticket.id, '要不要继续？')
+  store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
+  const reply = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
+  // 改前抛 UserError('noChannel')；改后回落到主会话并命中既有硬闸，不留 receipt。
+  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.get(reply.id)).toBeUndefined()
 })

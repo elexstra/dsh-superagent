@@ -19,8 +19,8 @@ export interface OutboxHost {
   /** Receives the domain events the Outbox raises itself: a real delivery failure (`outbox.failed`). */
   readonly emit?: (event: DomainEvent) => void
   paused(): boolean
-  /** Whether a contract of this kind exists for the ticket, in any status. */
-  hasContract?: (ticketId: string, kind: 'followup_tail' | 'attention') => boolean
+  /** Whether a followup_tail contract exists for the ticket, in any status. */
+  hasContract?: (ticketId: string, kind: 'followup_tail') => boolean
   /**
    * The conversations the person reads the chain in: the main Session and the Session Source's concentrated reply
    * conversation (`replySessionId`) — 2026-12-01: the guard knew only `masterId`, which names the Router Session
@@ -54,8 +54,9 @@ export class Outbox implements OutboxPort {
     const delivered = replyTo && replyTo !== message.channel.thread
       ? { ...message, channel: { ...message.channel, thread: replyTo, address: { ...message.channel.address, sessionId: replyTo } } }
       : message
-    // 2026-12-24：followup/attention 已经由契约总线直达前厅信箱（contract_envelope + dragon_inbox）。同一工单的同类契约
+    // 2026-12-24 / 2026-12-28（工单 7e31acbd）：followup_tail 已由契约总线直达前厅信箱（contract_envelope + dragon_inbox）。同一工单的 followup_tail 契约
     // 仍在（含已 answered/close）时，再向前厅主会话发纯文本就是双发；落一条可诊断的 dropped receipt，不入队。
+    // attention 的契约签名不是 ask：attention ask 仍走 outbox 正常投递到前厅会话，不在此拦截。
     if (this.contractBusDuplicate(delivered)) { store.atomic(() => { store.receipts.add(delivered); store.receipts.settle(delivered, 'contractBusDuplicate') }); return }
     // 2026-11-28 主人定稿：主会话只收决策，链条状态（工单开办与结案）目标是主会话时就在源头丢弃。
     // 2026-12-05 主人定稿：会话来源的工单，worker 的开办回执（`orchestrator_ack`）与 `purpose=result` 的结案回执同样是链条
@@ -77,15 +78,14 @@ export class Outbox implements OutboxPort {
     store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
   }
   sent(): Promise<void> { return this.host.effects.idle('reply') }
-  /** Whether `message` is a followup/attention headed to a front main session while the contract bus already carries it. */
+  /** Whether `message` is a followup headed to a front main session while the contract bus already carries it. */
   private contractBusDuplicate(message: OutboundMessage): boolean {
-    const purpose = message.purpose
-    if (purpose !== 'followup' && purpose !== 'attention') return false
+    if (message.purpose !== 'followup') return false
     const ticketId = message.ticketId
     if (!ticketId) return false
     const session = message.channel.address.sessionId
     if (message.channel.source !== 'session' || session === undefined || !this.host.mainConversations().has(session)) return false
-    return this.host.hasContract?.(ticketId, purpose === 'followup' ? 'followup_tail' : 'attention') ?? false
+    return this.host.hasContract?.(ticketId, 'followup_tail') ?? false
   }
   /** Whether `message` reports the chain's state to a conversation the person reads the chain in: it gets the decisions, not the status. */
   private statusToMain(message: OutboundMessage): boolean {
@@ -116,7 +116,7 @@ export class Outbox implements OutboxPort {
     if (this.statusToMain(target)) { store.receipts.settle(target, 'channelIgnored'); return }
     // 入队之后才升级到这道闸的旧消息（或正文被改过的重试）在投递前再判一次：命中就落 dropped，不发、也不反复重试。
     if (outboundProblem(target)) { store.receipts.settle(target, 'leakBlocked'); return }
-    // 契约总线去重闸同样在投递前再判一次（升级后重启时，旧 receipt 带 purpose 则可拦；新 receipt 总能拦）。
+    // 契约总线去重闸同样在投递前再判一次（升级后重启时，旧 receipt 带 purpose 则可拦；新 receipt 总能拦）；仅 followup_tail。
     if (this.contractBusDuplicate(target)) { store.receipts.settle(target, 'contractBusDuplicate'); return }
     // A real send failure is raised as the outbox domain event; a `Later` wait (paused, off Source, held behind an
     // earlier message) is not a failure and is left to the effect's own backoff.

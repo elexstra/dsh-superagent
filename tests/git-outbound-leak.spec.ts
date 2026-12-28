@@ -88,20 +88,42 @@ it('sends lifecycle receipts to a private GitHub source only: no accept ack, no 
   expect(notice!.text).not.toContain('dsh-superagent')
 })
 
-it('reports an attention ask on a public GitHub source through the contract bus, not to the public repository', async () => {
+it('delivers an attention ask for a public GitHub source to the front/main session, not to the public repository', async () => {
   h = await startRuntime()
+  // The ask now goes through outbox to the front/main session (not dropped at contract gate); register a minimal session source for delivery.
+  h.runtime.sources.register({ kind: 'session', title: { zh: '会话', en: 'Session' }, description: { zh: '', en: '' },
+    schema: { parse: (v: unknown) => v, safeParse: (v: unknown) => ({ success: true as const, data: v }) },
+    fields: [], health: [],
+    channel: {
+      async send(_host: unknown, message: { channel: { address: { sessionId?: string } }; id: string; text: string }) {
+        const sessionId = message.channel.address.sessionId
+        if (!sessionId) return 'gone' as const
+        if (!h!.agents.get(sessionId)) return 'gone' as const
+        h!.deliveries({ sessionId, mode: 'queue', id: message.id, text: message.text })
+        return 'sent' as const
+      },
+      link(address: { sessionId?: string }) { return { url: '', label: { zh: 'DSH 会话', en: 'DSH session' }, ...address.sessionId ? { sessionId: address.sessionId } : {} } },
+    } } as never)
+  h.runtime.store.saveSettings({ ...h.runtime.store.settings(), sources: { ...h.runtime.store.settings().sources, session: { enabled: true, config: {} } } })
   const { ticket } = await accepted(h, issue(7, false))
   await h.runTool(`review-${ticket.id}`, 'orchestrator_review_result', { ticket_id: ticket.id, passed: false, question: 'Desktop too?',
     attention_check: 'cmd:x → 仍在' })
   await h.runtime.idle()
-  // The orchestrator relays the blocked question as the ticket's attention; the contract bus delivers it to the front inbox.
+  // The orchestrator relays the blocked question as the ticket's attention: the contract bus records the attention,
+  // and the ask itself is delivered to the front hall session (replySessionId, else masterId) — never to the public repo.
   const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: 'Desktop too?', text: 'Desktop too?' }) as { status: string; reason?: string }
   await h.runtime.idle()
   const attention = h.runtime.store.tickets.get(ticket.id)!.attention!
-  // Contract bus carries the attention; no plain outbox reply goes to the front main session and nothing reaches the public repository.
+  // Contract bus carries the attention contract (front inbox wake); the ask is a separate deliverable to the front session.
   expect(h.runtime.store.contracts.list().some(c => c.kind === 'attention' && c.sourceTicketId === ticket.id)).toBe(true)
-  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
-  expect(h.runtime.store.receipts.get(key('attention-reply', attention.id))).toBeUndefined()
+  expect(reply.status).not.toBe('dropped')
+  expect(reply.reason).not.toBe('contractBusDuplicate')
+  const receipt = h.runtime.store.receipts.get(key('attention-reply', attention.id))
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
+  expect(receipt?.channel.source).toBe('session')
+  expect(receipt?.channel.address.sessionId).toBe(h.runtime.masterId)
+  // Nothing reaches the public GitHub repository.
+  expect(h.runtime.store.receipts.recent(100).filter(r => r.channel.source === 'github')).toEqual([])
 })
 
 /** Ends an open follow-up ticket the way a passing review would, without a review Session: pre-close with one follow-up, verdict, close. */

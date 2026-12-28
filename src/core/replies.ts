@@ -123,10 +123,10 @@ export class Replies extends EnginePart {
       : request.purpose === 'followup' ? internalChannel(ticket && this.sourceChannel(ticket), ticket, this.options.mainChannel?.())
       : internalChannel(asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined), ticket, this.options.mainChannel?.())
     if (!channel) throw new UserError('noChannel')
-    // 2026-12-24：followup/attention 已经由契约总线直达前厅信箱（runtime.reportMatter → contracts + front inbox）。
+    // 2026-12-24 / 2026-12-28（工单 7e31acbd）：followup_tail 已由契约总线直达前厅信箱（runtime.reportMatter → contracts + front inbox）。
     // 若目标还是前厅主会话（mainConversations），再经 outbox 发一遍纯文本就是双发；对应契约存在（任意状态）即硬闸。
-    const contractKind = request.purpose === 'attention' ? 'attention' : request.purpose === 'followup' ? 'followup_tail' : undefined
-    if (contractKind && ticket && this.frontContractDuplicate(ticket.id, contractKind, channel)) {
+    // attention 的契约签名只是唤醒，不是可回答的 ask；attention ask 必须继续走 outbox 投到前厅会话，不能被这道闸吞掉。
+    if (request.purpose === 'followup' && ticket && this.frontContractDuplicate(ticket.id, channel)) {
       return { id, status: 'dropped', reused: existing !== undefined, reason: 'contractBusDuplicate' }
     }
     // 结案的 `result` 回执报的是这条链的终点，不是回答人的问题：它和开单回执一样是链条状态（`lifecycle`），目标是主会话时
@@ -141,13 +141,13 @@ export class Replies extends EnginePart {
     // 就是这种丢弃，报 `dropped` 才是它的实际结局，工具也不会等一条不会发生的投递。
     return { id, status: this.options.outbox.status(id) ?? (request.purpose === 'result' ? 'dropped' : 'pending'), reused: existing !== undefined }
   }
-  /** Whether this followup/attention would duplicate a contract the front main session already has on the bus. */
-  private frontContractDuplicate(ticketId: string, kind: 'followup_tail' | 'attention', channel: ChannelRef): boolean {
+  /** Whether this followup_tail would duplicate a contract the front main session already has on the bus. */
+  private frontContractDuplicate(ticketId: string, channel: ChannelRef): boolean {
     if (channel.source !== 'session') return false
     const session = channel.address.sessionId
     if (session === undefined) return false
     const mains = this.options.mainConversations()
-    return mains.has(session) && (this.options.hasContract?.(ticketId, kind) ?? false)
+    return mains.has(session) && (this.options.hasContract?.(ticketId, 'followup_tail') ?? false)
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }

@@ -41,9 +41,9 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
       'never accept, attach or requeue it', 'handed_back']],
   ['Own-thread requests are handled or handed back', 'work', ['orchestrator_ack', 'orchestrator_trigger_handback', '请求不可静默丢弃']],
   ['An ended ticket resumes with the same mandate', 'dispatch', ['an ended one resumes', 'except one a person stopped']],
-  // 一处定义：人在哪条消息提问就回哪，其余问题回原工单会话（原来分散在 replies 与 handoff 两处）。
-  ['A question is delivered where the person raised it, else in the original ticket conversation', 'replies', [
-    'where the person who raised the question wrote', 'original ticket source']],
+  // 一处定义：人在哪条消息提问就回哪；无渠道/公开渠道回落 ticket 自己的 session 渠道，否则前厅会话（原来分散在 replies 与 handoff 两处）。
+  ['A question is delivered where the person raised it, else in the front hall session', 'replies', [
+    'where the person who raised the question wrote', 'front hall session']],
   ['Structured questions reach the main session promptly', 'handoff-orchestrator', ['purpose=attention with ticket_id']],
   // 转达位置一个事实一行：question 的措辞在 replies，blocked 问题转成 attention 在交接段。
   ['Only the review layer raises a question for a person', 'replies',

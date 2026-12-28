@@ -95,7 +95,19 @@ async function frontHost(reply?: string, config: Record<string, unknown> = {}) {
   const host = await startRuntime()
   started.push(host)
   host.runtime.sources.register({ kind: 'session', title: { zh: '会话', en: 'Session' }, description: { zh: '', en: '' },
-    schema: z.object({ replySessionId: z.string().default('') }).passthrough(), fields: [], health: [] })
+    schema: z.object({ replySessionId: z.string().default('') }).passthrough(), fields: [], health: [],
+    channel: {
+      async send(_host: unknown, message: { channel: { address: { sessionId?: string } }; id: string; text: string; kind: string }) {
+        const sessionId = message.channel.address.sessionId
+        if (!sessionId) return 'gone' as const
+        if (!host.agents.get(sessionId)) return 'gone' as const
+        host.deliveries({ sessionId, mode: 'queue', id: message.id, text: message.text })
+        return 'sent' as const
+      },
+      link(address: { sessionId?: string }) {
+        return { url: '', label: { zh: 'DSH 会话', en: 'DSH session' }, ...address.sessionId ? { sessionId: address.sessionId } : {} }
+      },
+    } } as never)
   if (reply) {
     await host.controller.create({ sessionId: reply })
     // The fixture's fake Session has no header; DSH gives every Session one and decoration reads it.
@@ -575,7 +587,7 @@ it('places a follow-up of a root-placed source under maintenance, not in the tic
   expect(dirname(followup.directory)).not.toBe(root)
 })
 
-it('blocks followup_tail and attention plain-text replies to the front main session when the contract exists (any status)', async () => {
+it('blocks a followup_tail plain-text reply to the front main session when the contract exists, but delivers an attention ask to the front (contract remains)', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   // Repoint the origin to the front main session so reply routing resolves to the front session.
@@ -599,13 +611,16 @@ it('blocks followup_tail and attention plain-text replies to the front main sess
   const stillBlocked = h.runtime.engine.reply({ purpose: 'followup', ticketId: ticket.id, text: '回前厅 again' })
   expect(stillBlocked).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
 
-  // attention contract exists -> duplicate attention plain-text to front is hard-blocked too.
+  // attention contract exists -> the ask is still deliverable to the front main session (the contract wake is not the ask).
   const t2 = h.runtime.store.tickets.get(ticket.id)!
   h.runtime.store.tickets.save({ ...t2, attention: { id: 'att-1', question: '要不要继续？', askedAt: '2026-12-24T00:00:00.000Z', lastAskedAt: '2026-12-24T00:00:00.000Z', triggerId: origin.id, askCount: 1 } })
   const attentionContract = h.runtime.store.contracts.save(envelope(`attention:${ticket.id}:att-1`, { kind: 'attention', sourceTicketId: ticket.id })).contract
-  const blockedAttention = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
-  expect(blockedAttention).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
-  expect(h.runtime.store.receipts.get(blockedAttention.id)).toBeUndefined()
+  const ask = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
+  await h.runtime.outbox.sent()
+  expect(ask.reason).not.toBe('contractBusDuplicate')
+  const receipt = h.runtime.store.receipts.get(ask.id)
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
+  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
   expect(h.runtime.store.contracts.get(attentionContract.id)?.status).toBe('open')
 })
 
@@ -771,7 +786,7 @@ it('falls back to the ticket Session or the main Session when the source channel
   expect(internalChannel(privateGithub, ticket, main)).toEqual(privateGithub)
 })
 
-it('drops a no-channel attention reply at the contract gate instead of throwing noChannel', async () => {
+it('delivers a no-channel attention ask to the front hall session (not dropped as contractBusDuplicate)', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
@@ -782,7 +797,143 @@ it('drops a no-channel attention reply at the contract gate instead of throwing 
   const attentionId = withAttention(h, ticket.id, '要不要继续？')
   store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
   const reply = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
-  // 改前抛 UserError('noChannel')；改后回落到主会话并命中既有硬闸，不留 receipt。
-  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
-  expect(store.receipts.get(reply.id)).toBeUndefined()
+  await h.runtime.outbox.sent()
+  // 改前抛 UserError('noChannel')；上一轮回落到 main=masterId（Router）后又被契约硬闸落成 dropped。现在 mainChannel=frontSession，attention ask 真正投递到前厅。
+  expect(reply.reason).not.toBe('contractBusDuplicate')
+  const receipt = store.receipts.get(reply.id)
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
+  expect(receipt?.channel.address.sessionId).toBe('session-front')
+})
+
+it('routes attention ask to frontSession (replySessionId), not masterId (router)', async () => {
+  const h = await frontHost('session-front')
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 无渠道 attention（契约来源工单）：没有 channel，只能走 mainChannel 回退。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+  const attentionId = withAttention(h, ticket.id, '要不要继续？')
+  store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
+  const sendSpy = vi.spyOn(h.runtime.outbox, 'send')
+  const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '要不要继续？', text: '要不要继续？' }) as { status: string; reason?: string }
+  await h.runtime.outbox.sent()
+  // mainChannel 必须是 frontSession（replySessionId），不是 Router(masterId)。
+  const askCall = sendSpy.mock.calls.find(([msg]) => (msg as { purpose?: string }).purpose === 'attention')
+  expect(askCall).toBeDefined()
+  expect((askCall![0] as { channel: { address: { sessionId?: string } } }).channel.address.sessionId).toBe('session-front')
+  expect(reply.status).toBe('sent')
+  expect(reply.reason).not.toBe('contractBusDuplicate')
+  const receipt = store.receipts.get(key('attention-reply', attentionId))
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention' })
+  expect(receipt?.channel.address.sessionId).toBe('session-front')
+  // Router(masterId) 没收到这条 ask。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
+})
+
+it('delivers no-channel contract-source attention ask to front hall; repeat is idempotent; no leak to router/github', async () => {
+  const h = await frontHost('session-front')
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 现场形态：契约来源工单 channels=[]，来源 trigger 无 channel。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+  const attentionId = withAttention(h, ticket.id, '要不要继续？')
+  store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
+
+  const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '要不要继续？', text: '请确认是否继续' }) as { status: string; reason?: string }
+  await h.runtime.outbox.sent()
+  expect(reply.status).not.toBe('dropped')
+  expect(reply.reason).not.toBe('contractBusDuplicate')
+
+  const receipt = store.receipts.get(key('attention-reply', attentionId))
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: '请确认是否继续' })
+  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
+
+  // Router(masterId) 没有这条 ask。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
+  // 不外泄到 GitHub/公开渠道。
+  expect(store.receipts.recent(100).filter(r => r.channel.source === 'github')).toEqual([])
+
+  // 重复调用/engine.reply 幂等（id 稳定、只一条）。
+  const again = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '请确认是否继续' })
+  await h.runtime.outbox.sent()
+  expect(again.id).toBe(key('attention-reply', attentionId))
+  expect(again.reused).toBe(true)
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toHaveLength(1)
+})
+
+it('falls back attention ask to masterId when replySessionId is not configured', async () => {
+  const h = await frontHost() // no replySessionId
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+  const attentionId = withAttention(h, ticket.id, '要不要继续？')
+  store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
+  const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '要不要继续？', text: '请确认是否继续' }) as { status: string; reason?: string }
+  await h.runtime.outbox.sent()
+  expect(reply.status).not.toBe('dropped')
+  const receipt = store.receipts.get(key('attention-reply', attentionId))
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention' })
+  expect(receipt?.channel.address.sessionId).toBe(h.runtime.masterId)
+})
+
+it('end-to-end: no-channel attention ask lands in front hall; dragon_decide settles contract, clears attention, wakes review, binds replyTriggerId', async function() {
+  const h = await frontHost('session-front', { sessionIds: [{ id: 'session-front', owner: true }] })
+  await h.ctx.parallel('agent/created', { agent: h.agents.get('session-front') } as never)
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+
+  // 无渠道 + attention（契约来源工单形态）。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+  const attentionId = withAttention(h, ticket.id, '桌面端也要吗？')
+  const contract = store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id })).contract
+
+  // 确保 review 会话存在，这样 wakeContractTicket 会走 toReview=true。
+  await openSession(h, `review-${ticket.id}`)
+
+  // ask 落前厅（replySessionId=session-front），不落 Router(masterId)。
+  const ask = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '桌面端也要吗？', text: '桌面端也要吗？' }) as { status: string; reason?: string }
+  await h.runtime.outbox.sent()
+  expect(ask.status).not.toBe('dropped')
+  const askReceipt = store.receipts.get(key('attention-reply', attentionId))
+  expect(askReceipt).toMatchObject({ status: 'sent', purpose: 'attention' })
+  expect(askReceipt?.channel.address.sessionId).toBe('session-front')
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
+
+  // 前厅会话用 dragon_decide 回答 attention 契约（带一个回合，结束时 finishAssistantTurn）。
+  assistantTurn(h, 'session-front')
+  const decided = await h.runTool('session-front', 'dragon_decide',
+    { contract_id: contract.id, verdict: 'authorize_ticket', instruction: '只做移动端，不做桌面端' }) as Record<string, unknown>
+  expect(decided).toMatchObject({ contract_id: contract.id, ticket_id: ticket.id, executed: true })
+
+  // ticket.attention 被消费；review 被唤醒（authorizeTicket 生效，ticket.inputs 收到 instruction）。
+  const after = store.tickets.get(ticket.id)!
+  expect(after.attention).toBeUndefined()
+  expect(after.inputs.some(input => input.kind === 'text' && input.text === '只做移动端，不做桌面端')).toBe(true)
+  const reviewDelivery = h.deliveries.mock.calls.find(([call]) => (call as { sessionId?: string }).sessionId === `review-${ticket.id}`)
+  expect(reviewDelivery).toBeDefined()
+
+  // 回合末绑定 replyTriggerId。
+  expect(store.contracts.get(contract.id)?.resolution?.replyTriggerId).toBeUndefined()
+  finishAssistantTurn(h, 'session-front', 'assistant-reply-e2e-1', '已确认：只做移动端，不做桌面端。')
+  await Promise.resolve()
+  const answered = store.contracts.get(contract.id)!
+  expect(answered.status).toBe('answered')
+  expect(answered.resolution).toMatchObject({ verdict: 'authorize_ticket', resultTicketId: ticket.id, replyTriggerId: 'assistant-reply-e2e-1' })
+
+  // withdraw 语义：未发出的 pending ask 被撤回；已发出的不受影响。
+  expect(store.receipts.get(key('attention-reply', attentionId))).toMatchObject({ status: 'sent' })
+  const attentionId2 = withAttention(h, ticket.id, '还有别的吗？', '2026-12-24T01:00:00.000Z')
+  store.contracts.save(envelope(`attention:${ticket.id}:${attentionId2}`, { kind: 'attention', sourceTicketId: ticket.id }))
+  const pendingAsk = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '还有别的吗？', text: '还有别的吗？' })
+  expect(store.receipts.get(pendingAsk.id)?.status).toBe('pending')
+  h.runtime.engine.settleAttention(ticket.id, attentionId2)
+  // withdraw 删除 pending receipt（见 store.receipts.withdraw）；已发出的 sent 不受影响。
+  expect(store.receipts.get(pendingAsk.id)).toBeUndefined()
 })

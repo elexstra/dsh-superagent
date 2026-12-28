@@ -714,7 +714,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_reply',
-      description: `Send an answer to a human question or a ready result, as the replies section says; the gate refuses anything else. Front-main-session attention/followup go via contract bus (dragon_inbox); plain outbox repeats are hard-blocked. purpose=result needs a ready/completed/merged/dropped-with-reply ticket. A main conversation's result is dropped at the source. IM limit: ${IM_WORDS} words.`,
+      description: `Send an answer to a human question or a ready result, as the replies section says; the gate refuses anything else. Attention asks are delivered to the front hall session (replySessionId, else masterId) and are answerable there; followup plain-text duplicates to the front main session are hard-blocked when the followup_tail contract already exists. purpose=result needs a ready/completed/merged/dropped-with-reply ticket. A main conversation's result is dropped at the source. IM limit: ${IM_WORDS} words.`,
       schema: z.object({
         trigger_id: z.string().optional().describe('The original human question, for an answer only.'),
         ticket_id: z.string().optional(),
@@ -739,7 +739,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         const status = receipt?.status ?? reply.status
         const reason = receipt?.dropped?.reason ?? reply.reason
         if (reason === 'contractBusDuplicate') {
-          return { status, reason, message: '该事项已作为契约由契约总线直达前厅信箱（dragon_inbox），禁止再向前厅主会话重复投递纯文本；不要重试。' }
+          return { status, reason, message: '该 followup_tail 已由契约总线直达前厅信箱（dragon_inbox），禁止再向前厅主会话重复投递纯文本；不要重试。' }
         }
         return { status, ...(reason ? { reason } : {}) }
       },

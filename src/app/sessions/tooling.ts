@@ -359,33 +359,41 @@ export async function bindSeat(self: SessionsToolingHost, agent: Agent, binding:
   const settings = self.host.store.settings()
   if (!settings.executor.swarm) return
   const board = self.host.swarm.board(ticketId)
+  /** Registers the seat's skill scope and three swarm tools in its own Session scope. */
+  const registerSurface = (): void => {
+    const skillScope = agent.ctx.inject(['skills'], scope => {
+      scope.skills.register({ name: `${SKILL_PREFIX}swarm`, description: seatSkills.swarm.description,
+        content: seatSkills.swarm.content, source: 'runtime',
+        resourceBase: { kind: 'directory' as const, path: dirname(seatSkills.swarm.path) } })
+    })
+    // 同 install 的 skill scope：释放过的 scope 不再返回 Promise，见那里的注释。
+    binding.disposers.push(() => { void Promise.resolve(skillScope.dispose()).catch((error: unknown) => { self.ctx.logger.warn('dsh-superagent could not release a seat skill scope: %s', String(error)) }) })
+    const register = registerSessionTool(self, agent, binding)
+    for (const tool of swarmTools({ swarm: self.host.swarm, ticketId, seatId: agent.id,
+      seatAlive: seatId => self.ctx.agents.get(seatId as SessionId) !== undefined,
+      wakeSeat: (seatId, requestId, text) => wakeSeat(self, seatId, requestId, text),
+      askReview: (requestId, text) => askReview(self, ticketId, requestId, text),
+      relayApproval: (requestId, text) => { if (text) self.relay(requestId, text) } })) register(tool)
+  }
   // A reload decorates the same seat again: its registration is already on the board, and a busy one must not be
   // reset to idle by the decoration. Its model was pinned when it was registered, so a reload neither re-pins it nor
   // overrides a person's later choice.
   if (!board.state.seats[agent.id]) {
-    // 先钉模型再登记：看板的 seat 事件写真实选中的 `provider/model`，不是只写模型名或 'default'。
+    // 先钉模型再登记：看板的 seat 事件写真实选中的 `provider/model`，不是只写模型名或 'default'；工具的可见性也
+    // 晚于登记，等待 `swarm_board` 出现的调用方因此能读到已钉好的模型。
     const model = await seatModel(self, agent, settings)
     const stamp = self.host.swarm.stamp(ticketId, agent.id, 'seat')
     self.host.swarm.append(ticketId, { ...stamp, kind: 'seat', seatId: agent.id, model,
       role: 'builder', workspace: { kind: 'subdir', path: self.host.store.tickets.get(ticketId)?.execution?.directory ?? '' },
       tools: ['swarm_board', 'swarm_peer', 'swarm_ask'], state: 'idle' })
+    registerSurface()
   } else {
+    // A reload rebuilds the seat's tools before `ready` (`Runtime.initialize`): register the surface before awaiting
+    // the route alignment, so a Session mid-turn sees its tools as soon as the new instance exists.
+    registerSurface()
     // 重载/恢复时旧 seat 可能仍钉着已下架或已冷却的模型：发消息前对齐到当前链首位活模型。
     await alignExecutorRoute(self, agent)
   }
-  const skillScope = agent.ctx.inject(['skills'], scope => {
-    scope.skills.register({ name: `${SKILL_PREFIX}swarm`, description: seatSkills.swarm.description,
-      content: seatSkills.swarm.content, source: 'runtime',
-      resourceBase: { kind: 'directory' as const, path: dirname(seatSkills.swarm.path) } })
-  })
-  // 同 install 的 skill scope：释放过的 scope 不再返回 Promise，见那里的注释。
-  binding.disposers.push(() => { void Promise.resolve(skillScope.dispose()).catch((error: unknown) => { self.ctx.logger.warn('dsh-superagent could not release a seat skill scope: %s', String(error)) }) })
-  const register = registerSessionTool(self, agent, binding)
-  for (const tool of swarmTools({ swarm: self.host.swarm, ticketId, seatId: agent.id,
-    seatAlive: seatId => self.ctx.agents.get(seatId as SessionId) !== undefined,
-    wakeSeat: (seatId, requestId, text) => wakeSeat(self, seatId, requestId, text),
-    askReview: (requestId, text) => askReview(self, ticketId, requestId, text),
-    relayApproval: (requestId, text) => { if (text) self.relay(requestId, text) } })) register(tool)
 }
 
 /** 已有选择的 worker/review/seat 会话恢复前对齐：当前路由冷却或不在链里时切到首位活模型。 */

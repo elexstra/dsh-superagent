@@ -106,6 +106,13 @@ const CONTENT_RULES = rules([
   ['Y3JlZGVudGlhbC9hcGkta2V5LWFzc2lnbm1lbnQ=', 'XGIoPzphcGlbXy1dP2tleXxhcGlrZXkpXHMqWzo9XVxzKlsnIl1bXiciXHNdezgsfVsnIl0=', 'aQ=='],
   ['Y3JlZGVudGlhbC9zZWNyZXQtYXNzaWdubWVudA==', 'XGIoPzpzZWNyZXR8Y2xpZW50X3NlY3JldClccypbOj1dXHMqWyciXVteJyJcc117OCx9WyciXQ==', 'aQ=='],
   ['Y3JlZGVudGlhbC90b2tlbi1hc3NpZ25tZW50', 'XGIoPzphY2Nlc3NbXy1dP3Rva2VufHJlZnJlc2hbXy1dP3Rva2VufGF1dGhbXy1dP3Rva2VuKVxzKls6PV1ccypbJyJdW14nIlxzXXs4LH1bJyJd', 'aQ=='],
+  // legacy protections from the standalone bundle scanner (same encoding, wider shapes kept)
+  ['Y3JlZGVudGlhbC9hc3NpZ25tZW50LWdlbmVyaWM=', 'XGIoPzphcGlbXy1dP2tleXxzZWNyZXR8dG9rZW58cGFzc3dvcmQpXGJccypbOj1dXHMqWyciXVteJyJcc117OCx9WyciXQ==', 'aQ=='],
+  ['Y3JlZGVudGlhbC9wYXNzd29yZC1hc3NpZ25tZW50', 'XGJwYXNzd29yZFxzKls6PV1ccypbJyJdW14nIlxuXXs4LH1bJyJd', 'aQ=='],
+  ['Y3JlZGVudGlhbC9iZWFyZXItdG9rZW4tbGVnYWN5', 'YmVhcmVyXHMrW2EtejAtOS5fXC1dezE2LH0=', 'aQ=='],
+  ['Y3JlZGVudGlhbC9vcGVuYWktc3R5bGUta2V5', 'c2stW0EtWmEtejAtOV17MTYsfQ==', ''],
+  ['Y3JlZGVudGlhbC9nb29nbGUtYXBpLWtleQ==', 'QUl6YVswLTlBLVphLXpcLV9dezIwLH0=', ''],
+  ['cHJpdmF0ZS1uYW1lL+iFvuiur0RC', '6IW+6K6vREI=', ''],
 ]);
 
 /** @type {{category:string, re:RegExp}[]} */
@@ -115,6 +122,16 @@ const PATH_RULES = rules([
   ['cnVudGltZS1zdGF0ZS9ib29rcy1tYWlu', 'KF58W1xcL10pYm9va3NbXFwvXW1haW5cLmpzb24k', 'aQ=='],
   ['cnVudGltZS1zdGF0ZS93b3JsZC1qc29u', 'KF58W1xcL10pc3RhdGVbXFwvXS4qXC53b3JsZFwuanNvbiQ=', 'aQ=='],
   ['cnVudGltZS1zdGF0ZS9tb2Rlcy1kaXI=', 'KF58W1xcL10pbW9kZXNbXFwvXQ==', 'aQ=='],
+  // legacy bundle-specific runtime artifacts and private sample paths
+  ['cnVudGltZS1zdGF0ZS9ib29rcy1iYWNrdXAtanNvbg==', 'KF58W1xcL10pYm9va3NbXFwvXS4qXC5iYWNrdXAtLipcLmpzb24k', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9ib29rcy1jb2xkLW1pc3Nlcy1qc29u', 'KF58W1xcL10pYm9va3NbXFwvXWNvbGQtbWlzc2VzXC5qc29uJA==', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9ib29rcy1sb2c=', 'KF58W1xcL10pYm9va3NbXFwvXS4qXC5sb2ck', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9zdGF0ZS1vcnBoYW4tYmFr', 'KF58W1xcL10pc3RhdGVbXFwvXS4qb3JwaGFuLWJhaw==', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9XT1JMRC1tZA==', 'KF58W1xcL10pV09STERcLm1kJA==', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9XT1JMREJPT0stbWQ=', 'KF58W1xcL10pV09STERCT09LXC5tZCQ=', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9zYW1wbGVzLWdvb2QtcHJvc2UtbWQ=', 'KF58W1xcL10pc2FtcGxlc1tcXC9dZ29vZC1wcm9zZVwubWQk', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9wZW0ta2V5', 'XC5wZW0k', 'aQ=='],
+  ['cnVudGltZS1zdGF0ZS9rZXktZmlsZQ==', 'XC5rZXkk', 'aQ=='],
 ]);
 // also flag private names in the path itself
 for (const rule of CONTENT_RULES) {

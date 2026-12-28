@@ -42,11 +42,12 @@ pnpm pack --pack-destination dist
 - **私有 bundle/profile patch**：个人 preset/persona 放在本机私有 `cordis.patch.yml` / profile patch 中，不写入公开仓库的默认 patch。
 - **运行态数据**：SQLite 数据库、会话归档、凭据、`.env`、本地日志与缓存等均应保持在本机私有目录并被 `.gitignore` 排除。
 
-推送前建议运行脱敏守卫：
+推送前建议运行脱敏守卫（工作树、git 历史，以及分支相对主干的改动）：
 
 ```sh
 node scripts/check-public-safety.mjs --root .
 node scripts/check-public-safety.mjs --root . --git
+node scripts/check-public-safety.mjs --range origin/main..HEAD
 ```
 
 ## 文档

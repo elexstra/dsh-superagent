@@ -26,7 +26,17 @@ import { contractId } from '../src/core/index.ts'
 const NOW = '2026-12-19T12:00:00.000Z'
 let directory: string
 let store: Store
-beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-cycle-')); store = new Store(join(directory, 'orchestrator.sqlite')) })
+/**
+ * The clock the Store's retention reads (`metricDays` / `sheetDays`). It starts on this spec's fixed calendar (`NOW`)
+ * so sheets added before `rsiOf()` are trimmed relative to that calendar, not to the day the suite happens to run;
+ * `rsiOf` then points it at the loop's injected clock for the rest of the scenario.
+ */
+let storeClock: () => number = () => Date.parse(NOW)
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-cycle-'))
+  storeClock = () => Date.parse(NOW)
+  store = new Store(join(directory, 'orchestrator.sqlite'), () => {}, () => storeClock())
+})
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
 
 /** 高风险落点（权限与准入围栏，按影响面判高）：默认用它，让评审类用例仍走前厅；中低风险的直通另用 `autoPathOf`。 */
@@ -54,6 +64,8 @@ const stuckSheet = (seq: number, fingerprints: string[]): MaintenanceSheetView =
     unresolved: fingerprints.map(fingerprint => ({ fingerprint, probeId: 'session.stale-ticket', summary: `${fingerprint} 卡住` })) } })
 const rsiOf = (clock: () => string, extra: { sheetBatchSize?: number; staleMs?: number; executorLive?: (ticketId: string) => boolean
   fileLines?: (path: string) => number | undefined; rescanArchitecture?: () => Promise<ArchitectureSnapshot | undefined> } = {}) => {
+  // The Store's retention follows the loop's clock: sheets written at 12-10 stay while the scenario lives in December.
+  storeClock = () => Date.parse(clock())
   const relayed: { id: string; text: string }[] = []
   const front: { id: string; text: string }[] = []
   const triggers: Trigger[] = []
@@ -1360,6 +1372,8 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     // and `list()` returns the survivors. Move that clock so the cutoff falls inside the baseline window, then seed
     // only what retention would keep: the store the loop reads is the retained one, not a mocked one.
     vi.useFakeTimers()
+    // This scenario trims against a moved wall clock: follow the fake timer until `rsiOf` takes over.
+    storeClock = () => Date.now()
     try {
       vi.setSystemTime(new Date('2027-03-01T00:00:00.000Z'))
       // The cutoff is 2026-12-01: a row older than it is deleted by the very next save, which this proves first.

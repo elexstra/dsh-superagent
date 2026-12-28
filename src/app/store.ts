@@ -85,9 +85,12 @@ export class Store implements Repositories {
    * Opens or creates the SQLite database at `path`, migrating a schema 10 database to this version's schema in a single
    * transaction; a schema 11 database opens directly, its new tables created idempotently.
    * @param report - Receives errors thrown by `afterCommit` callbacks without failing the committed transaction.
+   * @param now - Milliseconds since the epoch for retention cutoffs (`metricDays`, `sheetDays`); defaults to the real
+   * clock in a two-argument construction. Tests that drive the maintenance history on a fixed calendar pass the same
+   * clock they inject into the loop, so retention trims relative to the dates under test instead of today.
    * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (12), or when migration fails; in every case the database file is left unchanged and the SQLite handle is closed so a later attempt in the same process can open it.
    */
-  constructor(path: string, private readonly report: (error: unknown) => void = () => {}) {
+  constructor(path: string, private readonly report: (error: unknown) => void = () => {}, private readonly now: () => number = Date.now) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.read = storeReads(this.db)
@@ -431,7 +434,7 @@ export class Store implements Repositories {
       /** Upserts one day's metrics and deletes days older than the retention. */
       save: (day: MaintenanceMetricDay): void => {
         this.db.prepare('INSERT INTO maintenance_metric VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET value=excluded.value').run(day.date, JSON.stringify(day))
-        const cutoff = new Date(Date.now() - MAINTENANCE_RETENTION.metricDays * 86_400_000).toISOString().slice(0, 10)
+        const cutoff = new Date(this.now() - MAINTENANCE_RETENTION.metricDays * 86_400_000).toISOString().slice(0, 10)
         this.db.prepare('DELETE FROM maintenance_metric WHERE day < ?').run(cutoff)
       },
       /** Oldest first, which is the order the rolling windows sum them in. */
@@ -518,7 +521,7 @@ export class Store implements Repositories {
    * before deleting it. Idempotent: a day already archived accumulates the counts of the rows trimmed later.
    */
   private archiveSheets(): void {
-    const cutoff = new Date(Date.now() - MAINTENANCE_RETENTION.sheetDays * 86_400_000).toISOString()
+    const cutoff = new Date(this.now() - MAINTENANCE_RETENTION.sheetDays * 86_400_000).toISOString()
     const beyond = `started < ? OR id NOT IN (SELECT id FROM maintenance_sheet ORDER BY seq DESC LIMIT ?)`
     const doomed = this.db.prepare(`SELECT value FROM maintenance_sheet WHERE ${beyond}`).all(cutoff, MAINTENANCE_RETENTION.sheets) as { value: string }[]
     if (!doomed.length) return

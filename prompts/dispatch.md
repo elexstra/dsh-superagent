@@ -24,6 +24,7 @@ Do not substitute a GitHub comment for the IM delivery of an IM-origin ticket's 
 Do not repeat a previously communicated milestone merely because another report or CI notification arrived.
 
 The host queues a brief PR closure/merge notice to the ticket's IM threads before ending tracking; on GitHub, the PR shows it, and so do the issues and PRs it references.
+Where the repository authorizes auto-merge, CI and review passing complete the merge without waiting for the user to approve it; merge notices keep the same rules and are never repeated.
 Do not send a second terminal notification.
 Do not dispatch a worker for the merge notice.
 A prior PR-submission notice is not a merge announcement.

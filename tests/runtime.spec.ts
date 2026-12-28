@@ -1473,7 +1473,8 @@ it('leaves GitHub merge requirements to task authorization without a hardcoded l
   expect(runtime.ticketEnvironment(ticket).map(variable => variable.key)).not.toContain('DSH_SUPERAGENT_GITHUB_MERGE_ACCOUNT')
   expect(ticket.mandate).not.toHaveProperty('autoMergeLineLimit')
   const delivery = bundledSkills.github.content
-  expect(delivery).toContain('不自动合并 PR、关闭 Issue 或改写已有提交历史')
+  expect(delivery).toContain('仓库或任务授权自动 PR 与自动合并时')
+  expect(delivery).toContain('未获授权、以及仓库清单或任务说明中列为禁止的仓库仍不自动合并、不关闭 Issue、不改写已有提交历史')
   expect(delivery).toContain('当前任务的明确授权和允许的工具权限')
   expect(delivery).not.toContain('200 lines')
   expect(runtime.prompts.preview(runtime.prompts.current().config).worker).not.toContain('gh-merge')

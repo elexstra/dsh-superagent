@@ -35,12 +35,12 @@
 - 提交前运行测试/构建（如果有），失败就不提交。
 - 最小改动：不顺手格式化、改名、升级依赖；发现的其他问题记下来告诉用户。
 - 提交说明遵循 Conventional Commits：`<type>(<模块>): <中文说明>`，例如 `feat(order): 支持按标签筛选`。
-- 用户没有要求时，不 push、不改写历史、不删分支、不提交密钥或 `.env`。
+- 默认不主动 push；但本仓及明确授权自动 PR 与自动合并的仓库，修改按「特性分支提交 → 三道硬闸（脱敏扫描零命中、检索并关联相关 Issue/讨论、前后验证证据）→ 开 PR → CI 与复核全绿后自动合并 → 本地 main 对齐」交付。任何情况下不直接向 `main` 裸推、不改写既有历史、不提交密钥或 `.env`；未获授权的仓库仍须用户明确要求才 push。
 
 ## 开发派工与构建
 
 - 一张工单一个 `git worktree`，从当前的干净提交开出；不在共享 checkout 的工作区里并行改动，也不在别人的未提交改动上开发或构建。
-- `lib/` 是构建产物，部署只有一个入口：`node scripts/deploy-lib.mjs deploy --ticket <工单>`（查当前归属用 `node scripts/deploy-lib.mjs status`）。它在一把锁内完成合流 `main`（ff-only）→ 从 `main` 构建 → 对齐共享 checkout → 安装 → 记账；不变量（互斥与持有者、只从 main、台账归属、共享 checkout 只承载 lib）写在 `scripts/deploy-lib.mjs` 的头注释里，不在这里复述。禁止绕过入口直接复制、镜像或 robocopy `lib/`，也不在共享 checkout `vendor/superagent-general` 里跑 `pnpm build` / `pnpm check`。报告写明构建所用的提交与产物。
+- `lib/` 是构建产物，部署只有一个入口：`node scripts/deploy-lib.mjs deploy --ticket <工单>`（查当前归属用 `node scripts/deploy-lib.mjs status`）。它在一把锁内 `git fetch origin` → 本地 `main` 只做 ff-only 对齐 `origin/main`（本地领先或分叉即拒绝）→ 从 `main` 构建 → 对齐共享 checkout → 安装 → 记账；来源是特性分支时，必须已在 `origin/main` 里且有可查的已合并 PR，否则拒绝。不变量与恢复命令（互斥与持有者、只从 main、台账归属、共享 checkout 只承载 lib）写在 `scripts/deploy-lib.mjs` 的头注释里，不在这里复述。禁止绕过入口直接复制、镜像或 robocopy `lib/`，也不在共享 checkout `vendor/superagent-general` 里跑 `pnpm build` / `pnpm check`。报告写明构建所用的提交与产物。
 - 提交只含本工单的文件：不 `--amend`、不改写既有历史、不用 `git add -A` / `git add .`，不带入别人暂存的文件。
 - 共享 checkout 与它开出的每个 worktree 共用仓库级 `core.autocrlf=input`（2026-11-29 设置，落在 `.git/config`）。分布用 `git ls-files --eol` 现算（按 `i/lf`、`i/crlf`、`w/lf`、`w/crlf` 计数）：树内本来就是 CRLF 的只有这 12 个文件——`prompts/admission.md`、`prompts/work.md`、`src/app/passes.ts`、`src/app/runtime.ts`、`src/core/assignments.ts`、`src/core/engine.ts`、`src/core/tickets.ts`、`src/executor/dsh.ts`、`src/policy.ts`、`tests/panel-settings.spec.tsx`、`tests/passes.spec.ts`、`tests/policy.spec.ts`；这 12 个按原字节保留，Git 不转换它们，改动时不要 `git add --renormalize`、不要把行尾批量改成 LF。工作树里的 CRLF 副本对应的树内是 LF，它们只在比较与提交时归一为 LF，所以 `git status` 只报真实改动；也不要在共享 checkout 里把 CRLF 批量转成 LF 充作修复，或改回 `true`/`false`。选 `input` 而非 `true`，是因为它不改写 checkout 出的工作树字节——`true` 会在 checkout 时改写成 CRLF，`false` 会让那些副本全显示成改动。新 worktree 继承该配置，无需逐个设置；提交后用 `git ls-files --eol <path>` 确认入库状态。
 

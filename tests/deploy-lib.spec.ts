@@ -41,6 +41,7 @@ interface LedgerEntry {
 
 let root: string
 let repo: string
+let origin: string
 let mainWt: string
 let srcWt: string
 const children: ChildProcess[] = []
@@ -94,10 +95,16 @@ function commitInSource(): void {
   sh(srcWt, 'add', 'work.txt')
   sh(srcWt, 'commit', '-qm', 'work')
 }
+/** Land the feature branch on origin/main the way a merged PR does: feature → main, then push. */
+function mergeFeatureIntoOrigin(): void {
+  sh(mainWt, 'merge', '--ff-only', 'feature')
+  sh(mainWt, 'push', '-q', 'origin', 'main')
+}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'deploy lib '))
   repo = join(root, 'shared')
+  origin = join(root, 'origin.git')
   mainWt = join(root, 'main-wt')
   srcWt = join(root, 'src-wt')
   mkdirSync(repo)
@@ -108,20 +115,54 @@ beforeEach(() => {
   writeFileSync(join(repo, 'build-fake.mjs'), FAKE_BUILD)
   writeFileSync(join(repo, '.gitignore'), 'lib/\n')
   writeFileSync(join(repo, 'README.md'), '# fixture\n')
+  // The deploy script is tracked in every worktree, so deploying from the main worktree is a real case.
+  mkdirSync(join(repo, 'scripts'))
+  cpSync(SCRIPT, join(repo, 'scripts', 'deploy-lib.mjs'))
   sh(repo, 'add', '.')
   sh(repo, 'commit', '-qm', 'init')
+  // A bare origin carries the remote main: the GitHub-shaped URL is rewritten to the local bare repo, so
+  // fetch/push stay offline while the origin URL still names a GitHub repository for the gh gate.
+  sh(root, 'init', '-q', '--bare', origin)
+  sh(repo, 'remote', 'add', 'origin', 'https://github.com/acme/deploy-fixture.git')
+  sh(repo, 'config', `url.file:///${origin.replaceAll('\\', '/')}/.insteadOf`, 'https://github.com/acme/deploy-fixture.git')
+  sh(repo, 'push', '-q', 'origin', 'main')
   // The shared checkout stays detached; main lives in its own worktree, as on the real machine.
   sh(repo, 'checkout', '-q', '--detach')
   sh(repo, 'worktree', 'add', '-q', mainWt, 'main')
   sh(repo, 'worktree', 'add', '-q', '-b', 'feature', srcWt, 'main')
-  mkdirSync(join(srcWt, 'scripts'))
-  cpSync(SCRIPT, join(srcWt, 'scripts', 'deploy-lib.mjs'))
   // proper-lockfile resolves through this link, the way the real worktrees resolve it.
   symlinkSync(join(ROOT, 'node_modules'), join(root, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
-  // A stub package manager keeps each deploy fast and independent of the machine's pnpm; it only accepts `build`.
+  // Stub package manager and gh keep each deploy fast, offline and independent of the machine: the package
+  // manager only accepts `build`, and gh answers the merged-PR query from the environment.
   mkdirSync(join(root, 'bin'))
-  if (process.platform === 'win32') writeFileSync(join(root, 'bin', 'pnpm.cmd'), '@echo off\r\nif not "%1"=="build" exit /b 1\r\nnode build-fake.mjs\r\n')
-  else writeFileSync(join(root, 'bin', 'pnpm'), '#!/bin/sh\n[ "$1" = build ] || exit 1\nexec node build-fake.mjs\n', { mode: 0o755 })
+  if (process.platform === 'win32') {
+    writeFileSync(join(root, 'bin', 'pnpm.cmd'), '@echo off\r\nif not "%1"=="build" exit /b 1\r\nnode build-fake.mjs\r\n')
+    writeFileSync(join(root, 'bin', 'gh.cmd'), [
+      '@echo off',
+      'if not "%FAKE_GH_LOG%"=="" echo %* >>"%FAKE_GH_LOG%"',
+      'if "%FAKE_GH_RESULT%"=="empty" goto empty',
+      'if "%FAKE_GH_EXIT%"=="1" goto fail',
+      'echo [{"number":7,"url":"https://github.com/acme/deploy-fixture/pull/7","mergedAt":"2026-01-01T00:00:00Z"}]',
+      'exit /b 0',
+      ':empty',
+      'echo []',
+      'exit /b 0',
+      ':fail',
+      'echo gh: not authenticated 1>&2',
+      'exit /b 1',
+      '',
+    ].join('\r\n'))
+  } else {
+    writeFileSync(join(root, 'bin', 'pnpm'), '#!/bin/sh\n[ "$1" = build ] || exit 1\nexec node build-fake.mjs\n', { mode: 0o755 })
+    writeFileSync(join(root, 'bin', 'gh'), [
+      '#!/bin/sh',
+      'if [ -n "$FAKE_GH_LOG" ]; then echo "$@" >> "$FAKE_GH_LOG"; fi',
+      'if [ "$FAKE_GH_EXIT" = "1" ]; then echo "gh: not authenticated" >&2; exit 1; fi',
+      'if [ "$FAKE_GH_RESULT" = "empty" ]; then echo "[]"; exit 0; fi',
+      'echo \'[{"number":7,"url":"https://github.com/acme/deploy-fixture/pull/7","mergedAt":"2026-01-01T00:00:00Z"}]\'',
+      '',
+    ].join('\n'), { mode: 0o755 })
+  }
 })
 /**
  * A loaded suite can make spawning git and the deploy script far slower than the 20 s default: in a fully loaded
@@ -150,14 +191,24 @@ afterEach(async () => {
 
 deployTest('installs the main build, and the ledger matches the installed files', () => {
   commitInSource()
-  const result = run()
+  mergeFeatureIntoOrigin()
+  const ghLog = join(root, 'gh-args.txt')
+  const result = run(['deploy', '--ticket', 'ticket-1'], { FAKE_GH_LOG: ghLog })
   expect(result.status, result.stderr).toBe(0)
   expect(result.stdout).toContain('已部署')
+  // The feature source is deployed only after the merged-PR gate found its PR on the remote.
+  expect(result.stdout).toContain('来源分支 feature 已合并')
+  const ghArgs = readFileSync(ghLog, 'utf8')
+  expect(ghArgs).toContain('pr list')
+  expect(ghArgs).toContain('--repo acme/deploy-fixture')
+  expect(ghArgs).toContain('--head feature')
+  expect(ghArgs).toContain('--state merged')
   const entries = ledger()
   expect(entries).toHaveLength(1)
   const entry = entries[0]!
   expect(entry.ticket).toBe('ticket-1')
   expect(entry.build.commit).toBe(sh(repo, 'rev-parse', 'main'))
+  expect(entry.build.commit).toBe(sh(repo, 'rev-parse', 'origin/main'))
   const built = files(join(mainWt, 'lib'))
   expect(entry.files).toEqual(built)
   expect(entry.index).toBe(built['index.js'])
@@ -172,6 +223,7 @@ deployTest('installs the main build, and the ledger matches the installed files'
 
 deployTest('status warns and exits non-zero when shared checkout has tracked dirty changes', () => {
   commitInSource()
+  mergeFeatureIntoOrigin()
   expect(run().status).toBe(0)
   // Dirty a tracked file in the shared checkout (lib/ is gitignored, so touch a tracked file).
   writeFileSync(join(repo, 'README.md'), 'dirty\n')
@@ -188,10 +240,13 @@ deployTest('status warns and exits non-zero when shared checkout has tracked dir
 
 deployTest('refuses a second deployment while one holds the lock, and reports the holder', async () => {
   commitInSource()
+  mergeFeatureIntoOrigin()
   const started = join(root, 'build-started')
   const release = join(root, 'release-build')
   const child = spawn(process.execPath, [join(srcWt, 'scripts', 'deploy-lib.mjs'), 'deploy', '--ticket', 'ticket-1'], {
-    cwd: srcWt, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, FAKE_BUILD_HOLD: release, FAKE_BUILD_STARTED: started },
+    cwd: srcWt, stdio: ['ignore', 'pipe', 'pipe'],
+    // The stubs on root/bin must reach this child too: the feature source needs the fake gh, and builds use the fake pnpm.
+    env: { ...process.env, PATH: `${join(root, 'bin')}${delimiter}${process.env.PATH}`, FAKE_BUILD_HOLD: release, FAKE_BUILD_STARTED: started },
   })
   children.push(child)
   const output: string[] = []
@@ -218,6 +273,8 @@ deployTest('reclaims a stale lock left by a crashed holder', () => {
   writeFileSync(join(control, 'holder.json'), `${JSON.stringify({ ticket: 'crashed', pid: 999_999, startedAt: '2026-01-01T00:00:00.000Z' })}\n`)
   const old = (Date.now() - 10 * 60_000) / 1000
   utimesSync(lockDir, old, old)
+  commitInSource()
+  mergeFeatureIntoOrigin()
   const result = run()
   expect(result.status, result.stderr).toBe(0)
   expect(result.stdout).toContain('已部署')
@@ -226,8 +283,6 @@ deployTest('reclaims a stale lock left by a crashed holder', () => {
 })
 
 deployTest('refuses to deploy from the shared checkout itself, before taking the lock', () => {
-  mkdirSync(join(repo, 'scripts'))
-  cpSync(SCRIPT, join(repo, 'scripts', 'deploy-lib.mjs'))
   const result = runIn(repo, join(repo, 'scripts', 'deploy-lib.mjs'))
   expect(result.status, result.stderr).toBe(1)
   expect(result.stderr).toContain('来源 worktree 就是共享 checkout')
@@ -249,14 +304,16 @@ deployTest('refuses a detached source at the main tip, before taking the lock', 
   expect(existsSync(join(repo, '.git', 'superagent-deploy'))).toBe(false)
 })
 
-deployTest('deploys a detached source that is ahead of main', () => {
+deployTest('refuses a detached source ahead of main, before taking the lock, and points at the PR path', () => {
   commitInSource()
   sh(srcWt, 'checkout', '-q', '--detach')
   const result = run()
-  expect(result.status, result.stderr).toBe(0)
-  expect(result.stdout).toContain('已部署')
-  expect(ledger()).toHaveLength(1)
-  expect(ledger()[0]!.source.branch).toBe('(detached)')
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stderr).toContain('detached HEAD')
+  expect(result.stderr).toContain('无法证明改动已经 PR 合并')
+  expect(ledger()).toEqual([])
+  expect(existsSync(join(repo, 'lib'))).toBe(false)
+  expect(existsSync(join(repo, '.git', 'superagent-deploy'))).toBe(false)
 })
 
 /**
@@ -281,7 +338,7 @@ deployTest('refuses when no worktree has main checked out, and names the command
   expect(existsSync(join(repo, '.git', 'superagent-deploy'))).toBe(false)
 })
 
-deployTest('refuses to merge or build when the main worktree is dirty', () => {
+deployTest('refuses to build when the main worktree is dirty', () => {
   writeFileSync(join(mainWt, 'README.md'), 'dirty\n')
   const result = run()
   expect(result.status).toBe(1)
@@ -290,6 +347,7 @@ deployTest('refuses to merge or build when the main worktree is dirty', () => {
 
 deployTest('refuses deploy when shared checkout has tracked dirty changes, with recovery guidance', () => {
   commitInSource()
+  mergeFeatureIntoOrigin()
   writeFileSync(join(repo, 'README.md'), 'dirty\n')
   const result = run()
   expect(result.status, result.stderr).toBe(1)
@@ -305,6 +363,7 @@ deployTest('refuses deploy when shared checkout has tracked dirty changes, with 
 
 deployTest('refuses a build that main moved past', () => {
   commitInSource()
+  mergeFeatureIntoOrigin()
   const result = run(['deploy', '--ticket', 'ticket-1'], { FAKE_BUILD_ADVANCE_MAIN: '1' })
   expect(result.status).toBe(1)
   expect(result.stderr).toContain('main 在构建期间前进')
@@ -314,6 +373,7 @@ deployTest('refuses a build that main moved past', () => {
 
 deployTest('detects a lib overwritten outside the entry point, and only --force overrides it, recorded in the ledger', () => {
   commitInSource()
+  mergeFeatureIntoOrigin()
   expect(run().status).toBe(0)
   const indexPath = join(repo, 'lib', 'index.js')
   writeFileSync(indexPath, 'bypass\n')
@@ -330,4 +390,72 @@ deployTest('detects a lib overwritten outside the entry point, and only --force 
   expect(entries[1]!.forced?.diff.join('\n')).toContain('index.js')
   expect(files(join(repo, 'lib'))).toEqual(files(join(mainWt, 'lib')))
   expect(run(['status']).status).toBe(0)
+})
+
+deployTest('refuses a local main ahead of origin/main, and names the PR workflow that fixes it', () => {
+  writeFileSync(join(mainWt, 'local-only.txt'), 'local\n')
+  sh(mainWt, 'add', 'local-only.txt')
+  sh(mainWt, 'commit', '-qm', 'local only')
+  const result = run()
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stderr).toContain('领先或分叉于 origin/main')
+  expect(result.stderr).toContain('本地 main 不得含未进入 origin/main 的提交')
+  expect(result.stderr).toContain('git fetch origin && git merge --ff-only origin/main')
+  expect(ledger()).toEqual([])
+  expect(existsSync(join(repo, 'lib'))).toBe(false)
+})
+
+deployTest('fast-forwards a local main behind origin/main before building', () => {
+  commitInSource()
+  mergeFeatureIntoOrigin()
+  // Roll the local branch back: origin/main is ahead now, and the deploy must align before building.
+  sh(mainWt, 'reset', '--hard', 'HEAD~1')
+  const result = run()
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout).toContain('对齐本地 main → origin/main')
+  expect(sh(mainWt, 'rev-parse', 'HEAD')).toBe(sh(repo, 'rev-parse', 'origin/main'))
+  expect(ledger()[0]!.build.commit).toBe(sh(repo, 'rev-parse', 'origin/main'))
+})
+
+deployTest('refuses a feature branch with commits not in origin/main, even when gh reports a merged PR', () => {
+  commitInSource()
+  const result = run()
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stderr).toContain('有未进入 origin/main')
+  expect(result.stderr).toContain('git fetch origin && git merge --ff-only origin/main')
+  expect(ledger()).toEqual([])
+  expect(existsSync(join(repo, 'lib'))).toBe(false)
+})
+
+deployTest('refuses a feature branch whose commits are in origin/main but has no merged PR on the remote', () => {
+  commitInSource()
+  mergeFeatureIntoOrigin()
+  const result = run(['deploy', '--ticket', 'ticket-1'], { FAKE_GH_RESULT: 'empty' })
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stderr).toContain('没有已合并的 PR')
+  expect(result.stderr).toContain('acme/deploy-fixture')
+  expect(ledger()).toEqual([])
+  expect(existsSync(join(repo, 'lib'))).toBe(false)
+})
+
+deployTest('refuses when gh fails, instead of treating the merge as proved', () => {
+  commitInSource()
+  mergeFeatureIntoOrigin()
+  const result = run(['deploy', '--ticket', 'ticket-1'], { FAKE_GH_EXIT: '1' })
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stderr).toContain('gh pr list 失败')
+  expect(result.stderr).toContain('gh: not authenticated')
+  expect(ledger()).toEqual([])
+  expect(existsSync(join(repo, 'lib'))).toBe(false)
+})
+
+deployTest('builds directly from the main worktree, without asking gh for a PR', () => {
+  const ghLog = join(root, 'gh-args.txt')
+  const result = runIn(mainWt, join(mainWt, 'scripts', 'deploy-lib.mjs'), ['deploy', '--ticket', 'ticket-1'], { FAKE_GH_LOG: ghLog })
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout).toContain('来源 worktree 在 main 分支')
+  expect(existsSync(ghLog)).toBe(false)
+  expect(ledger()).toHaveLength(1)
+  expect(ledger()[0]!.source.branch).toBe('main')
+  expect(ledger()[0]!.build.commit).toBe(sh(repo, 'rev-parse', 'origin/main'))
 })

@@ -937,3 +937,100 @@ it('end-to-end: no-channel attention ask lands in front hall; dragon_decide sett
   // withdraw 删除 pending receipt（见 store.receipts.withdraw）；已发出的 sent 不受影响。
   expect(store.receipts.get(pendingAsk.id)).toBeUndefined()
 })
+
+it('re-delivers a missing attention ask for an existing attention once to front hall; router gets none; repeat is idempotent; awaiting_owner contract unchanged', async () => {
+  const h = await frontHost('session-front')
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 无渠道契约来源工单：channels=[]，来源 trigger 无 channel（现场形态）。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+  const attentionId = withAttention(h, ticket.id, '要不要继续？')
+  // attention 契约已存在且处于 awaiting_owner（签名唤醒已发过/已读过的现场形态）。
+  const contract = store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id })).contract
+  store.contracts.update(contract.id, { status: 'awaiting_owner' })
+  // before: 无 attention ask receipt（历史缺口，f0c37a7f 形态）。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
+
+  ;(h.runtime as unknown as { reconcileAttentionAsks(): void }).reconcileAttentionAsks()
+  await h.runtime.outbox.sent()
+
+  const receipt = store.receipts.get(key('attention-reply', attentionId))
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: '要不要继续？' })
+  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
+  // Router(masterId) 没收到。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
+  // 契约仍 awaiting_owner（补投只补 ask，不改契约状态）。
+  expect(store.contracts.get(contract.id)?.status).toBe('awaiting_owner')
+
+  // 重复 pass 不重投。
+  ;(h.runtime as unknown as { reconcileAttentionAsks(): void }).reconcileAttentionAsks()
+  await h.runtime.outbox.sent()
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toHaveLength(1)
+})
+
+it('sends a new attention ask with askCount in id when attentionDue re-asks', async () => {
+  const h = await frontHost('session-front')
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 无渠道契约来源工单（现场形态）。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+  const attentionId = withAttention(h, ticket.id, '要不要继续？')
+  store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
+
+  // ask#1 已经送达（模拟已投递）。
+  const ask1 = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
+  await h.runtime.outbox.sent()
+  const ask1Id = key('attention-reply', attentionId)
+  expect(ask1.id).toBe(ask1Id)
+  expect(store.receipts.get(ask1Id)).toMatchObject({ status: 'sent' })
+
+  // 让 attention 到期重问（>24h）。
+  const current = store.tickets.get(ticket.id)!
+  store.tickets.save({ ...current, attention: { ...current.attention!, lastAskedAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() } })
+
+  h.runtime.engine.attentionDue()
+  await h.runtime.outbox.sent()
+
+  const after = store.tickets.get(ticket.id)!
+  expect(after.attention?.askCount).toBe(2)
+  const ask2Id = key('attention-reply', attentionId, '2')
+  const ask2 = store.receipts.get(ask2Id)
+  expect(ask2).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: '要不要继续？' })
+  expect(ask2?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
+  // ask#1 仍在。
+  expect(store.receipts.get(ask1Id)).toMatchObject({ status: 'sent' })
+  // Router 无。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
+  // attention 契约只有 1 条（按 attention.id 幂等，不因重问重复）。
+  expect(store.contracts.list().filter(c => c.kind === 'attention' && c.sourceTicketId === ticket.id)).toHaveLength(1)
+})
+
+it('delivers first attention ask automatically on new attention (no manual orchestrator_reply); contract wake coexists', async () => {
+  const h = await frontHost('session-front')
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 无渠道契约来源工单（契约来源现场形态）。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+
+  // 新建 attention：不手工调 orchestrator_reply。
+  h.runtime.engine.attention(ticket.id, 'Desktop too?')
+  await h.runtime.outbox.sent()
+
+  const attention = store.tickets.get(ticket.id)!.attention!
+  const askId = key('attention-reply', attention.id)
+  const receipt = store.receipts.get(askId)
+  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: 'Desktop too?' })
+  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
+  // Router(masterId) 没收到。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
+  // 契约签名唤醒也存在（并存，不互相替代）。
+  const contracts = store.contracts.list().filter(c => c.kind === 'attention' && c.sourceTicketId === ticket.id)
+  expect(contracts).toHaveLength(1)
+  expect(contracts[0]?.dedupeKey).toBe(`attention:${ticket.id}:${attention.id}`)
+})

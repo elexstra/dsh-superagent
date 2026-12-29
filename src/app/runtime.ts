@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { lockSync } from 'proper-lockfile'
-import { Engine, attentionMatter, contractOf, contractWake, followupTailMatter, key, latestAssignment, maintenanceTicket, reasonText, staleContractStatus, unclaimedFollowups, unclaimedFollowupsOf, type ContractMatter, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, attentionMatter, contractOf, contractWake, followupTailMatter, key, latestAssignment, maintenanceTicket, reasonText, staleContractStatus, unclaimedFollowups, unclaimedFollowupsOf, type Attention, type ContractMatter, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { packageRoot } from '../infra/paths.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -483,6 +483,7 @@ export class Runtime extends Service implements SourceHost {
             const asked = store.tickets.get(event.data.ticketId)
             const matter = asked ? attentionMatter(asked) : undefined
             if (matter) this.reportMatter(matter)
+            if (asked) this.deliverAttentionAsk(asked)
           }
           // A person's message that reached an open ticket is the ticket's; the main Session hears of it in the same transaction,
           // and of one for an ended ticket once it resumes, unless it routed the message there itself.
@@ -540,6 +541,7 @@ export class Runtime extends Service implements SourceHost {
           for (const ticketId of this.engine.settleStaleAttention()) void this.executor.swarmTick(ticketId)
           await this.reconcileCandidates()
           this.reconcileContracts()
+          this.reconcileAttentionAsks()
           this.reconcileMaintenanceReports()
         },
         reconcileExecutor: () => this.executor.reconcile(),
@@ -778,6 +780,7 @@ export class Runtime extends Service implements SourceHost {
     for (const ticket of this.store.tickets.list()) {
       for (const matter of [attentionMatter(ticket), followupTailMatter(ticket)]) if (matter) this.reportMatter(matter)
     }
+    for (const ticket of this.store.tickets.open()) this.deliverAttentionAsk(ticket)
     this.reconcileContracts()
     // A reload can drop the review notice of a report that arrived mid-restart: re-raise it for every open ticket whose
     // latest assignment reported ready, blocked or failed (a notice already delivered is deduplicated by request id).
@@ -1115,6 +1118,33 @@ export class Runtime extends Service implements SourceHost {
           + '只有最新报告是 ready 后才能用 orchestrator_maintenance_close 关单，确需人拍板的按既有提问流程上报。')
       }
     }
+  }
+
+  private attentionAskId(attention: Attention): string {
+    const count = attention.askCount ?? 1
+    return count > 1 ? key('attention-reply', attention.id, String(count)) : key('attention-reply', attention.id)
+  }
+
+  /**
+   * Delivers the ask for a ticket's current attention to the front hall (or the owner channel) once: the receipt
+   * under the ask's deterministic id is the only gate, so a restart, reconcile, or a repeated event never sends the
+   * same ask again. The ask is the question itself; contracts carry the signature wake and are not touched here.
+   */
+  private deliverAttentionAsk(ticket: Ticket): void {
+    const attention = ticket.attention
+    if (!attention) return
+    const id = this.attentionAskId(attention)
+    if (this.store.receipts.get(id)) return
+    try {
+      this.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: attention.question, text: attention.question })
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent: delivering attention ask for %s failed: %s', ticket.id, String(error))
+    }
+  }
+
+  /** Re-delivers any open ticket attention whose ask has no receipt yet (startup/reconcile 补投). */
+  private reconcileAttentionAsks(): void {
+    for (const ticket of this.store.tickets.open()) this.deliverAttentionAsk(ticket)
   }
 
   /**

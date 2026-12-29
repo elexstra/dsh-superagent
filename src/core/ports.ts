@@ -87,9 +87,10 @@ export interface Executor {
 /**
  * A message for a Channel; `ticketId` names the Ticket it is for, when there is one. `lifecycle` marks the chain's own
  * state — a ticket opened or ended — rather than an answer to the person, so a conversation the person reads the chain in
- * takes its decisions only.
+ * takes its decisions only. `attentionId` names the exact attention the message asks about, so a front-hall duplicate gate
+ * can match that attention's contract without masking a later fresh attention on the same ticket.
  */
-export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; lifecycle?: true; purpose?: 'acknowledgement' | 'answer' | 'result' | 'attention' | 'followup' }
+export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; lifecycle?: true; purpose?: 'acknowledgement' | 'answer' | 'result' | 'attention' | 'followup'; attentionId?: string }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'
 /** The messages queued for Channels; the Engine queues them inside its commands, and a sender delivers them later. */

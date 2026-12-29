@@ -123,31 +123,35 @@ export class Replies extends EnginePart {
       : request.purpose === 'followup' ? internalChannel(ticket && this.sourceChannel(ticket), ticket, this.options.mainChannel?.())
       : internalChannel(asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined), ticket, this.options.mainChannel?.())
     if (!channel) throw new UserError('noChannel')
-    // 2026-12-24 / 2026-12-28（工单 7e31acbd）：followup_tail 已由契约总线直达前厅信箱（runtime.reportMatter → contracts + front inbox）。
-    // 若目标还是前厅主会话（mainConversations），再经 outbox 发一遍纯文本就是双发；对应契约存在（任意状态）即硬闸。
-    // attention 的契约签名只是唤醒，不是可回答的 ask；attention ask 必须继续走 outbox 投到前厅会话，不能被这道闸吞掉。
-    if (request.purpose === 'followup' && ticket && this.frontContractDuplicate(ticket.id, channel)) {
+    // followup_tail and attention are surfaced to the front hall through the contract bus. Re-sending the same plain
+    // text to a front main session duplicates it; gate on an existing contract (any status). A later fresh attention on
+    // the same ticket has a new attention id, so it is not masked by an older contract. Non-front channels still
+    // receive the plain-text reply.
+    if (ticket && (request.purpose === 'followup' || request.purpose === 'attention')
+      && this.frontContractDuplicate(ticket.id, channel, request.purpose, attention?.id)) {
       return { id, status: 'dropped', reused: existing !== undefined, reason: 'contractBusDuplicate' }
     }
     // 结案的 `result` 回执报的是这条链的终点，不是回答人的问题：它和开单回执一样是链条状态（`lifecycle`），目标是主会话时
-    // 由 Outbox 在源头丢弃；`answer` 与 `attention` 不带这个标记，照旧送达（2026-12-05）。
+    // 由 Outbox 在源头丢弃；`answer` 不带这个标记，照旧送达（2026-12-05）。
     this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', purpose: request.purpose, ...ticket ? { ticketId: ticket.id } : {},
+      ...attention ? { attentionId: attention.id } : {},
       ...request.purpose === 'result' ? { lifecycle: true } : {} })
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)
     }
-    // 源头丢弃的消息没有 receipt（见 Outbox.send）：`answer` 与 `attention` 总会入队，报 `pending`；`result` 的目标是主会话时
+    // 源头丢弃的消息没有 receipt（见 Outbox.send）：`answer` 与前厅外的 `attention` 正常入队，报 `pending`；`result` 的目标是主会话时
     // 就是这种丢弃，报 `dropped` 才是它的实际结局，工具也不会等一条不会发生的投递。
     return { id, status: this.options.outbox.status(id) ?? (request.purpose === 'result' ? 'dropped' : 'pending'), reused: existing !== undefined }
   }
-  /** Whether this followup_tail would duplicate a contract the front main session already has on the bus. */
-  private frontContractDuplicate(ticketId: string, channel: ChannelRef): boolean {
+  /** Whether this reply would duplicate a contract the front main session already has on the bus. */
+  private frontContractDuplicate(ticketId: string, channel: ChannelRef, purpose: 'followup' | 'attention', attentionId?: string): boolean {
     if (channel.source !== 'session') return false
     const session = channel.address.sessionId
     if (session === undefined) return false
-    const mains = this.options.mainConversations()
-    return mains.has(session) && (this.options.hasContract?.(ticketId, 'followup_tail') ?? false)
+    if (!this.options.mainConversations().has(session)) return false
+    if (purpose === 'followup') return this.options.hasContract?.(ticketId, 'followup_tail') ?? false
+    return !!attentionId && (this.options.hasContract?.(ticketId, 'attention', attentionId) ?? false)
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }

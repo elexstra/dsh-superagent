@@ -577,9 +577,8 @@ const channelOutbox: Probe = { id: 'channel.outbox', category: 'channel', run(de
 } }
 
 /**
- * 2026-12-24（工单 3ad2c09d）/ 2026-12-28（工单 7e31acbd）收窄：followup_tail 的契约总线是前厅唯一投递路径。
- * `followup` 目标前厅主会话、且同事项 followup_tail 契约已存在时，任何一条经 outbox 的纯文本都是双发。
- * attention 的契约签名只是唤醒，attention ask 必须走 outbox 投到前厅可回答路线——不算双发，不在此扫描。
+ * followup_tail 与 attention 都经契约总线送达前厅：目标前厅主会话、且同事项契约已存在时，任何一条经 outbox 的
+ * 纯文本都是双发。attention 按 receipt 对应的 attentionId 精确匹配同一条契约，不误伤同工单后续全新 attention。
  * 判据与闸门一致（`src/app/outbox.ts` 的 `contractBusDuplicate`）。
  *
  * 扫的是**已落 receipt 的全部状态**（`sent` 才是真双发发生的那一刻，只看待发的 `waiting()` 只能看见还没出门的一半），
@@ -592,19 +591,27 @@ const channelFrontContractDuplicate: Probe = { id: 'channel.front-contract-dupli
   const front = frontSessions(deps.sources, masterId)
   if (!front.size) return undefined
   const scanned = deps.store.receipts.recent(FRONT_CONTRACT_SCAN).filter(r => {
-    if (r.purpose !== 'followup') return false
+    if (r.purpose !== 'followup' && r.purpose !== 'attention') return false
     if (r.channel.source !== 'session' || r.ticketId === undefined) return false
     const sessionId = r.channel.address.sessionId
     if (sessionId === undefined || !front.has(sessionId)) return false
     return !(r.status === 'dropped' && r.dropped?.reason === 'contractBusDuplicate')
   })
-  if (!scanned.length) return healthy(this, at, `前厅会话 ${[...front].join(',')}：最近 ${FRONT_CONTRACT_SCAN} 条 receipt 里没有向前厅投递的 followup 纯文本`)
-  const bad = scanned.filter(r => deps.store.contracts.bySource(r.ticketId!, 'followup_tail').length > 0)
-  if (!bad.length) return healthy(this, at, `前厅会话 ${[...front].join(',')}：${scanned.length} 条向前厅的 followup receipt，同事项契约均不存在`)
-  return bad.map(r => finding(this, at, { severity: 'mismatch', summary: `契约已存在但 outbox 仍向前厅投递过 followup 纯文本（${r.status}）`,
-    evidence: `outbox ${r.id} → ${r.channel.source}:${r.channel.thread} ticket=${r.ticketId} purpose=${r.purpose} status=${r.status}`
-      + `${r.dropped ? ` dropped=${r.dropped.reason}` : ''}；同事项 followup_tail 契约已存在（contract bus 应是唯一通道）`,
-    fingerprint: `channel:front-contract-duplicate:${r.id}` }))
+  if (!scanned.length) return healthy(this, at, `前厅会话 ${[...front].join(',')}：最近 ${FRONT_CONTRACT_SCAN} 条 receipt 里没有向前厅投递的 followup/attention 纯文本`)
+  const bad = scanned.filter(r => {
+    if (r.purpose === 'followup') return deps.store.contracts.bySource(r.ticketId!, 'followup_tail').length > 0
+    // attention: only the same attention id's contract counts (a later fresh attention must not be flagged).
+    const attentionId = r.attentionId
+    return !!attentionId && !!deps.store.contracts.byDedupe(`attention:${r.ticketId}:${attentionId}`)
+  })
+  if (!bad.length) return healthy(this, at, `前厅会话 ${[...front].join(',')}：${scanned.length} 条向前厅的 followup/attention receipt，同事项契约均不存在`)
+  return bad.map(r => {
+    const kind = r.purpose === 'attention' ? 'attention' : 'followup_tail'
+    return finding(this, at, { severity: 'mismatch', summary: `契约已存在但 outbox 仍向前厅投递过 ${r.purpose} 纯文本（${r.status}）`,
+      evidence: `outbox ${r.id} → ${r.channel.source}:${r.channel.thread} ticket=${r.ticketId} purpose=${r.purpose} status=${r.status}`
+        + `${r.dropped ? ` dropped=${r.dropped.reason}` : ''}；同事项 ${kind} 契约已存在（contract bus 应是唯一通道）`,
+      fingerprint: `channel:front-contract-duplicate:${r.id}` })
+  })
 } }
 
 /** Measures the three roles' fixed prefix against `LIMITS.staticPrefix`, warning before the red line. */

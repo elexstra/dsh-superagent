@@ -204,14 +204,14 @@ describe('inspection probes', () => {
   })
 
   /**
-   * 2026-12-24（工单 3ad2c09d）/ 2026-12-28（工单 7e31acbd）收窄：判据与闸门一致——契约在（任意状态）+ 目标前厅主会话 + purpose 是 followup_tail。
-   * attention ask 是前厅可回答路线（契约签名只是唤醒，不是 ask），不再算双发；探针只报 followup_tail。
+   * followup_tail 与 attention 都经契约总线送达前厅：同事项契约已存在时，发往前厅主会话的 outbox 纯文本是双发。
+   * attention 按 receipt 对应的 attentionId 精确匹配，不误伤同工单后续全新 attention。
    * 扫的是已落 receipt 的全部状态：待发（pending）与已发（sent）都算，sent 才是真双发发生的那一刻。
    */
-  it('channel: flags a delivered followup_tail receipt to the front main session when the same-matter contract exists (attention ask is not flagged)', async () => {
+  it('channel: flags front-hall followup/attention duplicates when the same-matter contract exists (exact attention match)', async () => {
     store.set(KV.runtime.masterId, 'master')
     store.saveSettings({ ...store.settings(), sources: { session: { enabled: true, config: { replySessionId: 'front' } } } })
-    // Same matter contract exists (the contract bus already carries it).
+    // Same matter contracts exist (the contract bus already carries them).
     store.contracts.save({ id: 'c1', dedupeKey: 'followup-tail:ticket-1', kind: 'followup_tail', status: 'open',
       sourceTicketId: 'ticket-1', summary: 'tail', facts: 'f', createdAt: NOW })
     store.contracts.save({ id: 'c2', dedupeKey: 'attention:ticket-1:att-1', kind: 'attention', status: 'open',
@@ -221,20 +221,27 @@ describe('inspection probes', () => {
     const pending = { id: 'r1', channel: { source: 'session', thread: 'front', address: { sessionId: 'front' } },
       text: 'dup', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'followup' as const }
     store.receipts.add(pending)
-    // attention ask 已经出门：这是前厅可回答路线，不是双发（契约签名不是 ask）。
+    // attention ask 已经出门：同一 attentionId 的契约已存在，属于前厅双发。
     const sent = { id: 'r2', channel: { source: 'session', thread: 'front', address: { sessionId: 'front' } },
-      text: 'dup2', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const }
+      text: 'dup2', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const, attentionId: 'att-1' }
     store.receipts.add(sent)
     store.receipts.settle(sent, 'sent')
+    // 同工单后续全新 attention（不同 attentionId）不被旧契约误伤。
+    const fresh = { id: 'r4', channel: { source: 'session', thread: 'front', address: { sessionId: 'front' } },
+      text: 'fresh', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'attention' as const, attentionId: 'att-2' }
+    store.receipts.add(fresh)
     // 非前厅会话（独立 session）即使契约在也不是双发。
     const side = { id: 'r3', channel: { source: 'session', thread: 'session-side', address: { sessionId: 'session-side' } },
       text: 'side', kind: 'reply' as const, ticketId: 'ticket-1', status: 'pending' as const, purpose: 'followup' as const }
     store.receipts.add(side)
     const bad = await probe()
-    expect(bad.map(item => item.fingerprint)).toEqual(['channel:front-contract-duplicate:r1'])
-    expect(bad[0]).toMatchObject({ severity: 'mismatch' })
-    expect(bad[0]!.evidence).toContain('status=pending')
-    expect(bad[0]!.evidence).toContain('ticket=ticket-1')
+    expect(bad.map(item => item.fingerprint).sort()).toEqual(['channel:front-contract-duplicate:r1', 'channel:front-contract-duplicate:r2'])
+    const byId = Object.fromEntries(bad.map(item => [item.fingerprint, item]))
+    expect(byId['channel:front-contract-duplicate:r1']).toMatchObject({ severity: 'mismatch' })
+    expect(byId['channel:front-contract-duplicate:r1']!.evidence).toContain('status=pending')
+    expect(byId['channel:front-contract-duplicate:r1']!.evidence).toContain('ticket=ticket-1')
+    expect(byId['channel:front-contract-duplicate:r2']!.evidence).toContain('purpose=attention')
+    expect(byId['channel:front-contract-duplicate:r2']!.evidence).toContain('同事项 attention 契约已存在')
   })
 
   it('channel: does not report the duplicate its own gate blocked, nor one whose contract is gone', async () => {

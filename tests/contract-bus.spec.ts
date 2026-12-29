@@ -587,7 +587,7 @@ it('places a follow-up of a root-placed source under maintenance, not in the tic
   expect(dirname(followup.directory)).not.toBe(root)
 })
 
-it('blocks a followup_tail plain-text reply to the front main session when the contract exists, but delivers an attention ask to the front (contract remains)', async () => {
+it('blocks a followup_tail plain-text reply to the front main session when the contract exists, and blocks an attention ask duplicate for the same attention (contract remains)', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   // Repoint the origin to the front main session so reply routing resolves to the front session.
@@ -611,16 +611,14 @@ it('blocks a followup_tail plain-text reply to the front main session when the c
   const stillBlocked = h.runtime.engine.reply({ purpose: 'followup', ticketId: ticket.id, text: '回前厅 again' })
   expect(stillBlocked).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
 
-  // attention contract exists -> the ask is still deliverable to the front main session (the contract wake is not the ask).
+  // attention contract exists for this exact attention -> front-hall plain-text ask is a duplicate (contract bus is the only front-hall path).
   const t2 = h.runtime.store.tickets.get(ticket.id)!
   h.runtime.store.tickets.save({ ...t2, attention: { id: 'att-1', question: '要不要继续？', askedAt: '2026-12-24T00:00:00.000Z', lastAskedAt: '2026-12-24T00:00:00.000Z', triggerId: origin.id, askCount: 1 } })
   const attentionContract = h.runtime.store.contracts.save(envelope(`attention:${ticket.id}:att-1`, { kind: 'attention', sourceTicketId: ticket.id })).contract
   const ask = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
   await h.runtime.outbox.sent()
-  expect(ask.reason).not.toBe('contractBusDuplicate')
-  const receipt = h.runtime.store.receipts.get(ask.id)
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
-  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
+  expect(ask).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(h.runtime.store.receipts.get(key('attention-reply', 'att-1'))).toBeUndefined()
   expect(h.runtime.store.contracts.get(attentionContract.id)?.status).toBe('open')
 })
 
@@ -786,7 +784,7 @@ it('falls back to the ticket Session or the main Session when the source channel
   expect(internalChannel(privateGithub, ticket, main)).toEqual(privateGithub)
 })
 
-it('delivers a no-channel attention ask to the front hall session (not dropped as contractBusDuplicate)', async () => {
+it('blocks a no-channel attention ask to the front hall session when the same attention contract exists', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
@@ -798,14 +796,13 @@ it('delivers a no-channel attention ask to the front hall session (not dropped a
   store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
   const reply = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
   await h.runtime.outbox.sent()
-  // 改前抛 UserError('noChannel')；上一轮回落到 main=masterId（Router）后又被契约硬闸落成 dropped。现在 mainChannel=frontSession，attention ask 真正投递到前厅。
-  expect(reply.reason).not.toBe('contractBusDuplicate')
-  const receipt = store.receipts.get(reply.id)
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
-  expect(receipt?.channel.address.sessionId).toBe('session-front')
+  // 契约总线已承载该 attention：前厅主会话不再收到 outbox 纯文本重复投递。
+  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.get(reply.id)).toBeUndefined()
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
 })
 
-it('routes attention ask to frontSession (replySessionId), not masterId (router)', async () => {
+it('routes a no-channel attention ask to frontSession (replySessionId) and gates the front-hall duplicate (router gets nothing)', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
@@ -815,23 +812,18 @@ it('routes attention ask to frontSession (replySessionId), not masterId (router)
   store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
   const attentionId = withAttention(h, ticket.id, '要不要继续？')
   store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
-  const sendSpy = vi.spyOn(h.runtime.outbox, 'send')
   const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '要不要继续？', text: '要不要继续？' }) as { status: string; reason?: string }
   await h.runtime.outbox.sent()
-  // mainChannel 必须是 frontSession（replySessionId），不是 Router(masterId)。
-  const askCall = sendSpy.mock.calls.find(([msg]) => (msg as { purpose?: string }).purpose === 'attention')
-  expect(askCall).toBeDefined()
-  expect((askCall![0] as { channel: { address: { sessionId?: string } } }).channel.address.sessionId).toBe('session-front')
-  expect(reply.status).toBe('sent')
-  expect(reply.reason).not.toBe('contractBusDuplicate')
-  const receipt = store.receipts.get(key('attention-reply', attentionId))
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention' })
-  expect(receipt?.channel.address.sessionId).toBe('session-front')
+  // mainChannel 回退到 frontSession（replySessionId），命中前厅契约去重闸；Router(masterId) 不会收到。
+  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.get(key('attention-reply', attentionId))).toBeUndefined()
   // Router(masterId) 没收到这条 ask。
   expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
+  // 前厅主会话也没有 outbox 纯文本投递。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
 })
 
-it('delivers no-channel contract-source attention ask to front hall; repeat is idempotent; no leak to router/github', async () => {
+it('gates a no-channel contract-source attention ask at front hall (contract bus only); repeat is idempotent; no leak to router/github', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
@@ -844,27 +836,23 @@ it('delivers no-channel contract-source attention ask to front hall; repeat is i
 
   const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '要不要继续？', text: '请确认是否继续' }) as { status: string; reason?: string }
   await h.runtime.outbox.sent()
-  expect(reply.status).not.toBe('dropped')
-  expect(reply.reason).not.toBe('contractBusDuplicate')
-
-  const receipt = store.receipts.get(key('attention-reply', attentionId))
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: '请确认是否继续' })
-  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
+  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.get(key('attention-reply', attentionId))).toBeUndefined()
 
   // Router(masterId) 没有这条 ask。
   expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
   // 不外泄到 GitHub/公开渠道。
   expect(store.receipts.recent(100).filter(r => r.channel.source === 'github')).toEqual([])
 
-  // 重复调用/engine.reply 幂等（id 稳定、只一条）。
+  // 重复调用/engine.reply 幂等（同一 id、同一去重结果，不产生 outbox receipt）。
   const again = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '请确认是否继续' })
   await h.runtime.outbox.sent()
   expect(again.id).toBe(key('attention-reply', attentionId))
-  expect(again.reused).toBe(true)
-  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toHaveLength(1)
+  expect(again).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toHaveLength(0)
 })
 
-it('falls back attention ask to masterId when replySessionId is not configured', async () => {
+it('treats masterId as front hall when replySessionId is not configured (attention duplicate gated, no outbox plain text)', async () => {
   const h = await frontHost() // no replySessionId
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
@@ -875,13 +863,12 @@ it('falls back attention ask to masterId when replySessionId is not configured',
   store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
   const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '要不要继续？', text: '请确认是否继续' }) as { status: string; reason?: string }
   await h.runtime.outbox.sent()
-  expect(reply.status).not.toBe('dropped')
-  const receipt = store.receipts.get(key('attention-reply', attentionId))
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention' })
-  expect(receipt?.channel.address.sessionId).toBe(h.runtime.masterId)
+  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.get(key('attention-reply', attentionId))).toBeUndefined()
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
 })
 
-it('end-to-end: no-channel attention ask lands in front hall; dragon_decide settles contract, clears attention, wakes review, binds replyTriggerId', async function() {
+it('end-to-end: front-hall attention is contract-only (no outbox duplicate); dragon_decide settles contract, clears attention, wakes review, binds replyTriggerId', async function() {
   const h = await frontHost('session-front', { sessionIds: [{ id: 'session-front', owner: true }] })
   await h.ctx.parallel('agent/created', { agent: h.agents.get('session-front') } as never)
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
@@ -897,13 +884,12 @@ it('end-to-end: no-channel attention ask lands in front hall; dragon_decide sett
   // 确保 review 会话存在，这样 wakeContractTicket 会走 toReview=true。
   await openSession(h, `review-${ticket.id}`)
 
-  // ask 落前厅（replySessionId=session-front），不落 Router(masterId)。
+  // 前厅由契约总线承载该 attention；orchestrator_reply 不再向前厅 outbox 重复投递纯文本。
   const ask = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: '桌面端也要吗？', text: '桌面端也要吗？' }) as { status: string; reason?: string }
   await h.runtime.outbox.sent()
-  expect(ask.status).not.toBe('dropped')
-  const askReceipt = store.receipts.get(key('attention-reply', attentionId))
-  expect(askReceipt).toMatchObject({ status: 'sent', purpose: 'attention' })
-  expect(askReceipt?.channel.address.sessionId).toBe('session-front')
+  expect(ask).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.get(key('attention-reply', attentionId))).toBeUndefined()
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
   expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
 
   // 前厅会话用 dragon_decide 回答 attention 契约（带一个回合，结束时 finishAssistantTurn）。
@@ -927,18 +913,18 @@ it('end-to-end: no-channel attention ask lands in front hall; dragon_decide sett
   expect(answered.status).toBe('answered')
   expect(answered.resolution).toMatchObject({ verdict: 'authorize_ticket', resultTicketId: ticket.id, replyTriggerId: 'assistant-reply-e2e-1' })
 
-  // withdraw 语义：未发出的 pending ask 被撤回；已发出的不受影响。
-  expect(store.receipts.get(key('attention-reply', attentionId))).toMatchObject({ status: 'sent' })
+  // withdraw 语义：未发出的 pending ask 被撤回（settleAttention 清理的是该 attention 的 ask id）。
   const attentionId2 = withAttention(h, ticket.id, '还有别的吗？', '2026-12-24T01:00:00.000Z')
-  store.contracts.save(envelope(`attention:${ticket.id}:${attentionId2}`, { kind: 'attention', sourceTicketId: ticket.id }))
-  const pendingAsk = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '还有别的吗？', text: '还有别的吗？' })
-  expect(store.receipts.get(pendingAsk.id)?.status).toBe('pending')
+  const pendingId = key('attention-reply', attentionId2)
+  h.runtime.store.atomic(() => {
+    h.runtime.store.receipts.add({ id: pendingId, channel: { source: 'session', thread: 'side-session', address: { sessionId: 'side-session' } }, text: '还有别的吗？', kind: 'reply', purpose: 'attention', ticketId: ticket.id, attentionId: attentionId2 })
+  })
+  expect(h.runtime.store.receipts.get(pendingId)?.status).toBe('pending')
   h.runtime.engine.settleAttention(ticket.id, attentionId2)
-  // withdraw 删除 pending receipt（见 store.receipts.withdraw）；已发出的 sent 不受影响。
-  expect(store.receipts.get(pendingAsk.id)).toBeUndefined()
+  expect(h.runtime.store.receipts.get(pendingId)).toBeUndefined()
 })
 
-it('re-delivers a missing attention ask for an existing attention once to front hall; router gets none; repeat is idempotent; awaiting_owner contract unchanged', async () => {
+it('does not re-deliver a missing attention ask to front hall when the attention contract is awaiting_owner; reconcile is a no-op; router gets none', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
@@ -950,27 +936,24 @@ it('re-delivers a missing attention ask for an existing attention once to front 
   // attention 契约已存在且处于 awaiting_owner（签名唤醒已发过/已读过的现场形态）。
   const contract = store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id })).contract
   store.contracts.update(contract.id, { status: 'awaiting_owner' })
-  // before: 无 attention ask receipt（历史缺口，f0c37a7f 形态）。
+  // before: 无 attention ask receipt（历史缺口）。
   expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
 
   ;(h.runtime as unknown as { reconcileAttentionAsks(): void }).reconcileAttentionAsks()
   await h.runtime.outbox.sent()
 
-  const receipt = store.receipts.get(key('attention-reply', attentionId))
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: '要不要继续？' })
-  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
-  // Router(masterId) 没收到。
+  // 前厅主会话不补发 outbox 纯文本（契约总线是唯一前厅通道）；契约仍 awaiting_owner。
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
   expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
-  // 契约仍 awaiting_owner（补投只补 ask，不改契约状态）。
   expect(store.contracts.get(contract.id)?.status).toBe('awaiting_owner')
 
-  // 重复 pass 不重投。
+  // 重复 pass 仍无副作用。
   ;(h.runtime as unknown as { reconcileAttentionAsks(): void }).reconcileAttentionAsks()
   await h.runtime.outbox.sent()
-  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toHaveLength(1)
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toHaveLength(0)
 })
 
-it('sends a new attention ask with askCount in id when attentionDue re-asks', async () => {
+it('does not send a front-hall outbox re-ask when attentionDue re-asks (contract bus remains the only front path)', async () => {
   const h = await frontHost('session-front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
@@ -981,12 +964,12 @@ it('sends a new attention ask with askCount in id when attentionDue re-asks', as
   const attentionId = withAttention(h, ticket.id, '要不要继续？')
   store.contracts.save(envelope(`attention:${ticket.id}:${attentionId}`, { kind: 'attention', sourceTicketId: ticket.id }))
 
-  // ask#1 已经送达（模拟已投递）。
+  // ask#1 已经被契约总线承载（前厅不走 outbox 纯文本）。
   const ask1 = h.runtime.engine.reply({ purpose: 'attention', ticketId: ticket.id, question: '要不要继续？', text: '要不要继续？' })
   await h.runtime.outbox.sent()
   const ask1Id = key('attention-reply', attentionId)
-  expect(ask1.id).toBe(ask1Id)
-  expect(store.receipts.get(ask1Id)).toMatchObject({ status: 'sent' })
+  expect(ask1).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(store.receipts.get(ask1Id)).toBeUndefined()
 
   // 让 attention 到期重问（>24h）。
   const current = store.tickets.get(ticket.id)!
@@ -997,20 +980,19 @@ it('sends a new attention ask with askCount in id when attentionDue re-asks', as
 
   const after = store.tickets.get(ticket.id)!
   expect(after.attention?.askCount).toBe(2)
+  // 24h 重问不向前厅主会话补发 outbox 纯文本（无 ask#2 receipt）。
   const ask2Id = key('attention-reply', attentionId, '2')
-  const ask2 = store.receipts.get(ask2Id)
-  expect(ask2).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: '要不要继续？' })
-  expect(ask2?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
-  // ask#1 仍在。
-  expect(store.receipts.get(ask1Id)).toMatchObject({ status: 'sent' })
+  expect(store.receipts.get(ask2Id)).toBeUndefined()
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
   // Router 无。
   expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
   // attention 契约只有 1 条（按 attention.id 幂等，不因重问重复）。
   expect(store.contracts.list().filter(c => c.kind === 'attention' && c.sourceTicketId === ticket.id)).toHaveLength(1)
 })
 
-it('delivers first attention ask automatically on new attention (no manual orchestrator_reply); contract wake coexists', async () => {
+it('creates one attention contract on first trigger and does not outbox-duplicate to front hall; contract wake coexists', async () => {
   const h = await frontHost('session-front')
+  const front = vi.spyOn(h.runtime.sessions, 'front')
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const store = h.runtime.store
   // 无渠道契约来源工单（契约来源现场形态）。
@@ -1024,13 +1006,86 @@ it('delivers first attention ask automatically on new attention (no manual orche
 
   const attention = store.tickets.get(ticket.id)!.attention!
   const askId = key('attention-reply', attention.id)
-  const receipt = store.receipts.get(askId)
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id, text: 'Desktop too?' })
-  expect(receipt?.channel).toMatchObject({ source: 'session', address: { sessionId: 'session-front' } })
+  // 前厅由契约总线唯一通知：不向前厅主会话发送 outbox 纯文本。
+  expect(store.receipts.get(askId)).toBeUndefined()
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
   // Router(masterId) 没收到。
   expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.channel.address.sessionId === h.runtime.masterId)).toEqual([])
-  // 契约签名唤醒也存在（并存，不互相替代）。
+  // 契约签名唤醒存在（契约总线唯一前厅通道），且前厅只被唤醒 1 次。
   const contracts = store.contracts.list().filter(c => c.kind === 'attention' && c.sourceTicketId === ticket.id)
   expect(contracts).toHaveLength(1)
   expect(contracts[0]?.dedupeKey).toBe(`attention:${ticket.id}:${attention.id}`)
+  const wakes = front.mock.calls.filter(([requestId]) => String(requestId) === `contract:${contracts[0]!.id}`)
+  expect(wakes).toHaveLength(1)
+})
+
+it('does not let an old attention contract mask a fresh attention on the same ticket (scenario D)', async () => {
+  const h = await frontHost('session-front')
+  const front = vi.spyOn(h.runtime.sessions, 'front')
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 无渠道契约来源工单（前厅主会话形态）。
+  const { channel: _channel, ...channeless } = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save(channeless)
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [] })
+
+  // 前一个 attention 已解决：契约保留（answered），attention 已清空。
+  const oldId = withAttention(h, ticket.id, '旧问题？', '2026-12-24T00:00:00.000Z')
+  const oldContract = store.contracts.save(envelope(`attention:${ticket.id}:${oldId}`, { kind: 'attention', sourceTicketId: ticket.id })).contract
+  store.contracts.update(oldContract.id, { status: 'answered', resolution: { verdict: 'authorize_ticket', instruction: '继续' } })
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, attention: undefined })
+
+  front.mockClear()
+
+  // 同一工单后续全新 attention（新 attention.id）。
+  h.runtime.engine.attention(ticket.id, '新问题？')
+  await h.runtime.outbox.sent()
+
+  const fresh = store.tickets.get(ticket.id)!.attention!
+  expect(fresh.id).not.toBe(oldId)
+
+  // 新契约正常创建并唤醒前厅 1 次。
+  const contracts = store.contracts.list().filter(c => c.kind === 'attention' && c.sourceTicketId === ticket.id)
+  const freshContract = contracts.find(c => c.dedupeKey === `attention:${ticket.id}:${fresh.id}`)
+  expect(freshContract).toMatchObject({ status: 'open' })
+  const wakes = front.mock.calls.filter(([requestId]) => String(requestId) === `contract:${freshContract!.id}`)
+  expect(wakes).toHaveLength(1)
+
+  // 不双发 outbox：旧契约不误拦新 attention，新 attention 自己的前厅路径也只走契约总线。
+  expect(store.receipts.get(key('attention-reply', fresh.id))).toBeUndefined()
+  expect(store.receipts.recent(100).filter(r => r.purpose === 'attention' && r.ticketId === ticket.id)).toEqual([])
+
+  // 旧契约仍在（历史记录不被改写）。
+  expect(store.contracts.get(oldContract.id)?.status).toBe('answered')
+})
+
+it('delivers attention ask and 24h re-ask to an independent non-front session (scenario E)', async () => {
+  const h = await frontHost() // no replySessionId: masterId is the only front hall
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const store = h.runtime.store
+  // 来源是独立非前厅 session（不在 frontSessions 集合里；无 replySessionId 重定向）。
+  await h.controller.create({ sessionId: 'session-side' })
+  ;(h.agents.get('session-side') as unknown as { session: { header?: Record<string, unknown> } }).session.header = {}
+  const origin = store.triggers.get(ticket.origin.triggerId)!
+  store.triggers.save({ ...origin, channel: { source: 'session', thread: 'session-side', address: { sessionId: 'session-side' } } })
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, channels: [{ source: 'session', thread: 'session-side', address: { sessionId: 'session-side' } }] })
+
+  h.runtime.engine.attention(ticket.id, '需要确认一下？')
+  await h.runtime.outbox.sent()
+
+  const attention = store.tickets.get(ticket.id)!.attention!
+  const ask1Id = key('attention-reply', attention.id)
+  expect(store.receipts.get(ask1Id)).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
+  expect(store.receipts.get(ask1Id)?.channel.address.sessionId).toBe('session-side')
+
+  // 24h 重问也能正常送达非前厅会话。
+  store.tickets.save({ ...store.tickets.get(ticket.id)!, attention: { ...attention, lastAskedAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() } })
+  h.runtime.engine.attentionDue()
+  await h.runtime.outbox.sent()
+
+  const after = store.tickets.get(ticket.id)!.attention!
+  expect(after.askCount).toBe(2)
+  const ask2Id = key('attention-reply', attention.id, '2')
+  expect(store.receipts.get(ask2Id)).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
+  expect(store.receipts.get(ask2Id)?.channel.address.sessionId).toBe('session-side')
 })

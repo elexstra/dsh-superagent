@@ -388,9 +388,12 @@ export class Runtime extends Service implements SourceHost {
       // 硬闸问的是「这张工单的这类契约在不在」（任意状态），不是「最近的 N 件里有没有」：契约表没有保留期，
       // 按窗口回答会把它最旧的那件挤出去，闸门随之静默失效（2026-12-24 工单 3ad2c09d 退回项 1）。
       // `contracts.bySource` 按 kind + sourceTicketId 精确取，走表达式索引，不带条数上限。
-      // 2026-12-28（工单 7e31acbd）：只问 followup_tail。attention 的契约签名不是 ask，ask 必须另投前厅可回答路线。
-      const hasContract = (ticketId: string, kind: 'followup_tail'): boolean =>
-        store.contracts.bySource(ticketId, kind).length > 0
+      // followup_tail：同工单任一 followup_tail 契约存在即视为已占前厅。attention：只认当前 attention id 的精确
+      // dedupeKey（`attention:<ticketId>:<attentionId>`），避免同工单历史旧契约误拦后续全新 attention；任意状态都算存在。
+      const hasContract = (ticketId: string, kind: 'followup_tail' | 'attention', ref?: string): boolean =>
+        kind === 'attention'
+          ? !!ref && !!store.contracts.byDedupe(`attention:${ticketId}:${ref}`)
+          : store.contracts.bySource(ticketId, kind).length > 0
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, masterId, paused: () => this.paused(),
         mainConversations, hasContract,
         emit: event => { if (event.type === 'outbox.failed') this.maintenance?.onEvent(event.type) } })
@@ -1126,9 +1129,9 @@ export class Runtime extends Service implements SourceHost {
   }
 
   /**
-   * Delivers the ask for a ticket's current attention to the front hall (or the owner channel) once: the receipt
-   * under the ask's deterministic id is the only gate, so a restart, reconcile, or a repeated event never sends the
-   * same ask again. The ask is the question itself; contracts carry the signature wake and are not touched here.
+   * Delivers the plain-text ask for a ticket's current attention to non-front channels once: the receipt under the
+   * ask's deterministic id gates repeats, and the front-hall contract bus is the only front-hall path (Replies/Outbox
+   * drop a front-hall duplicate when that attention's contract already exists). The ask is the question itself.
    */
   private deliverAttentionAsk(ticket: Ticket): void {
     const attention = ticket.attention

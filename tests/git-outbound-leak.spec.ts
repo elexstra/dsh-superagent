@@ -88,9 +88,9 @@ it('sends lifecycle receipts to a private GitHub source only: no accept ack, no 
   expect(notice!.text).not.toContain('dsh-superagent')
 })
 
-it('delivers an attention ask for a public GitHub source to the front/main session, not to the public repository', async () => {
+it('keeps a public-GitHub-source attention on the front contract bus without leaking the plain-text ask to the repository', async () => {
   h = await startRuntime()
-  // The ask now goes through outbox to the front/main session (not dropped at contract gate); register a minimal session source for delivery.
+  // Register a minimal session source so outbox delivery would be possible if not gated.
   h.runtime.sources.register({ kind: 'session', title: { zh: '会话', en: 'Session' }, description: { zh: '', en: '' },
     schema: { parse: (v: unknown) => v, safeParse: (v: unknown) => ({ success: true as const, data: v }) },
     fields: [], health: [],
@@ -110,18 +110,14 @@ it('delivers an attention ask for a public GitHub source to the front/main sessi
     attention_check: 'cmd:x → 仍在' })
   await h.runtime.idle()
   // The orchestrator relays the blocked question as the ticket's attention: the contract bus records the attention,
-  // and the ask itself is delivered to the front hall session (replySessionId, else masterId) — never to the public repo.
+  // and the front hall reads it from the contract bus (no outbox plain-text duplicate to the front session).
   const reply = await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, human_action: 'Desktop too?', text: 'Desktop too?' }) as { status: string; reason?: string }
   await h.runtime.idle()
   const attention = h.runtime.store.tickets.get(ticket.id)!.attention!
-  // Contract bus carries the attention contract (front inbox wake); the ask is a separate deliverable to the front session.
   expect(h.runtime.store.contracts.list().some(c => c.kind === 'attention' && c.sourceTicketId === ticket.id)).toBe(true)
-  expect(reply.status).not.toBe('dropped')
-  expect(reply.reason).not.toBe('contractBusDuplicate')
-  const receipt = h.runtime.store.receipts.get(key('attention-reply', attention.id))
-  expect(receipt).toMatchObject({ status: 'sent', purpose: 'attention', ticketId: ticket.id })
-  expect(receipt?.channel.source).toBe('session')
-  expect(receipt?.channel.address.sessionId).toBe(h.runtime.masterId)
+  // The front-hall plain-text ask is gated by the existing attention contract (contract bus is the only front-hall path).
+  expect(reply).toMatchObject({ status: 'dropped', reason: 'contractBusDuplicate' })
+  expect(h.runtime.store.receipts.get(key('attention-reply', attention.id))).toBeUndefined()
   // Nothing reaches the public GitHub repository.
   expect(h.runtime.store.receipts.recent(100).filter(r => r.channel.source === 'github')).toEqual([])
 })

@@ -38,12 +38,15 @@ export interface EngineOptions {
    */
   mainChannel?: () => ChannelRef | undefined
   /**
-   * The Session conversations the person reads the chain in (masterId and replySessionId): a followup whose
-   * contract is already on the bus must not be delivered here as plain text too. Attention asks are deliverable.
+   * The Session conversations the person reads the chain in (masterId and replySessionId): a followup or attention
+   * whose contract is already on the bus must not be delivered here as plain text too.
    */
   mainConversations: () => ReadonlySet<string>
-  /** Whether a followup_tail contract exists for the ticket, in any status. */
-  hasContract?: (ticketId: string, kind: 'followup_tail') => boolean
+  /**
+   * Whether a contract of this kind exists for the ticket, in any status. For `attention`, `ref` is the current
+   * attention id and the check is exact (one contract per attention id), so a later fresh attention is not masked.
+   */
+  hasContract?: (ticketId: string, kind: 'followup_tail' | 'attention', ref?: string) => boolean
   /**
    * The receipt a review pass's completion owes the ticket's non-session channels (GitHub, Feishu), which have no Session
    * to read the chain from. The app layer writes their words and trims the title and summary to the IM word limit that the

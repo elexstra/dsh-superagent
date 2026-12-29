@@ -458,8 +458,13 @@ it('keeps one attention contract when the same question is asked again a day lat
   const { ticket } = await acceptedTicket()
   // 2026-12-20：review 不再替订单转等人工；这里直接落 attention，测重问逻辑本身。
   runtime.engine.attention(ticket.id, 'Desktop too?')
-  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Desktop too?', text: '要不要也改桌面端？' })).toEqual({ status: 'sent' })
+  await runtime.idle()
   const attention = runtime.store.tickets.get(ticket.id)!.attention!
+  const ask1Id = key('attention-reply', attention.id)
+  // ask#1 由 ticket.attention 事件自动投递（不再依赖手工 orchestrator_reply）；重复调用幂等。
+  expect(runtime.store.replyStatus(ask1Id)).toBe('sent')
+  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Desktop too?', text: '要不要也改桌面端？' })).toEqual({ status: 'sent' })
+  expect(runtime.store.replyStatus(ask1Id)).toBe('sent')
   const contracts = () => runtime.store.contracts.list().filter(item => item.kind === 'attention' && item.sourceTicketId === ticket.id)
   expect(contracts()).toHaveLength(1)
   // A day passed with no answer: the stored time alone says so, as it does after a restart.
@@ -468,12 +473,13 @@ it('keeps one attention contract when the same question is asked again a day lat
     attention: { ...attention, lastAskedAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() } })
   runtime.engine.attentionDue()
   await runtime.idle()
-  // 阶段三：重问只更新工单上的问次，契约按 attention id 幂等，不重复打扰，也不再发纯文本 relay。
+  // 重问只更新工单上的问次，契约按 attention id 幂等，不重复打扰，也不再发纯文本 relay；ask#2 自动送达。
   expect(runtime.store.tickets.get(ticket.id)!.attention!.askCount).toBe(2)
   expect(contracts()).toHaveLength(1)
   expect(relays(runtime.masterId)).toHaveLength(delivered)
-  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Desktop too?', text: '一天了，还在等你确认要不要改桌面端。' })).toEqual({ status: 'sent' })
   expect(runtime.store.replyStatus(key('attention-reply', attention.id, '2'))).toBe('sent')
+  // 重复调用仍幂等。
+  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Desktop too?', text: '一天了，还在等你确认要不要改桌面端。' })).toEqual({ status: 'sent' })
 })
 
 it('lists each ticket with the Threads it subscribes to, as their Sources describe them', async () => {

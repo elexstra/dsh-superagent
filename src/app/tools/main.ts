@@ -983,9 +983,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           const trigger = current ? host.store.triggers.get(current.origin.triggerId) : undefined
           const triggerRepo = typeof trigger?.meta.repository === 'string' ? trigger.meta.repository : undefined
           const ownRepo = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY?.trim()
-          const isGithub = trigger?.source === 'github'
-          const targetsOwnRepo = isGithub && !!ownRepo && (!triggerRepo || sameName(triggerRepo, ownRepo))
-          if (report?.changedFiles === true && targetsOwnRepo && ownRepo) {
+          // Gate all sources in the configured own-repo context (github/maintenance/contract/session/...);
+          // skip only when no repo context is configured or the trigger names a different repo.
+          const targetsOwnRepo = !!ownRepo && (!triggerRepo || sameName(triggerRepo, ownRepo))
+          if (report?.changedFiles === true && targetsOwnRepo) {
             const repo = triggerRepo ?? ownRepo
             const hasPrFollow = (current?.follows ?? []).some(follow => {
               const id = follow.thread.startsWith('github:') ? follow.thread.slice('github:'.length) : ''

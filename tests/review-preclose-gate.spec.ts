@@ -39,3 +39,76 @@ it('does not chase a review that already submitted its pre-close when an executo
   expect(bounces(review)).toEqual([])
   expect(ticket().pendingClose).toBeDefined()
 })
+
+it('blocks pre-close for maintenance-sourced own-repo changed-files ticket without PR follow', async () => {
+  const prev = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+  process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = 'elexstra/dsh-superagent'
+  try {
+    const one = await h.acceptedTicket(feishu('2', '@bot 修二'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    const trigger = h.runtime.store.triggers.get(ticket().origin.triggerId)!
+    ;(trigger as any).source = 'maintenance'
+    h.runtime.store.triggers.save(trigger)
+    const t = ticket()
+    const a = t.assignments[t.assignments.length - 1] as any
+    if (a) {
+      a.report = { state: 'ready', summary: 'done', at: new Date().toISOString(), changedFiles: true, verification: { command: 'echo ok', output: 'ok' } }
+      h.runtime.store.tickets.save(t)
+    }
+    const review = 'review-' + one.ticket.id
+    await expect(h.runTool(review, 'orchestrator_review_result', { ticket_id: one.ticket.id, passed: true })).rejects.toThrow(/no PR follow is bound/)
+    expect(ticket().pendingClose).toBeUndefined()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+    else process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = prev
+  }
+})
+
+it('allows pre-close when own-repo changed-files ticket has a PR follow bound', async () => {
+  const prev = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+  process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = 'elexstra/dsh-superagent'
+  try {
+    const one = await h.acceptedTicket(feishu('3', '@bot 修三'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    const trigger = h.runtime.store.triggers.get(ticket().origin.triggerId)!
+    ;(trigger as any).source = 'maintenance'
+    h.runtime.store.triggers.save(trigger)
+    const t = ticket()
+    const a = t.assignments[t.assignments.length - 1] as any
+    if (a) {
+      a.report = { state: 'ready', summary: 'done', at: new Date().toISOString(), changedFiles: true, verification: { command: 'echo ok', output: 'ok' } }
+      t.follows = [...(t.follows ?? []), { thread: 'github:11', own: true }]
+      h.runtime.store.tickets.save(t)
+    }
+    const review = 'review-' + one.ticket.id
+    await expect(h.runTool(review, 'orchestrator_review_result', { ticket_id: one.ticket.id, passed: true })).resolves.toMatchObject({ pending_close: true })
+    expect(ticket().pendingClose).toBeDefined()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+    else process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = prev
+  }
+})
+
+it('does not block pure-local changed-files ticket when no own-repo context is configured', async () => {
+  const prev = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+  delete process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+  try {
+    const one = await h.acceptedTicket(feishu('4', '@bot 修四'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    const trigger = h.runtime.store.triggers.get(ticket().origin.triggerId)!
+    ;(trigger as any).source = 'maintenance'
+    h.runtime.store.triggers.save(trigger)
+    const t = ticket()
+    const a = t.assignments[t.assignments.length - 1] as any
+    if (a) {
+      a.report = { state: 'ready', summary: 'done', at: new Date().toISOString(), changedFiles: true, verification: { command: 'echo ok', output: 'ok' } }
+      h.runtime.store.tickets.save(t)
+    }
+    const review = 'review-' + one.ticket.id
+    await expect(h.runTool(review, 'orchestrator_review_result', { ticket_id: one.ticket.id, passed: true })).resolves.toMatchObject({ pending_close: true })
+    expect(ticket().pendingClose).toBeDefined()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+    else process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = prev
+  }
+})

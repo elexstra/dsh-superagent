@@ -131,7 +131,7 @@ flowchart TD
 - 团队约定中已经保存的文本也会保留；需要新默认时，在对应段落恢复默认并保存。历史页可查看版本、载入旧配置，载入后还需保存才生效。
 - 更新提示无法抹去会话中已经读过的历史消息、旧技能或原工单派工内容。新任务更适合验证新默认，已有任务则需同时查看原始范围与后续输入。
 
-插件每轮固定注入的静态部分——组合后的默认提示词分段、内置技能注册行、本插件注册给各角色的工具说明——有统一的上限（`src/limits.ts` 的 `LIMITS.staticPrefix`），`tests/tax.spec.ts` 是唯一测量点，每次运行打印每个角色的实测与上限，超限即测试失败。三个角色同口径：orchestrator 与 worker 用组合提示词分段，review 用 `reviewPrompt` 加它拿到的 `REVIEW_TOOLS` 四个工具说明（review 会话不挂 `dsh-superagent-policy` 段、不注册技能）；`reviewPrompt` 里的工单范围是随单变化的输入，按固定占位计。宿主的系统提示、工具 schema 与会话历史不在内。2026-12-28 实测（基线 0fa700c，含本次提示词精简，`pnpm exec vitest run tests/tax.spec.ts`）：orchestrator 25952/28900 字符、31724/37900 字节（89.8%/83.7%）；worker 8496/10100 字符、13204/16600 字节（84.1%/79.5%）；review 3201/3950 字符、5813/6700 字节（81.0%/86.8%）。三个角色都在 `LIMITS.staticPrefix` 内，orchestrator 字符占比已低于 90% 的巡检告警线（`src/maintenance/thresholds.ts` 的 `TAX_PRESSURE`）：余量 orchestrator 10.2%/16.3%，worker 15.9%/20.5%，review 19.0%/13.2%。再往这几处加文字必须先删旧话，不得上调上限。
+插件每轮固定注入的静态部分——组合后的默认提示词分段、内置技能注册行、本插件注册给各角色的工具说明——有统一的上限（`src/limits.ts` 的 `LIMITS.staticPrefix`），`tests/tax.spec.ts` 是唯一测量点，每次运行打印每个角色的实测与上限，超限即测试失败。三个角色同口径：orchestrator 与 worker 用组合提示词分段，review 用 `reviewPrompt` 加它拿到的 `REVIEW_TOOLS` 四个工具说明（review 会话不挂 `dsh-superagent-policy` 段、不注册技能）；`reviewPrompt` 里的工单范围是随单变化的输入，按固定占位计。宿主的系统提示、工具 schema 与会话历史不在内。2026-12-30 实测（HEAD 03b53d9 + 本次修复，`pnpm exec vitest run tests/tax.spec.ts`）：orchestrator 26331/28900 字符、32103/37900 字节（91.1%/84.7%）；worker 8496/10100 字符、13204/16600 字节（84.1%/79.5%）；review 3244/3950 字符、5860/6700 字节（82.1%/87.5%）。三个角色都在 `LIMITS.staticPrefix` 内；orchestrator 字符占比 91.1% 已过 90% 巡检告警线（`src/maintenance/thresholds.ts` 的 `TAX_PRESSURE`，非本次变更引入）。余量 orchestrator 8.9%/15.3%，worker 15.9%/20.5%，review 17.9%/12.5%。再往这几处加文字必须先删旧话，不得上调上限。
 
 ## 0.2.2 的默认内容调整
 

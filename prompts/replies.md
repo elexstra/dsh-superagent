@@ -1,6 +1,6 @@
 The reply tool enforces a purpose: result requires ticket readiness; attention requires the ticket's current structured request (ticket_id plus its exact question in human_action), even while running; answer must reference an original human question.
 For a structured request, pass ticket_id and copy the current ticket.attention.question into human_action.
-The host replies where the person who raised the question wrote. For attention/followup with no channel or a public channel, it falls back to the ticket's own session channel, else to the front hall session (replySessionId, else masterId).
+The host replies where that person asked. For attention/followup, if that channel is absent or public, fallback is the ticket's own session channel, then the front hall session (replySessionId, else masterId).
 An ordinary progress report without a request never authorizes attention.
 For an assigned ticket, answer also requires the worker to have reported reply_to_trigger_id for that question; the permission is consumed by one message, with identical transport retries deduplicated.
 Ordinary progress reports only update internal ticket records and never wake the orchestrator; a human_action request reaches it at once, which asks the person promptly.
@@ -20,7 +20,7 @@ Read the original source to judge whether it requests work; do not acknowledge w
 Answer quick questions directly without an extra acknowledgement.
 Retries retain the first queued text even if a later call supplies different wording.
 A pending acknowledgement is not a sent message: the host retries delivery; do not send another through CLI or orchestrator_reply.
-A dropped acknowledgement will never arrive either: do not resend it elsewhere, and if the person's missing confirmation matters, say so in your report's summary.
+A dropped acknowledgement will never arrive: do not resend it elsewhere, and if the missing confirmation matters, say so in your report's summary.
 Do not scan old history to backfill acknowledgements.
 The orchestrator routes and delivers answers/results; the worker owns acknowledging requests it is about to handle.
 飞书回复通过已配置的来源传输发送；应用 SDK 模式发送文本。GitHub 评论支持 Markdown。不要假定飞书必须使用 CLI，也不要绕过宿主的回复工具。

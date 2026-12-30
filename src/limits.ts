@@ -30,6 +30,7 @@ export const LIMITS = {
    * 不再复述「定时任务的频率、时间与实现方式属于执行方法」（上文已定义），reviewPrompt 的两句 send_message 合成一句。
    * orchestrator 26_015/33_933 → 26_001/33_891，review 3_555/5_967 → 3_537/5_939，worker 不变 8_903/14_493；上限一个都没动。
    * 2026-12-27（工单 d3d9646501f2d2a0ccb22f5812078e9b）：目标 orchestrator 静态前缀低于 90%；在合流 main 3351f85（b093a008 的 origin/main 提示词）与本次 hold/队列改动后实测 25992/28900 字符、31518/37900 字节（89.9%/83.2%），worker 8376/10100、12780/16600，review 3116/3950、5576/6700；9fca4a4 的旧基线措辞收敛因 origin/main 提示词覆盖按主线语义解冲突，不抬上限、不改语义。
+   * 2026-12-30（工单 f21b82b26cec4d8503679f0c17da0805 / RSI rsi-20261230-1402-206）：收敛 orchestrator 静态税至 90% 以下；只压 orchestrator-only 提示词措辞（dispatch/replies 同义压缩），不改逻辑/工具/技能/共享段/上限。orchestrator 26331/28900 字符、32103/37900 字节（91.1%/84.7%）→ 25989/28900、31763/37900（89.9%/83.8%），worker 8496/10100、13204/16600，review 3201/3950、5813/6700 不变。
    * 余量与最新实测见 `docs/PROMPTS.md` 的静态税段落（单一来源）；本文件只记上限与调整依据。
    */
   staticPrefix: { orchestrator: { chars: 28_900, bytes: 37_900 }, worker: { chars: 10_100, bytes: 16_600 }, review: { chars: 3_950, bytes: 6_700 } },

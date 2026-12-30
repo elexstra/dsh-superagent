@@ -15,13 +15,21 @@ export const POLL_HORIZON_MS = 14 * 24 * 3600_000
  * A live Ticket keeps its Thread polled however quiet it is.
  */
 export const IDLE_SUBSCRIPTION_MS = 7 * 24 * 3600_000
-/** True when a subscribed thread has a live ticket or recent activity/completion within `IDLE_SUBSCRIPTION_MS`. */
+/**
+ * True when a subscribed thread has a live ticket, or recent last-trigger / ticket-end activity within
+ * `IDLE_SUBSCRIPTION_MS`. A missing `lastAt` is not counted as activity (thread creation is not a poll signal).
+ */
 export function polled(ctx: SourceContext, thread: Thread, now = Date.now()): boolean {
   const tickets = thread.subscriptions.map(id => ctx.tickets.get(id))
   if (tickets.some(ticket => !!ticket && liveTicket(ticket))) return true
-  const times = [thread.lastAt ?? thread.createdAt, ...tickets.map(ticket => ticket?.ended?.at ?? '')]
-    .map(Date.parse).filter(Number.isFinite)
-  return now - Math.max(...times) < IDLE_SUBSCRIPTION_MS
+  const times: number[] = []
+  const lastAt = Date.parse(thread.lastAt ?? '')
+  if (Number.isFinite(lastAt)) times.push(lastAt)
+  for (const ticket of tickets) {
+    const endedAt = Date.parse(ticket?.ended?.at ?? '')
+    if (Number.isFinite(endedAt)) times.push(endedAt)
+  }
+  return times.length > 0 && now - Math.max(...times) < IDLE_SUBSCRIPTION_MS
 }
 /** Steps a poll start timestamp back by 5 seconds so late-arriving remote events are not missed; deterministic trigger IDs deduplicate overlaps. */
 export const cursorAt = (started: string): string => new Date(Date.parse(started) - 5000).toISOString()

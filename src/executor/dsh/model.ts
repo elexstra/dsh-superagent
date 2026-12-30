@@ -35,8 +35,11 @@ export abstract class ExecutorModel extends ExecutorRounds {
     return true
   }
 
-  /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
-  private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
+  /**
+   * Schedules a worker turn retry with exponential backoff after a transient provider or network error.
+   * `asked` is the wait the provider itself named, which the retry keeps instead of burning a longer local backoff.
+   */
+  private resumeAfter(ticketId: string, assignmentId: string, error: unknown, asked?: number): void {
     const tries = this.transient.get(assignmentId)!
     const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
     this.resuming.add(assignmentId)
@@ -56,7 +59,7 @@ export abstract class ExecutorModel extends ExecutorRounds {
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => { this.failed(ticketId, String(failure), undefined, processErrorCode(failure)) }))
     }
-    this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+    this.after(asked ?? TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
   }
 
   /**
@@ -99,19 +102,23 @@ export abstract class ExecutorModel extends ExecutorRounds {
 
   /**
    * Handles a worker turn that died on `error`: a model failure that retrying cannot fix (or whose retry budget is
-   * spent) moves the Session down the executor chain and resumes it; otherwise the existing transient retry runs, and a
-   * spent budget writes the one failed report. An exhausted chain is reported with every entry and reason.
+   * spent, or whose provider asked for a wait beyond the budget) moves the Session down the executor chain and resumes it;
+   * otherwise the existing transient retry runs, and a spent budget writes the one failed report. An exhausted chain is
+   * reported with every entry and reason.
    */
   protected async workerError(ticket: Ticket, assignment: Assignment, agent: Agent, error: unknown): Promise<void> {
     if (this.host.closing()) return
-    const advance = isModelFailure(error) && (hardModelFailure(error) || (this.transient.get(assignment.id) ?? 0) >= TRANSIENT_TRIES)
+    const asked = retryAfterMs(error)
+    const advance = isModelFailure(error) && (hardModelFailure(error) || (this.transient.get(assignment.id) ?? 0) >= TRANSIENT_TRIES || asked !== undefined && asked > RETRY_AFTER_CAP_MS)
       ? await this.advanceModel(agent, error) : undefined
-    if (advance?.kind === 'switched') { this.transient.set(assignment.id, 1); this.resumeAfter(ticket.id, assignment.id, error); return }
+    if (advance?.kind === 'switched') { this.transient.set(assignment.id, 1); this.resumeAfter(ticket.id, assignment.id, error, 0); return }
     if (advance?.kind === 'exhausted') { this.failed(ticket.id, `${String(error)}; ${this.chainFailure(ticket.id, agent, advance.chain, advance.failures)}`, undefined, MODEL_CHAIN_EXHAUSTED); return }
-    if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+    // A provider that names a longer wait than the whole retry budget gets no retry at all: one failure, then stop.
+    if (asked !== undefined && asked > RETRY_AFTER_CAP_MS) { this.failed(ticket.id, `${String(error)}; the provider asked to wait ${Math.round(asked / 1000)} s, beyond the retry budget`, undefined, processErrorCode(error)); return }
+    if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error, asked); return }
     if (isModelFailure(error)) {
       const last = await this.advanceModel(agent, error)
-      if (last.kind === 'switched') { this.transient.set(assignment.id, 1); this.resumeAfter(ticket.id, assignment.id, error); return }
+      if (last.kind === 'switched') { this.transient.set(assignment.id, 1); this.resumeAfter(ticket.id, assignment.id, error, 0); return }
       if (last.kind === 'exhausted') { this.failed(ticket.id, `${String(error)}; ${this.chainFailure(ticket.id, agent, last.chain, last.failures)}`, undefined, MODEL_CHAIN_EXHAUSTED); return }
     }
     this.failed(ticket.id, String(error), undefined, processErrorCode(error))

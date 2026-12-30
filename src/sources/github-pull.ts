@@ -1,6 +1,6 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
 import { z } from 'zod'
-import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
+import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket, type Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { chineseText, sameName } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
@@ -76,6 +76,15 @@ export function relatedLinksMissing(body: string | null | undefined): boolean {
 }
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
+/** How a PR relates to a ticket: started from the ticket's source PR, or opened by the agent for the ticket's branch. */
+export function ticketPullMatch(ticket: Ticket, source: Trigger | undefined, pr: Pull, deployment: Pick<Deployment, 'github' | 'repository'>, repository?: string): { started: boolean; opened: boolean } {
+  const configured = repository ?? deployment.repository
+  const started = !ticket.origin.followupOf && source?.source === SOURCE && source.meta.isPr === true && source.meta.number === pr.number
+    && sameName(typeof (source.meta as Record<string, unknown>).repository === 'string' ? (source.meta as Record<string, unknown>).repository as string : deployment.repository, configured)
+  const opened = agentPull(pr, deployment, repository) && ticketBranch(ticket, pr.head.ref)
+  return { started, opened }
+}
+
 /**
  * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, enforcing that one PR binds to at most one open ticket.
  * Returns an error message when binding is rejected, or undefined when the PR is bound or when the PR is not open (which is not an error).
@@ -86,10 +95,7 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, reposi
   const source = ctx.triggers.get(ticket.origin.triggerId)
   // A follow-up ticket's origin names the conversation its source ticket belongs to; the PR that source started from is
   // not the follow-up's, which binds only a PR it opens itself.
-  const configured = repository ?? ctx.deployment.repository
-  const started = !ticket.origin.followupOf && source?.source === SOURCE && source.meta.isPr === true && source.meta.number === pr.number
-    && sameName(typeof source.meta.repository === 'string' ? source.meta.repository : ctx.deployment.repository, configured)
-  const opened = agentPull(pr, ctx.deployment, repository) && ticketBranch(ticket, pr.head.ref)
+  const { started, opened } = ticketPullMatch(ticket, source, pr, ctx.deployment, repository)
   if (!started && !opened) {
     const { login } = ctx.deployment.github
     return `PR does not belong to this ticket: use the source PR or a PR by ${login} from a branch whose last path segment is DSH_SUPERAGENT_NAME; omit pr_number when no PR exists`

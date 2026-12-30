@@ -7,6 +7,7 @@ import { ATTENTION_CHECK_MAX, ATTENTION_CLEARED, ATTENTION_HELD, ATTENTION_NONE,
   from '../../core/index.ts'
 import { latestReport } from '../../core/model.ts'
 import { IM_WORDS, NOTE_WORDS, sameName, wordCount } from '../../infra/text.ts'
+import { runAsWorker } from '../../infra/environment.ts'
 import { AssessmentSchema, EvalReadSchema, RoutedSplitSchema, SplitRequestsSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { reviewHistory, ReviewHistorySchema } from '../review-history.ts'
@@ -630,6 +631,34 @@ function dragonCommandTool(host: MainToolsHost): Tool {
   })
 }
 
+/** Parse a GitHub owner/repo from an https/ssh remote URL; returns the `owner/name` path or undefined. */
+function githubRepoOfRemote(remote: string): string | undefined {
+  const text = remote.trim()
+  const match = /^(?:https?:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^/\s]+\/[^/\s]+?)(?:\.git)?(?:\/)?$/i.exec(text)
+  return match?.[1]
+}
+
+/** Read the git origin remote of a worktree and return its GitHub owner/repo when it is one; failures are not evidence. */
+async function ownRepoFromWorktree(context: Context, directory: string | undefined): Promise<string | undefined> {
+  if (!directory) return undefined
+  try {
+    const remote = (await runAsWorker(context.subprocess, ['git', '-C', directory, 'config', '--get', 'remote.origin.url'], directory, AbortSignal.timeout(15_000))).trim()
+    return githubRepoOfRemote(remote)
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether a follow names a GitHub PR thread (`github:<number>` or `github:owner/name#number`). */
+function githubPrFollowThread(thread: string): { repo?: string; number: string } | undefined {
+  if (!thread.startsWith('github:')) return undefined
+  const id = thread.slice('github:'.length)
+  const scoped = /^([^/]+\/[^#]+)#(\d+)$/.exec(id)
+  if (scoped?.[1] && scoped[2]) return { repo: scoped[1], number: scoped[2] }
+  if (/^\d+$/.test(id)) return { number: id }
+  return undefined
+}
+
 /** The three contract claws only the front hall gets (`Sessions` registers them in its top-level speaking scope). */
 export function frontContractTools(host: MainToolsHost, agent: Agent): Tool[] {
   return [dragonInboxTool(host), dragonDecideTool(host, agent), dragonCommandTool(host)]
@@ -993,17 +1022,32 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           const isGithub = source === 'github'
           // Explicit repo meta wins. A github-sourced ticket without repo meta targets the configured anchor/env repo.
           const repo = triggerRepo ?? (isGithub ? (envRepo || anchor) : undefined)
-          const targetOwnRepo = repo && ownRepos.has(repo.toLowerCase()) ? repo : undefined
+          let targetOwnRepo = repo && ownRepos.has(repo.toLowerCase()) ? repo : undefined
           // Gate only with positive own-repo evidence: github source on an own repo, or any source that explicitly names an own repo.
           // This avoids blocking pure local/feishu/doc/session tickets when a default env repo is configured.
-          const shouldGate = isGithub ? !!targetOwnRepo : !!(triggerRepo && targetOwnRepo)
+          let shouldGate = isGithub ? !!targetOwnRepo : !!(triggerRepo && targetOwnRepo)
           // Swarm tickets may have no worker report (ended_reason "decided"); still gate when they explicitly target an own repo.
           const swarmDecided = !report && (current?.assignments ?? []).some(assignment => !assignment.report && assignment.endedReason === 'decided')
           const changed = report?.changedFiles === true || swarmDecided
+          if (changed && !shouldGate && !triggerRepo && ownRepos.size) {
+            // Non-GitHub (e.g. RSI/maintenance) triggers may omit trigger.meta.repository even when the worktree is in a self-owned repo.
+            // Probe the ticket worktree's git origin as positive evidence only; git/read failure is not evidence and must not mis-block.
+            const remoteRepo = await ownRepoFromWorktree(host.context, current?.execution?.directory)
+            if (remoteRepo && ownRepos.has(remoteRepo.toLowerCase())) {
+              targetOwnRepo = remoteRepo
+              shouldGate = true
+            }
+          }
           if (changed && shouldGate && targetOwnRepo) {
+            const anchorRepo = anchor || envRepo
             const hasPrFollow = (current?.follows ?? []).some(follow => {
-              const id = follow.thread.startsWith('github:') ? follow.thread.slice('github:'.length) : ''
-              return /^\d+$/.test(id) || /^[^/]+\/[^#]+#\d+$/.test(id)
+              const pr = githubPrFollowThread(follow.thread)
+              if (!pr) return false
+              // Closed-unmerged PR is not acceptable evidence of completed PR flow; merged/closed-by-merge or not-yet-marked-merged stays compatible.
+              if (follow.closed && follow.closed.outcome !== 'merged') return false
+              if (pr.repo) return sameName(pr.repo, targetOwnRepo)
+              // A bare github:<n> names the configured anchor repo only.
+              return !!anchorRepo && sameName(anchorRepo, targetOwnRepo)
             })
             if (!hasPrFollow) {
               fail('WRONG_STATE',

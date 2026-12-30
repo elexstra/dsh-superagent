@@ -116,8 +116,29 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             'Pass verification { command, output }, or changed_files: false when you touched no code or file.')
         }
         // A ticket from another repository reports and binds its PR there, as `orchestrator_read` reads resources there.
-        const repository = ticketRepository(host.resources, ticketId)
-        const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal, repository) : undefined
+        const triggerRepo = ticketRepository(host.resources, ticketId)
+        let repository = triggerRepo
+        let pull: Awaited<ReturnType<typeof readPull>> | undefined
+        if (args.pr_number != null) {
+          if (triggerRepo) {
+            pull = await readPull(host.github, args.pr_number, signal, triggerRepo)
+          } else {
+            const deployment = host.github.deployment
+            const candidates = deployment.repositories?.length ? deployment.repositories : [deployment.repository].filter(Boolean)
+            let firstError: unknown
+            for (const candidate of candidates) {
+              try {
+                pull = await readPull(host.github, args.pr_number, signal, candidate === deployment.repository ? undefined : candidate)
+                repository = candidate === deployment.repository ? undefined : candidate
+                firstError = undefined
+                break
+              } catch (error) {
+                if (firstError === undefined) firstError = error
+              }
+            }
+            if (!pull && firstError) throw firstError
+          }
+        }
         // The PR the agent opened itself and left open must name its related Issues or Discussions before it is
         // submitted (the GitHub skill's check). This runs before the transaction below, so a refusal binds nothing;
         // a source PR (opened by someone else), a merged or closed one, and a PR outside the agent's own are not held.

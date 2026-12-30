@@ -40,44 +40,16 @@ it('does not chase a review that already submitted its pre-close when an executo
   expect(ticket().pendingClose).toBeDefined()
 })
 
-it('blocks pre-close for maintenance-sourced own-repo changed-files ticket without PR follow', async () => {
+it('allows pure-local feishu changed-files ticket when own-repo env is configured', async () => {
   const prev = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
-  process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = 'elexstra/dsh-superagent'
+  process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = 'elexstra/dsh-upgrade-center'
   try {
-    const one = await h.acceptedTicket(feishu('2', '@bot 修二'))
+    const one = await h.acceptedTicket(feishu('2', '@bot 整理本地文档'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-    const trigger = h.runtime.store.triggers.get(ticket().origin.triggerId)!
-    ;(trigger as any).source = 'maintenance'
-    h.runtime.store.triggers.save(trigger)
     const t = ticket()
     const a = t.assignments[t.assignments.length - 1] as any
     if (a) {
       a.report = { state: 'ready', summary: 'done', at: new Date().toISOString(), changedFiles: true, verification: { command: 'echo ok', output: 'ok' } }
-      h.runtime.store.tickets.save(t)
-    }
-    const review = 'review-' + one.ticket.id
-    await expect(h.runTool(review, 'orchestrator_review_result', { ticket_id: one.ticket.id, passed: true })).rejects.toThrow(/no PR follow is bound/)
-    expect(ticket().pendingClose).toBeUndefined()
-  } finally {
-    if (prev === undefined) delete process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
-    else process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = prev
-  }
-})
-
-it('allows pre-close when own-repo changed-files ticket has a PR follow bound', async () => {
-  const prev = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
-  process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = 'elexstra/dsh-superagent'
-  try {
-    const one = await h.acceptedTicket(feishu('3', '@bot 修三'))
-    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-    const trigger = h.runtime.store.triggers.get(ticket().origin.triggerId)!
-    ;(trigger as any).source = 'maintenance'
-    h.runtime.store.triggers.save(trigger)
-    const t = ticket()
-    const a = t.assignments[t.assignments.length - 1] as any
-    if (a) {
-      a.report = { state: 'ready', summary: 'done', at: new Date().toISOString(), changedFiles: true, verification: { command: 'echo ok', output: 'ok' } }
-      t.follows = [...(t.follows ?? []), { thread: 'github:11', own: true }]
       h.runtime.store.tickets.save(t)
     }
     const review = 'review-' + one.ticket.id
@@ -89,19 +61,49 @@ it('allows pre-close when own-repo changed-files ticket has a PR follow bound', 
   }
 })
 
-it('does not block pure-local changed-files ticket when no own-repo context is configured', async () => {
+it('blocks swarm decided own-repo ticket without PR follow for non-default repo', async () => {
   const prev = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
-  delete process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+  process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = 'elexstra/dsh-upgrade-center'
   try {
-    const one = await h.acceptedTicket(feishu('4', '@bot 修四'))
+    const s = h.runtime.store.settings() as any
+    const gh = (s.sources?.github ?? {}) as any
+    h.runtime.store.saveSettings({ ...s, sources: { ...s.sources, github: { ...gh, config: { ...(gh.config ?? {}), repository: 'elexstra/dsh-upgrade-center', repositories: ['elexstra/dsh-upgrade-center', 'elexstra/dsh-superagent', 'elexstra/dsh-worldbook', 'elexstra/opencode-go-quota-pool'] } } } } as any)
+    const one = await h.acceptedTicket(feishu('3', '@bot 修五'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     const trigger = h.runtime.store.triggers.get(ticket().origin.triggerId)!
     ;(trigger as any).source = 'maintenance'
+    ;(trigger as any).meta = { ...(trigger as any).meta, repository: 'elexstra/dsh-superagent' }
+    h.runtime.store.triggers.save(trigger)
+    const t = ticket()
+    for (const a of t.assignments as any[]) { delete a.report; a.state = 'ended'; a.endedReason = 'decided'; a.endedAt = new Date().toISOString() }
+    h.runtime.store.tickets.save(t)
+    const review = 'review-' + one.ticket.id
+    await expect(h.runTool(review, 'orchestrator_review_result', { ticket_id: one.ticket.id, passed: true })).rejects.toThrow(/no PR follow is bound/)
+    expect(ticket().pendingClose).toBeUndefined()
+  } finally {
+    if (prev === undefined) delete process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+    else process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = prev
+  }
+})
+
+it('allows own-repo changed-files ticket when PR follow is bound', async () => {
+  const prev = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY
+  process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY = 'elexstra/dsh-upgrade-center'
+  try {
+    const s = h.runtime.store.settings() as any
+    const gh = (s.sources?.github ?? {}) as any
+    h.runtime.store.saveSettings({ ...s, sources: { ...s.sources, github: { ...gh, config: { ...(gh.config ?? {}), repository: 'elexstra/dsh-upgrade-center', repositories: ['elexstra/dsh-upgrade-center', 'elexstra/dsh-superagent', 'elexstra/dsh-worldbook', 'elexstra/opencode-go-quota-pool'] } } } } as any)
+    const one = await h.acceptedTicket(feishu('4', '@bot 修六'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    const trigger = h.runtime.store.triggers.get(ticket().origin.triggerId)!
+    ;(trigger as any).source = 'maintenance'
+    ;(trigger as any).meta = { ...(trigger as any).meta, repository: 'elexstra/dsh-superagent' }
     h.runtime.store.triggers.save(trigger)
     const t = ticket()
     const a = t.assignments[t.assignments.length - 1] as any
     if (a) {
       a.report = { state: 'ready', summary: 'done', at: new Date().toISOString(), changedFiles: true, verification: { command: 'echo ok', output: 'ok' } }
+      t.follows = [...(t.follows ?? []), { thread: 'github:elexstra/dsh-superagent#11', own: true }]
       h.runtime.store.tickets.save(t)
     }
     const review = 'review-' + one.ticket.id

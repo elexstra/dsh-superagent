@@ -12,7 +12,7 @@ import { ticketCard } from '../cards.ts'
 import { reviewHistory, ReviewHistorySchema } from '../review-history.ts'
 import { reviewSessionId } from '../../executor/dsh.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
-import { readResource, resourceGrammar, ticketRepository, type MainResourceHost, type ResourceHost } from '../resources.ts'
+import { readResource, resourceGrammar, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import { workspaceFolder } from '../execution-environment.ts'
 import type { Maintenance } from '../../maintenance/service.ts'
 import type { Sessions } from '../sessions.ts'
@@ -982,19 +982,32 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           const report = current ? latestReport(current) : undefined
           const trigger = current ? host.store.triggers.get(current.origin.triggerId) : undefined
           const triggerRepo = typeof trigger?.meta.repository === 'string' ? trigger.meta.repository : undefined
-          const ownRepo = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY?.trim()
-          // Gate all sources in the configured own-repo context (github/maintenance/contract/session/...);
-          // skip only when no repo context is configured or the trigger names a different repo.
-          const targetsOwnRepo = !!ownRepo && (!triggerRepo || sameName(triggerRepo, ownRepo))
-          if (report?.changedFiles === true && targetsOwnRepo) {
-            const repo = triggerRepo ?? ownRepo
+          const envRepo = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY?.trim()
+          const gh = (host.store.settings().sources as Record<string, { config?: { repository?: string; repositories?: string[] } } | undefined> | undefined)?.github?.config
+          const ownRepos = new Set<string>()
+          for (const name of gh?.repositories ?? []) { const value = name?.trim(); if (value) ownRepos.add(value.toLowerCase()) }
+          const anchor = gh?.repository?.trim()
+          if (anchor) ownRepos.add(anchor.toLowerCase())
+          if (envRepo) ownRepos.add(envRepo.toLowerCase())
+          const source = trigger?.source
+          const isGithub = source === 'github'
+          // Explicit repo meta wins. A github-sourced ticket without repo meta targets the configured anchor/env repo.
+          const repo = triggerRepo ?? (isGithub ? (envRepo || anchor) : undefined)
+          const targetOwnRepo = repo && ownRepos.has(repo.toLowerCase()) ? repo : undefined
+          // Gate only with positive own-repo evidence: github source on an own repo, or any source that explicitly names an own repo.
+          // This avoids blocking pure local/feishu/doc/session tickets when a default env repo is configured.
+          const shouldGate = isGithub ? !!targetOwnRepo : !!(triggerRepo && targetOwnRepo)
+          // Swarm tickets may have no worker report (ended_reason "decided"); still gate when they explicitly target an own repo.
+          const swarmDecided = !report && (current?.assignments ?? []).some(assignment => !assignment.report && assignment.endedReason === 'decided')
+          const changed = report?.changedFiles === true || swarmDecided
+          if (changed && shouldGate && targetOwnRepo) {
             const hasPrFollow = (current?.follows ?? []).some(follow => {
               const id = follow.thread.startsWith('github:') ? follow.thread.slice('github:'.length) : ''
               return /^\d+$/.test(id) || /^[^/]+\/[^#]+#\d+$/.test(id)
             })
             if (!hasPrFollow) {
               fail('WRONG_STATE',
-                `Ticket ${args.ticket_id} changed files in self-owned public repo ${repo} but no PR follow is bound; pre-close is blocked until the repo PR flow is completed.`,
+                `Ticket ${args.ticket_id} changed files in self-owned public repo ${targetOwnRepo} but no PR follow is bound; pre-close is blocked until the repo PR flow is completed.`,
                 'Open a PR from a branch named after this ticket, pass leak scan/review/CI, merge with gh pr merge --squash --delete-branch, sync local main to origin/main and deploy as required, then pass review.')
             }
           }

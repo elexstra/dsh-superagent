@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { key, liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS, sameName } from '../../infra/text.ts'
-import { agentPull, claimPull, pullRefsOf, readPull, relatedLinksMissing } from '../../sources/github-pull.ts'
+import { agentPull, claimPull, pullRefsOf, readPull, relatedLinksMissing, ticketPullMatch } from '../../sources/github-pull.ts'
 import { CommentSchema, githubThread } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, resourceGrammar, ticketRepository, type ResourceHost } from '../resources.ts'
@@ -126,17 +126,30 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             const deployment = host.github.deployment
             const candidates = deployment.repositories?.length ? deployment.repositories : [deployment.repository].filter(Boolean)
             let firstError: unknown
+            let implausible: { pull: Awaited<ReturnType<typeof readPull>>; repository: string | undefined } | undefined
+            const source = host.github.triggers.get(current.origin.triggerId)
             for (const candidate of candidates) {
+              const candidateRepo = candidate === deployment.repository ? undefined : candidate
               try {
-                pull = await readPull(host.github, args.pr_number, signal, candidate === deployment.repository ? undefined : candidate)
-                repository = candidate === deployment.repository ? undefined : candidate
-                firstError = undefined
-                break
+                const found = await readPull(host.github, args.pr_number, signal, candidateRepo)
+                const match = ticketPullMatch(current, source, found, deployment, candidateRepo)
+                if (match.started || match.opened) {
+                  pull = found
+                  repository = candidateRepo
+                  firstError = undefined
+                  break
+                }
+                if (!implausible) implausible = { pull: found, repository: candidateRepo }
               } catch (error) {
                 if (firstError === undefined) firstError = error
               }
             }
-            if (!pull && firstError) throw firstError
+            if (!pull) {
+              if (implausible) {
+                pull = implausible.pull
+                repository = implausible.repository
+              } else if (firstError) throw firstError
+            }
           }
         }
         // The PR the agent opened itself and left open must name its related Issues or Discussions before it is

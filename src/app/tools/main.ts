@@ -5,13 +5,14 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
 import { ATTENTION_CHECK_MAX, ATTENTION_CLEARED, ATTENTION_HELD, ATTENTION_NONE, CONTRACT_KINDS, CONTRACT_VERDICTS, contractAttentionId, contractOf, contractWake, ERROR_CODE_LIMIT, MAINTENANCE_OCCURRENCES, REOPEN_LIMIT, REOPEN_REASONS, UserError, attentionVerdict, designProblem, followupChain, followupOwners, key, liveMaintenance, reasonText, unclaimedFollowups, unjudgedFollowups, type ContractEnvelope, type ContractResolution, type ContractVerdict, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ReceiveResult, type Ticket, type Trigger }
   from '../../core/index.ts'
-import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
+import { latestReport } from '../../core/model.ts'
+import { IM_WORDS, NOTE_WORDS, sameName, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, RoutedSplitSchema, SplitRequestsSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { reviewHistory, ReviewHistorySchema } from '../review-history.ts'
 import { reviewSessionId } from '../../executor/dsh.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
-import { readResource, resourceGrammar, type MainResourceHost, type ResourceHost } from '../resources.ts'
+import { readResource, resourceGrammar, ticketRepository, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import { workspaceFolder } from '../execution-environment.ts'
 import type { Maintenance } from '../../maintenance/service.ts'
 import type { Sessions } from '../sessions.ts'
@@ -976,6 +977,27 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
           }
         }),
       execute: async args => {
+        if (args.passed) {
+          const current = host.store.tickets.get(args.ticket_id)
+          const report = current ? latestReport(current) : undefined
+          const trigger = current ? host.store.triggers.get(current.origin.triggerId) : undefined
+          const triggerRepo = typeof trigger?.meta.repository === 'string' ? trigger.meta.repository : undefined
+          const ownRepo = process.env.DSH_SUPERAGENT_GITHUB_REPOSITORY?.trim()
+          const isGithub = trigger?.source === 'github'
+          const targetsOwnRepo = isGithub && !!ownRepo && (!triggerRepo || sameName(triggerRepo, ownRepo))
+          if (report?.changedFiles === true && targetsOwnRepo && ownRepo) {
+            const repo = triggerRepo ?? ownRepo
+            const hasPrFollow = (current?.follows ?? []).some(follow => {
+              const id = follow.thread.startsWith('github:') ? follow.thread.slice('github:'.length) : ''
+              return /^\d+$/.test(id) || /^[^/]+\/[^#]+#\d+$/.test(id)
+            })
+            if (!hasPrFollow) {
+              fail('WRONG_STATE',
+                `Ticket ${args.ticket_id} changed files in self-owned public repo ${repo} but no PR follow is bound; pre-close is blocked until the repo PR flow is completed.`,
+                'Open a PR from a branch named after this ticket, pass leak scan/review/CI, merge with gh pr merge --squash --delete-branch, sync local main to origin/main and deploy as required, then pass review.')
+            }
+          }
+        }
         const ticket = host.engine.reviewResult(args.ticket_id, args.passed, args.instruction, args.followups, args.question,
           args.attention_check, args.human_trigger_id ? { triggerId: args.human_trigger_id, by: 'review' } : undefined,
           reviewSession(agent.id) ? 'review' : 'orchestrator')

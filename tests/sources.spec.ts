@@ -57,8 +57,14 @@ function emptyRegistry(): SourceRegistry {
   healthOf.set(sources, board)
   return sources
 }
-const subscribed = (h: ReturnType<typeof host>, ref: { source: string; id: string }, meta: Record<string, unknown> = {}) =>
-  h.store.threads.save({ key: `${ref.source}:${ref.id}`, ref, createdAt: new Date().toISOString(), subscriptions: ['ticket'], correlated: [], pending: [], meta })
+// A subscribed Thread counts as polled only while a live ticket follows it or it had activity (`lastAt`) within
+// `IDLE_SUBSCRIPTION_MS`; creation alone is not a poll signal (see `polled` in `src/sources/poll.ts`). The helper
+// therefore stamps an explicit `lastAt` equal to `createdAt`, and a test that relies on idle convergence overrides
+// `lastAt` (or saves its own Thread) with the older timestamp it needs.
+const subscribed = (h: ReturnType<typeof host>, ref: { source: string; id: string }, meta: Record<string, unknown> = {}) => {
+  const at = new Date().toISOString()
+  return h.store.threads.save({ key: `${ref.source}:${ref.id}`, ref, createdAt: at, lastAt: at, subscriptions: ['ticket'], correlated: [], pending: [], meta })
+}
 const openTicket = (id: string): Ticket => ({ id, title: id, decisionId: `d-${id}`, mandate: { strength: 'explicit', policyVersion: '',
   basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' },
   channels: [], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', origin: { triggerId: `source-${id}`, triggerIds: [] } })

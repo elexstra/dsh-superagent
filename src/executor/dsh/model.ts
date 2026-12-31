@@ -1,5 +1,5 @@
 /**
- * The executor model chain and failure recovery: transient retries and backoff for worker and review turns,
+ * The executor model chain and failure recovery: transient retries with bounded full-jitter backoff for worker and review turns,
  * moving a Session down the chain, and the one failed report each failure ends with.
  */
 
@@ -14,13 +14,27 @@ import { agentsOf } from '../background.ts'
 import { KV } from '../../kv.ts'
 import type { Settings } from '../../policy.ts'
 import { repinRoleModel } from '../../app/role-models.ts'
-import { RETRY_AFTER_CAP_MS, SLOT_WAIT_MS, TRANSIENT_BACKOFF_MS, TRANSIENT_TRIES } from './constants.ts'
+import { RETRY_AFTER_CAP_MS, SLOT_WAIT_MS, TRANSIENT_BACKOFF_MS, TRANSIENT_JITTER, TRANSIENT_TRIES } from './constants.ts'
 import { malformed, retryAfterMs, transient } from './errors.ts'
 import { reviewKey, reviewOfSession, reviewSessionId, ticketOfSession, workerSessionId } from './ids.ts'
 import { ExecutorRounds } from './rounds.ts'
 import { currentRoute } from './turns.ts'
 /** What moving down the model chain did for one failed Session: switched, exhausted (with every reason), or no chain configured. */
 type ModelAdvance = { kind: 'switched'; label: string } | { kind: 'exhausted'; chain: RoleModel[]; failures: ModelEntryFailure[] } | { kind: 'none' }
+
+/**
+ * The wait before a transient retry: the exponential window `baseMs * 2 ** (max(1, tries) - 1)` shrunk by a
+ * uniform factor in [1 - TRANSIENT_JITTER, 1] (bounded full jitter), so workers and reviews that failed together
+ * spread out instead of retrying at the same instant. `random` is injectable for deterministic tests; it defaults
+ * to `Math.random`, and a value outside [0, 1] is clamped so the wait always stays inside the window.
+ * `tries` below 1 counts as the first attempt. A provider's own Retry-After never passes through here: callers
+ * keep it verbatim via `asked ??`.
+ */
+export function transientBackoffMs(baseMs: number, tries: number, random: () => number = Math.random): number {
+  const cap = baseMs * 2 ** (Math.max(1, tries) - 1)
+  const draw = Math.min(1, Math.max(0, random()))
+  return Math.round(cap * (1 - TRANSIENT_JITTER * draw))
+}
 
 /** Model-fallback, agent-error and turn-recovery handling for the DSH executor. */
 export abstract class ExecutorModel extends ExecutorRounds {
@@ -36,8 +50,8 @@ export abstract class ExecutorModel extends ExecutorRounds {
   }
 
   /**
-   * Schedules a worker turn retry with exponential backoff after a transient provider or network error.
-   * `asked` is the wait the provider itself named, which the retry keeps instead of burning a longer local backoff.
+   * Schedules a worker turn retry with bounded full-jitter exponential backoff after a transient provider or network error.
+   * `asked` is the wait the provider itself named, which the retry keeps verbatim instead of a jittered local backoff.
    */
   private resumeAfter(ticketId: string, assignmentId: string, error: unknown, asked?: number): void {
     const tries = this.transient.get(assignmentId)!
@@ -59,7 +73,7 @@ export abstract class ExecutorModel extends ExecutorRounds {
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => { this.failed(ticketId, String(failure), undefined, processErrorCode(failure)) }))
     }
-    this.after(asked ?? TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+    this.after(asked ?? transientBackoffMs(TRANSIENT_BACKOFF_MS, tries), go)
   }
 
   /**
@@ -76,9 +90,9 @@ export abstract class ExecutorModel extends ExecutorRounds {
   }
 
   /**
-   * Schedules a review turn retry with exponential backoff; the review Session is re-prompted, not launched.
+   * Schedules a review turn retry with bounded full-jitter exponential backoff; the review Session is re-prompted, not launched.
    * The request id carries the attempt, so each retry is a new delivery while a repeated attempt after a crash is not.
-   * `asked` is the wait the provider itself named, which the retry keeps instead of burning a longer local backoff.
+   * `asked` is the wait the provider itself named, which the retry keeps verbatim instead of a jittered local backoff.
    * `attempt` overrides the stored count: a switch to another model starts a fresh budget and resumes at once.
    */
   private reviewResume(ticketId: string, error: unknown, asked?: number, attempt = this.transient.get(reviewKey(ticketId)) ?? 1): void {
@@ -97,7 +111,7 @@ export abstract class ExecutorModel extends ExecutorRounds {
       const sent = this.alignSessionRoute(reviewId).then(() => this.host.sessions.prompt(reviewId, id, text, 'queue'))
       void this.background(sent.finally(() => { this.resuming.delete(resumeKey) }).catch(failure => { this.failed(ticketId, String(failure), 'review', processErrorCode(failure)) }))
     }
-    this.after(asked ?? TRANSIENT_BACKOFF_MS * 2 ** (attempt - 1), go)
+    this.after(asked ?? transientBackoffMs(TRANSIENT_BACKOFF_MS, attempt), go)
   }
 
   /**

@@ -18,18 +18,18 @@ const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason:
  * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
  */
 const RouteItemSchema = z.object({
-  kind: z.enum(['accept', 'attach', 'ignore', 'stop']),
+  kind: z.enum(['accept', 'attach', 'ignore', 'stop']).describe('accept (opens a ticket), attach (to an existing ticket), ignore or stop: what to do with the trigger; the other keys are read by kind.'),
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   workspace: z.string().nullish().describe('accept: the folder under the ticket root this work belongs to, relative to it; your prompt\'s Workspaces section says which one to give. Created when missing.'),
-  split: RoutedSplitSchema.describe(`accept: ${SplitRequestsSchema.description ?? ''}`),
+  split: RoutedSplitSchema.describe(`accept: ${SplitRequestsSchema.description ?? ''} Each entry is { title, scope, worktree_name, workspace? }: scope goes on the entry, never on the route item.`),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   facts: z.string().nullish().describe('accept: the fact check the ticket\'s scope rests on, at most 700 characters, one claim per line as 断言 → 来源 → 结论. A source is primary: file:路径:行, cmd:命令及实际输出, ticket:id, trigger:id or a URL; 结论 is 一致, 不符 or 未核. A summary, relay, notice or a report\'s paraphrase is no source, and a claim no primary source confirms stays out of the scope. Write 无事实断言（纯指令） when the message only instructs.'),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
-}).strict()
+}).strict().describe('One routing item. Only these keys are accepted: kind, trigger_id, ticket_id, title, worktree_name, workspace, split, acknowledgement, facts, note, reason. A top-level scope or type is refused: scope belongs in an accept\'s split entries.')
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
 type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
@@ -119,7 +119,7 @@ export function routeTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_route',
     description: 'Route candidates in one call, one item per trigger_id: accept, attach, stop or ignore, as dispatch says. An accept of a message carrying several separate requests passes split, one entry per request, opening a ticket for each. Items run in order; a refusal leaves the others. Inferred candidates may be ignored here; accepting one goes through orchestrator_eval_decide.',
-    schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
+    schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20).describe('One routing item per trigger_id, 1 to 20 items. Each item is one of accept, attach, ignore or stop and accepts only the keys its kind reads; top-level scope and type are refused (scope goes in split entries).') }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
       const results = decisions.map(item => {

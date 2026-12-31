@@ -50,7 +50,7 @@ export function approvalTools(host: ApprovalToolsHost): Tool[] {
         const found = host.store.tickets.list()
           .filter(ticket => host.swarm.board(ticket.id).state.approvals.some(approval => approval.approvalId === args.approval_id))
         if (found.length === 0) fail('UNKNOWN_TARGET', `No ticket carries approval ${args.approval_id}`, 'Check the approval id against the approval queue message, or pass ticket_id when you know the ticket.')
-        if (found.length > 1) fail('INVALID_ARGUMENT', `Approval ${args.approval_id} is on several tickets (${found.map(ticket => ticket.id).join(', ')})`, 'Pass ticket_id to say which ticket the approval belongs to.')
+        if (found.length > 1) fail('INVALID_ARGUMENT', `Approval ${args.approval_id} is on several tickets (${found.map(ticket => ticket.id).join(', ')})`, `Pass ticket_id set to one of ${found.map(ticket => ticket.id).join(', ')}.`)
         ticketId = found[0]!.id
       }
       const ticket = host.store.tickets.get(ticketId)

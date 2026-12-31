@@ -45,25 +45,25 @@ export function mainReviewTools(host: MainToolsHost, agent: Agent): Tool[] {
     tool({
       name: 'orchestrator_review_history',
       description: 'Past tickets and decisions by ticket_id or query.',
-      schema: ReviewHistorySchema,
+      schema: ReviewHistorySchema.describe('Pass exactly one of ticket_id (one ticket whole) or query (tickets whose title or scope matches); never neither, never both.'),
       execute: async args => reviewHistory(host.store, args),
     }),
     tool({
       name: 'orchestrator_review_result',
       description: 'The review layer\'s verdict on a ready report: pass settles it; fail resumes the worker with instruction. Check the work against the mandate first.',
       schema: z.object({
-        ticket_id: z.string().min(1).describe('The ticket whose ready report was reviewed.'),
-        passed: z.boolean().describe('True when the delivered work satisfies the mandate; false sends it back.'),
-        instruction: z.string().optional().describe('For a failed review: what the worker must fix before reporting ready again.'),
+        ticket_id: z.string().min(1).describe('The ticket whose ready report was reviewed (required).'),
+        passed: z.boolean().describe('True when the delivered work satisfies the mandate; false sends it back (required).'),
+        instruction: z.string().optional().describe('For a failed review: what the worker must fix before reporting ready again. Pass a string only with passed: false; omit the key when the review passes — do not send null.'),
         followups: z.array(z.object({
           text: z.string().trim().min(1).max(2000).describe('One follow-up, word for word as the worker or you worded it.'),
           tags: z.array(z.string().trim().min(1).max(24)).min(1).max(4)
             .describe('At least one tag from the followup settings block (read settings/followup), matched word for word: the nature of this item, such as 维护 or 测试. 未分类 is the migration marker and is refused.'),
-        }).strict()).max(20).optional().describe('For a passed review: work outside this ticket\'s mandate that a follow-up must take up, each item with the tags it is filed under; omit when there is none. The engine aggregates them itself: one source\'s items first, then a tag pool across sources once it is large enough.'),
-        question: z.string().optional().describe('For the one case review cannot decide by itself: a concrete question for a person, which becomes the ticket\'s attention. Requires attention_check, the real-time re-check behind it; a blocker that has cleared must not be asked about. The person\'s reply returns to this review layer, which then turns it into the worker\'s next instruction.'),
+        }).strict()).max(20).optional().describe('For a passed review: work outside this ticket\'s mandate that a follow-up must take up, each item an object { text, tags: [...] }; top-level text or tags are refused. Omit when there is none. The engine aggregates them itself: one source\'s items first, then a tag pool across sources once it is large enough.'),
+        question: z.string().optional().describe('For the one case review cannot decide by itself: a concrete question for a person, which becomes the ticket\'s attention. Requires attention_check, the real-time re-check behind it; a blocker that has cleared must not be asked about. The person\'s reply returns to this review layer, which then turns it into the worker\'s next instruction. Omit the key when there is no question — do not send null.'),
         attention_check: z.string().trim().min(1).max(ATTENTION_CHECK_MAX).optional()
-          .describe(`With question, and required there: the real-time re-check of the blocking fact behind the question. One line per assertion as "assertion → first-hand source → conclusion"; a first-hand source is cmd:<command and its actual output>, file:<path:line>, ticket:<id> (that ticket's assignment and report run and end records) or a URL, and each line names when it was checked. The last line must be exactly ${ATTENTION_HELD} (the blocker still holds now) or ${ATTENTION_NONE} (a pure decision with no blocker). ${ATTENTION_CLEARED} or any other ending is refused: a blocker that has cleared must not be handed to a person — resume the worker with instruction instead.`),
-        human_trigger_id: z.string().min(1).optional().describe('When instruction says a person confirmed, authorized or commanded it: the trigger id of that person\'s message. The review layer speaks as a delegate, so without it such an instruction is refused.'),
+          .describe(`With question, and required there: the real-time re-check of the blocking fact behind the question; the whole text is at most ${ATTENTION_CHECK_MAX} characters. One line per assertion as "assertion → first-hand source → conclusion"; a first-hand source is cmd:<command and its actual output>, file:<path:line>, ticket:<id> (that ticket's assignment and report run and end records) or a URL, and each line names when it was checked. The last line must be exactly ${ATTENTION_HELD} (the blocker still holds now) or ${ATTENTION_NONE} (a pure decision with no blocker). ${ATTENTION_CLEARED} or any other ending is refused: a blocker that has cleared must not be handed to a person — resume the worker with instruction instead.`),
+        human_trigger_id: z.string().min(1).optional().describe('When instruction says a person confirmed, authorized or commanded it: the trigger id of that person\'s message. The review layer speaks as a delegate, so without it such an instruction is refused. Omit the key when not needed — do not send null.'),
       }).strict()
         .superRefine((args, ctx) => {
           const check = args.attention_check?.trim() ?? ''
@@ -86,7 +86,8 @@ export function mainReviewTools(host: MainToolsHost, agent: Agent): Tool[] {
             ctx.addIssue({ code: 'custom', path: ['attention_check'],
               message: 'attention_check must end with → 仍在 (a blocker that still holds) or → 无阻塞 (a pure decision); → 已解除 or any other ending is refused.' })
           }
-        }),
+        })
+        .describe('Only these keys are accepted: ticket_id, passed, instruction, followups [{ text, tags }], question, attention_check, human_trigger_id; top-level text, tags, summary and facts are refused.'),
       execute: async args => {
         if (args.passed) {
           const current = host.store.tickets.get(args.ticket_id)
@@ -156,8 +157,9 @@ export function mainReviewTools(host: MainToolsHost, agent: Agent): Tool[] {
           state: z.enum(['confirmed', 'rejected', 'invalid', 'unverified']).describe('confirmed: the demand holds and enters the pool; rejected: the entity or symptom cannot be read; invalid: the symptom is real but the design intends it (needs design); unverified: no first-hand source yet.'),
           facts: z.string().trim().min(1).max(3000).describe('The check this verdict rests on, one claim per line as `what holds → first-hand source → conclusion`; a source is file:path:line, cmd:<command and its output>, ticket:<id>, trigger:<id>, runId:<id>, log:<line> or a URL — a summary, a relay, a notice or a report\'s wording is no source.'),
           reason: z.string().trim().min(1).max(2000).describe('One sentence saying what settles it, in the source language.'),
-          design: z.string().trim().min(1).max(2000).optional().describe('For invalid: the design decision this demand contradicts, as `path:line` plus the words quoted from there; the prompts, docs, AGENTS.md, README.md, bundles/<name>/index.js, state/*.mjs, profile or cordis.patch.yml only.'),
-        }).strict()).min(1).max(20).optional(),
+          design: z.string().trim().min(1).max(2000).optional().describe('For invalid: the design decision this demand contradicts, as `path:line` plus the words quoted from there. Allowed paths: the prompts or docs directory, AGENTS.md, README.md, state/<name>.mjs, bundles/<name>/index.js, profile/, cordis.patch.yml; a worktree path or a stray .md outside them is refused.'),
+        }).strict()).min(1).max(20).optional()
+          .describe('At least one verdict per call when judging follow-ups: each is an object { followups, state, facts, reason, design? } (design only for state invalid); omit verdicts only when close alone is used.'),
         close: z.boolean().optional().describe('Formally close after judging: the review\'s pre-close becomes the end.'),
         close_reason: z.string().trim().min(1).max(2000).optional().describe('With close: what the end records.'),
       }).strict()

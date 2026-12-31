@@ -8,6 +8,7 @@ Notable public changes to `dsh-superagent-general`.
 - Provides the orchestrator/worker prompt runtime, source integrations, ticket and contract bus, swarm coordination, and management panel.
 
 ## 2026-12-31
+- 修复：`recordMetrics` 在本轮已重新采样 `options.arch` 时不再从当日旧行回填已被测为 `0` 或已清除的 `arch.*` 键（如 `arch.idlePolledThreads`、`arch.snapshotAgeHours`、`arch.snapshotStale`），避免同日早些时候的过期架构读数残留一整天。
 - 修复：兼容 DSH `0.4.x` 的 `WorkspaceEntity` v3 结构（工作区路径从 `item.path` 迁移到 `defaultEnvironmentId` + `workspaceRegistry.environments.get(id).resources[0].path`）。`src/app/sessions/shared.ts` 新增 `workspacePath()` 兼容两代结构并加固 `samePath()` 对 `undefined` 的保护，`src/app/sessions/manager.ts` 的 `ensure` / `archiveTicket` / `pruneEndedRegistrations` / `restore` 统一改走 `workspacePath()`。
 - 修复：放宽 `engines.dsh` 版本范围至 `>=0.2.2-rc.5 <0.5.0-0` 以兼容 DSH `0.4.x`，补齐本地回环文件队列进件通道，并解除 RSI 评估循环的长期死锁、伪突增风暴与空转线程误报。
   - **兼容与进件通道**：`package.json` 的 `engines.dsh` 更新为 `>=0.2.2-rc.5 <0.5.0-0`。将 `ProposalSubmissionSchema` 与状态映射收敛至 `src/maintenance/proposal.ts`（HTTP 与文件队列共用单一定义），并在 `Maintenance` 新增 `<stateDir>/intake-spool/pending/*.json` → `receipts/<name>` 的本地回环进件轮询（复用 `submitProposal`，不绕过风险升档、冷却或前厅评审），供关闭浏览器 HTTP 访问时的本机脚本进件。

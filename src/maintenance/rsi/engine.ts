@@ -12,7 +12,7 @@ import { HOLD_ZOMBIE_RECURRENCE, INSPECTION_DURATION_REGRESSION, INSPECTION_SLOW
 import { yieldTo } from '../scheduling.ts'
 import { mean, median, share, SEVERITY_RANK } from '../summary.ts'
 import { RSI_BATCH_SIZE } from './constants.ts'
-import { classOfFingerprint, mergeBatchPaths, pathAliases, riskOfPath, type FingerprintClass } from './paths.ts'
+import { classOfFingerprint, pathAliases, riskOfPath, type FingerprintClass } from './paths.ts'
 import { archivedSheet, type RsiCandidate, type RsiContext, type RsiHost, type RsiTrigger, type StillLiveVerdict } from './types.ts'
 import { RSI_RULES } from './rules.ts'
 import { RsiCycle } from './cycle.ts'

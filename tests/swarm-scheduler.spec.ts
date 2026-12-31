@@ -4,7 +4,7 @@ import type { AddEvent, OpenEvent, SeatEvent, SwarmEvent, TaskEvent, TaskState }
 import { nextClock, project } from '../src/swarm/board.ts'
 import type { SchedulerAction, SchedulerState } from '../src/swarm/scheduler.ts'
 import { APPROVAL_HELD } from '../src/swarm/approval.ts'
-import { DEFAULT_SCHEDULER_CONFIG, answerEscalation, dropEscalation, initialSchedulerState, normalizePath, pathsOverlap, reanchorScheduler, stepScheduler } from '../src/swarm/scheduler.ts'
+import { DEFAULT_SCHEDULER_CONFIG, answerEscalation, dropEscalation, initialSchedulerState, isolatedWorktreeSeats, normalizePath, pathsOverlap, reanchorScheduler, stepScheduler } from '../src/swarm/scheduler.ts'
 
 const TIME_ORIGIN = Date.UTC(2026, 0, 1)
 const NOW = TIME_ORIGIN + 1_000_000
@@ -82,6 +82,18 @@ describe('调度器', () => {
     expect(take(shared.actions, 'push').map(action => action.taskId)).toEqual(['t1'])
     const isolated = stepScheduler(initialSchedulerState(), { now: NOW, board: boardOf(events) }, { isolatedWorktrees: true })
     expect(take(isolated.actions, 'push').map(action => action.taskId)).toEqual(['t1', 't2'])
+  })
+
+  it('isolatedWorktreeSeats: all worktree seats => true; mixed/subdir/empty => false (executor config predicate)', () => {
+    const wt = { workspace: { kind: 'worktree', path: '/wt/a', branch: 'b' } }
+    const wt2 = { workspace: { kind: 'worktree', path: '/wt/b', branch: 'c' } }
+    const sub = { workspace: { kind: 'subdir', path: '/repo/sub' } }
+    const shared = { workspace: { kind: 'shared', path: '/repo' } }
+    expect(isolatedWorktreeSeats([wt, wt2])).toBe(true)
+    expect(isolatedWorktreeSeats([wt, sub])).toBe(false)
+    expect(isolatedWorktreeSeats([wt, shared])).toBe(false)
+    expect(isolatedWorktreeSeats([sub])).toBe(false)
+    expect(isolatedWorktreeSeats([])).toBe(false)
   })
 
   it('need 任务仍占写域：重叠卡不派发，不重叠卡照常派发', () => {

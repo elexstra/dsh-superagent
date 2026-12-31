@@ -11,7 +11,7 @@ import type { ApprovalPacket, ApprovalSubject } from '../../swarm/approval.ts'
 import { approvalEvidenceVerdict, classifyTier, RED_LINES } from '../../swarm/approval.ts'
 import type { BoardState, SeatView, TaskState, TaskView } from '../../swarm/board.ts'
 import { dependenciesMet, isTerminal, settled } from '../../swarm/board.ts'
-import { occupiesWriteDomain, pathsOverlap } from '../../swarm/scheduler.ts'
+import { isolatedWorktreeSeats, occupiesWriteDomain, pathsOverlap } from '../../swarm/scheduler.ts'
 import { approvalQueueText, boardSummary, type SwarmRuntime } from '../swarm.ts'
 import { fail, tool, type Tool } from './tool.ts'
 
@@ -38,8 +38,7 @@ function seatOf(board: BoardState, seatId: string): SeatView | undefined {
 
 /** Whether seats work in isolated worktrees, which turns the write-domain check off (the scheduler reads the same rule). */
 function isolated(board: BoardState): boolean {
-  const seats = board.seatOrder.map(seatId => board.seats[seatId]!)
-  return seats.length > 0 && seats.every(seat => seat.workspace.kind === 'worktree')
+  return isolatedWorktreeSeats(board.seatOrder.map(seatId => board.seats[seatId]!))
 }
 
 /** The tasks a seat currently holds in `doing`. */

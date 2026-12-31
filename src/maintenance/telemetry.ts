@@ -20,7 +20,7 @@ import type { ProcessErrorOccurrences } from '../app/process-errors.ts'
 import type { Store } from '../app/store.ts'
 import type { PrefixMeasure, PrefixRole } from '../app/tax.ts'
 import type { MaintenanceMetricDay } from '../app/views/maintenance.ts'
-import { overlapsAny, type SchedulerState } from '../swarm/scheduler.ts'
+import { isolatedWorktreeSeats, overlapsAny, type SchedulerState } from '../swarm/scheduler.ts'
 import type { SwarmEvent } from '../swarm/board.ts'
 import { architectureMetrics, type ArchSources } from './architecture.ts'
 import { yieldTo } from './scheduling.ts'
@@ -682,17 +682,23 @@ export async function dailyMetrics(store: TelemetryStore, now = new Date(), opti
     if (name.endsWith(':scheduler')) continue
     const events = store.get<SwarmEvent[]>(name) ?? []
     const tasks = new Map<string, string[]>()
-    const ticketSeats = new Set<string>()
+    const seatWorkspaces = new Map<string, { kind: string }>()
     for (const event of events) {
       if (event.time < start) continue
-      if (event.kind === 'seat') ticketSeats.add(event.seatId)
+      if (event.kind === 'seat') seatWorkspaces.set(event.seatId, event.workspace)
       if (event.kind === 'add') tasks.set(event.taskId, event.writePaths)
       if (event.kind === 'task' && event.state === 'done') doneTasks += 1
     }
-    const scopes = [...tasks.values()]
-    for (let left = 0; left < scopes.length; left++) for (let right = left + 1; right < scopes.length; right++)
-      if (overlapsAny(scopes[left]!, scopes[right]!)) conflicts += 1
-    seats += ticketSeats.size
+    // writeConflicts counts definition overlap (writePaths overlap on the board). When every seat is an
+    // isolated worktree this is not an actual runtime blocking conflict (scheduler dispatches in parallel),
+    // so skip counting to avoid inflating the metric; shared/subdir/mixed seats keep the original counting.
+    const isolated = isolatedWorktreeSeats([...seatWorkspaces.values()].map(workspace => ({ workspace })))
+    if (!isolated) {
+      const scopes = [...tasks.values()]
+      for (let left = 0; left < scopes.length; left++) for (let right = left + 1; right < scopes.length; right++)
+        if (overlapsAny(scopes[left]!, scopes[right]!)) conflicts += 1
+    }
+    seats += seatWorkspaces.size
     const scheduler = store.get<SchedulerState>(KV.swarm.scheduler(name.slice(KV.swarm.events.prefix.length)))
     if (!scheduler) continue
     nudges += Object.keys(scheduler.nudges).length

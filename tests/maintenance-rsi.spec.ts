@@ -305,6 +305,26 @@ describe('dimension telemetry (卷宗 §4.3)', () => {
     })
   })
 
+  it('dimension 3: all-worktree seats make write-domain overlap non-blocking, so writeConflicts is not counted; mixed/subdir still counted', async () => {
+    // All seats are isolated worktrees: overlapping writePaths is definition overlap but not a runtime block.
+    store.set(KV.swarm.events('wt'), [
+      swarmEvent('w1', 1, '2026-12-19T09:00:00.000Z', { kind: 'seat', seatId: 's1', model: 'm', role: 'builder', workspace: { kind: 'worktree', path: '/wt/a', branch: 'a' }, tools: [], state: 'busy' }),
+      swarmEvent('w2', 2, '2026-12-19T09:01:00.000Z', { kind: 'seat', seatId: 's2', model: 'm', role: 'builder', workspace: { kind: 'worktree', path: '/wt/b', branch: 'b' }, tools: [], state: 'busy' }),
+      swarmEvent('w3', 3, '2026-12-19T09:02:00.000Z', { kind: 'add', taskId: 'k1', title: 'a', details: '', needs: [], writePaths: ['src/a.ts'] }),
+      swarmEvent('w4', 4, '2026-12-19T09:03:00.000Z', { kind: 'add', taskId: 'k2', title: 'b', details: '', needs: [], writePaths: ['src/a.ts/b.ts'] }),
+    ])
+    // Mixed seats (worktree + subdir): shared/subdir still mutex, so overlap remains a real blocking conflict.
+    store.set(KV.swarm.events('mix'), [
+      swarmEvent('m1', 1, '2026-12-19T09:00:00.000Z', { kind: 'seat', seatId: 's1', model: 'm', role: 'builder', workspace: { kind: 'worktree', path: '/wt/a', branch: 'a' }, tools: [], state: 'busy' }),
+      swarmEvent('m2', 2, '2026-12-19T09:01:00.000Z', { kind: 'seat', seatId: 's2', model: 'm', role: 'builder', workspace: { kind: 'subdir', path: 'sub' }, tools: [], state: 'busy' }),
+      swarmEvent('m3', 3, '2026-12-19T09:02:00.000Z', { kind: 'add', taskId: 'k1', title: 'a', details: '', needs: [], writePaths: ['src/a.ts'] }),
+      swarmEvent('m4', 4, '2026-12-19T09:03:00.000Z', { kind: 'add', taskId: 'k2', title: 'b', details: '', needs: [], writePaths: ['src/a.ts/b.ts'] }),
+    ])
+    const metrics = (await dailyMetrics(store, new Date(NOW))).metrics
+    // Only the mixed board contributes 1 conflict; the all-worktree board contributes 0.
+    expect(metrics['swarm.writeConflicts']).toBe(1)
+  })
+
   it('dimension 4+5+6: classifies tool friction and context health from report codes and the read-only event stream', async () => {
     store.tickets.save(ticket('f', { assignments: [{ id: 'f1', state: 'ended', createdAt: NOW,
       report: { state: 'failed', summary: 'x', at: NOW, code: 'INVALID_ARGUMENTS' } }] }))

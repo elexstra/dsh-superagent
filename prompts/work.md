@@ -26,3 +26,10 @@ progress 只更新内部记录，不暂停执行，不触发普通进度通知�
 需要工单发起人决定时，使用 human_action 提出一个具体问题。不要只把问题留在 summary、外部文档或当前 Session。Router 负责入口通知，不自行发送第二份即时消息。
 回答某条人的直接问题时，提供 reply_to_trigger_id 及简短答案。这个字段只用于该问题，不用于通知普通进度。
 报告包括结果、真实交付位置、实际验证与重要限制。只有任务实际关联 PR 时填写 pr_number，并立即以 progress 绑定；没有 PR 时省略或用 null，禁止用占位数字。PR 绑定与审查细节遵循 GitHub 技能；非仓库任务无需创建 PR，仓库任务且该仓库授权自动 PR 时，按仓库流程开 PR 并绑定 pr_number。
+
+## Ready 前机械自检
+- 目标已实现且验证完成；未完成不报 ready。
+- facts 每条有一手来源（file:line / 命令+输出 / URL / ticket / trigger）；未核实不写成事实。
+- 改过代码或文件：报告附实际命令与输出（带时间），并证明原问题消失。
+- 动过文件读写：工单目录有 before/after 完整输出与删除台账（before 早于第一次改动）。
+- 只有真实 PR 才填 pr_number；没有 PR 则省略或 null。

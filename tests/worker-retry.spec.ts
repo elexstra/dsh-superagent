@@ -28,7 +28,7 @@ const retries = (worker: string) => deliveries(worker).filter(call => call.text.
 const report = (ticketId: string) => latestAssignment(h!.runtime.store.tickets.get(ticketId)!)?.report as { state?: string; summary?: string; code?: string } | undefined
 
 describe('worker retry: 429 respects provider Retry-After (aligned with review)', () => {
-  it('waits the delay the provider named instead of the fixed local backoff', async () => {
+  it('waits the delay the provider named instead of the longer local backoff', async () => {
     h = await startRuntime()
     const one = await accepted()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })

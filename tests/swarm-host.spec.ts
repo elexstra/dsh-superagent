@@ -796,3 +796,40 @@ it('wakes a peer subagent seat through subagent messaging and reports it as deli
   expect(said.delivered).toEqual([to])
   expect(h.subagents.sent.some(message => message.targetId === to && message.text.includes('帮我看一下 src/a 的改法'))).toBe(true)
 })
+
+it('does not spin a retried failed card through busy → 自愈 idle → re-push until the wake budget is gone', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const seat = await startSeat(one.ticket.id)
+  const task = await boardCall(seat, { op: 'add', title: '改 a' })
+  await boardCall(seat, { op: 'take', task_id: task.task_id })
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  await boardCall(seat, { op: 'drop', task_id: task.task_id, why: '第一次失败' })
+  // 调度器把 failed 卡重推一次；席位没答复前不得被对账成 idle 再重推。
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  await vi.waitFor(() => expect(sentTo(seat).some(call => call.text.includes('（重试）'))).toBe(true))
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  expect(eventsOf(one.ticket.id).some(event => event.kind === 'say' && event.by === 'host' && event.text.includes('【自愈】'))).toBe(false)
+  expect(sentTo(seat).filter(call => call.text.includes('（重试）'))).toHaveLength(1)
+  expect(seatStates(one.ticket.id, seat).at(-1)).toBe('busy')
+  expect(schedulerOf(one.ticket.id)).toMatchObject({ paused: false })
+  expect(schedulerOf(one.ticket.id)!.wakes).toBeLessThan(5)
+})
+
+it('matches prefer_seat against the seat name DSH records in the review catalog', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const other = await startSeat(one.ticket.id, 'seat-1')
+  const named = await startSeat(one.ticket.id, 'seat-2')
+  // DSH 在 review 会话上记一条 subagent/catalog（version 3 带 name）；插件把它写回席位。
+  h.ctx.emit('session/event', { id: `review-${one.ticket.id}` } as never,
+    { type: 'subagent/catalog', seq: 1, data: { version: 3, childId: named, childCreatedAt: 1, mode: 'continuable', label: '席位 B', name: 'split-core-rsi' } } as never)
+  await vi.waitFor(() => expect(swarmRuntime().board(one.ticket.id).state.seats[named]?.name).toBe('split-core-rsi'))
+  const task = await boardCall(other, { op: 'add', title: '拆 tickets', prefer_seat: 'split-core-rsi' })
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  await vi.waitFor(() => expect(sentTo(named).some(call => call.text.includes(`把看板任务 ${task.task_id}`))).toBe(true))
+  expect(sentTo(other).some(call => call.text.includes(`把看板任务 ${task.task_id}`))).toBe(false)
+  const summary = (await boardCall(named, { op: 'summary' })).board ?? ''
+  expect(summary).toContain(`split-core-rsi=${named}`)
+})

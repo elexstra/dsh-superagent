@@ -8,6 +8,8 @@ Notable public changes to `dsh-superagent-general`.
 - Provides the orchestrator/worker prompt runtime, source integrations, ticket and contract bus, swarm coordination, and management panel.
 
 ## 2026-12-31
+- 修复：蜂群调度器对 `failed` 卡的重试推送不再自旋。`src/swarm/scheduler.ts` 的 `heldAlive` 把「同一 revision 的 failed 重试推送」当作持有，席位被推后下一轮对账不再误判 idle（`seat-idle`）并立刻重推同一张卡烧光 `wakeBudget`；席位再次失败写新 revision 后旧持有作废，可照常重试或触顶熔断。
+- 修复：`preferSeat` 同时按席位逻辑名（`subagent` 创建时的 `name`）匹配。`src/swarm/board.ts` 的 `seat` 事件与席位视图增加可选 `name`（后续状态事件沿用）；`src/app/sessions/tooling.ts` / `manager.ts` 在 `bindSeat` 与 review 会话的 `subagent/catalog` 事件上把逻辑名写回看板；`src/swarm/scheduler.ts` 的 `pickSeat` 按 seatId 或逻辑名点名；`src/app/swarm.ts` 的看板摘要把席位写成 `逻辑名=seatId`。
 - 修复：`recordMetrics` 在本轮已重新采样 `options.arch` 时不再从当日旧行回填已被测为 `0` 或已清除的 `arch.*` 键（如 `arch.idlePolledThreads`、`arch.snapshotAgeHours`、`arch.snapshotStale`），避免同日早些时候的过期架构读数残留一整天。
 - 修复：兼容 DSH `0.4.x` 的 `WorkspaceEntity` v3 结构（工作区路径从 `item.path` 迁移到 `defaultEnvironmentId` + `workspaceRegistry.environments.get(id).resources[0].path`）。`src/app/sessions/shared.ts` 新增 `workspacePath()` 兼容两代结构并加固 `samePath()` 对 `undefined` 的保护，`src/app/sessions/manager.ts` 的 `ensure` / `archiveTicket` / `pruneEndedRegistrations` / `restore` 统一改走 `workspacePath()`。
 - 修复：放宽 `engines.dsh` 版本范围至 `>=0.2.2-rc.5 <0.5.0-0` 以兼容 DSH `0.4.x`，补齐本地回环文件队列进件通道，并解除 RSI 评估循环的长期死锁、伪突增风暴与空转线程误报。

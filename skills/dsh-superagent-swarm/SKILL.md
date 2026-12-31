@@ -11,7 +11,7 @@ description: 在蜂群执行区认领看板任务、与同单席位互问、提�
 ## 看板模型
 一张工单只有一条只追加的蜂群事件流（落盘 `swarm:<ticketId>`）。热重载或崩溃后宿主按事件流重放重建看板：不要要求重启，也不要自己另建一份任务清单。
 事件八类：`open`（工单目标、判据、目录与分支）、`seat`（席位登记）、`add`（任务卡）、`task`（状态迁移）、`amend`（改依赖）、`say`（平级发言）、`ask`（审批包与批复）、`finished`（全看板完成且交叉复核通过后结案）。
-任务卡字段：`title`、`details`、`needs`（依赖的任务 id，可用 `amend` 改）、`writePaths`（写域）、`preferSeat`、`maxRetries`。`details` 写清验收判据，不要只写标题。
+任务卡字段：`title`、`details`、`needs`（依赖的任务 id，可用 `amend` 改）、`writePaths`（写域）、`preferSeat`（席位的 seatId 或逻辑名——`subagent` 创建时的 name，摘要里写作 `逻辑名=seatId`）、`maxRetries`。`details` 写清验收判据，不要只写标题。
 任务状态：`open`（可认领）→ `doing`（有人持有）→ `need`（挂起等审批或答复）/ `done` / `failed` / `retired`（已退役，不再是工作）。每次迁移都基于读到的当前 `on`（上一版本），不要凭记忆写。
 同一状态分叉时确定性收敛：按「终态优先（`done` 高于 `retired`）→ 推进步数多 → 更早的事件」选主分支；其余分支作为旁证保留（`others`），不删除、不改写。
 写域互斥按路径段比较：`a/b` 与 `a/b/c` 冲突；`a/b` 与 `a/bc` 不冲突。不要用字符串前缀判断，也不要凭目录名相似就断言不冲突。

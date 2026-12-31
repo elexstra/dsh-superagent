@@ -142,7 +142,8 @@ export function swarmTools(host: SwarmToolsHost): Tool[] {
 
   /** Appends a state change of the seat itself, so the scheduler sees the seat free or busy. */
   const seatState = (seat: SeatView, state: SeatView['state']): void => {
-    swarm.append(ticketId, { ...swarm.stamp(ticketId, seatId, 'seat'), kind: 'seat', seatId: seat.seatId, model: seat.model,
+    swarm.append(ticketId, { ...swarm.stamp(ticketId, seatId, 'seat'), kind: 'seat', seatId: seat.seatId,
+      ...(seat.name ? { name: seat.name } : {}), model: seat.model,
       role: seat.role, workspace: seat.workspace, tools: seat.tools, state })
   }
 

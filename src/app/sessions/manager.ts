@@ -43,6 +43,7 @@ import {
   alignExecutorRoute,
   decorateSession,
   deliverSeat as deliverSeatToAgent,
+  observeSeatCatalog,
 } from './tooling.ts'
 
 /**
@@ -90,6 +91,8 @@ export class Sessions {
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
     ctx.on('session/event', (session, event) => {
+      const seen = event as { type?: string; data?: unknown }
+      if (seen.type === 'subagent/catalog') observeSeatCatalog(this.host, session.id, seen.data)
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return

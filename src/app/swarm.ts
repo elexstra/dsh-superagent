@@ -228,7 +228,9 @@ export function boardSummary(board: BoardState, options: { seatId?: string; expa
   if (claimable.length) lines.push(`可认领：${claimable.map(task => task.taskId).join(', ')}`)
   if (board.seatOrder.length) lines.push(`席位：${board.seatOrder.map(seatId => {
     const seat = board.seats[seatId]!
-    return `${seatId}(${seat.role},${seat.state}${seat.workspace.kind === 'worktree' ? ',worktree' : ''})`
+    // 有逻辑名时写成「逻辑名=seatId」(subagent 创建时的 name 与 seatId 两个都能填 preferSeat)。
+    const label = seat.name ? `${seat.name}=${seatId}` : seatId
+    return `${label}(${seat.role},${seat.state}${seat.workspace.kind === 'worktree' ? ',worktree' : ''})`
   }).join(' ')}`)
   if (options.scheduler) lines.push(`调度：wakes ${options.scheduler.wakes}，paused ${options.scheduler.paused}`)
   const pending = board.approvals.filter(approval => approval.state === 'pending')

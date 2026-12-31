@@ -106,19 +106,26 @@ export function cardsOfSeat(board: BoardState, seatId: string): TaskView[] {
 }
 
 /**
- * 一条持有还算不算数：任务仍在等它（`open`，被推送未认领）或仍归它做（`doing` 且主人是它或未写主人），
- * 且席位还在看板上、没有下线。持有清理与席位「有没有活」共用这一条，不各写一份。
+ * 一条持有还算不算数：任务仍在等它（`open`，被推送未认领）、仍归它做（`doing` 且主人是它或未写主人），
+ * 或它是 `failed` 卡的重试推送且还停在被推的那一版（席位没认领、也没再次 drop，`rev` 没变）。
+ * 最后一种把「重试推送未答复」当持有：席位被推后宿主只写 seat=busy，卡要等席位 take 才变成 doing；
+ * 若不认 failed，下一轮对账只见「没有 doing/need 卡、也没有持有」，把席位打回 idle，随后又立刻重推同一张卡，
+ * 唤醒预算在 1–2 秒内烧光。席位再次失败会写新 revision，旧持有随之作废并可重新重试。
+ * 席位还在看板上、没有下线是前提。持有清理与席位「有没有活」共用这一条，不各写一份。
  */
 export function heldAlive(board: BoardState, seatId: string, held: HeldTask): boolean {
   const task = board.tasks[held.taskId]
   const seat = board.seats[seatId]
-  return !!task && !!seat && seat.state !== 'offline'
-    && (task.state === 'open' || (task.state === 'doing' && (!task.who || task.who === seatId)))
+  if (!task || !seat || seat.state === 'offline') return false
+  if (task.state === 'open') return true
+  if (task.state === 'doing') return !task.who || task.who === seatId
+  return task.state === 'failed' && task.rev === held.rev
 }
 
 /**
- * 席位「有没有活」的唯一判据：名下持着 `doing` / `need` 卡，或还持有已推送、尚未答复的任务。
- * 它是 `seatIdleReason` 的内核，也是被抢单判据（推送的卡被别的席位拿走 / 做完）唯一的写法。
+ * 席位「有没有活」的唯一判据：名下持着 `doing` / `need` 卡，或还持有已推送、尚未答复的任务
+ * （含 `failed` 卡的重试推送，见 `heldAlive`）。它是 `seatIdleReason` 的内核，也是被抢单判据
+ * （推送的卡被别的席位拿走 / 做完）唯一的写法。
  */
 export function seatHasWork(board: BoardState, held: Readonly<Record<string, HeldTask>>, seatId: string): boolean {
   if (cardsOfSeat(board, seatId).length > 0) return true
@@ -128,7 +135,7 @@ export function seatHasWork(board: BoardState, held: Readonly<Record<string, Hel
 
 /**
  * 忙席位该不该落回 `idle` 的理由；空串表示它还有活、保持忙。
- * - 名下既没有 `doing` / `need` 卡，也没有推送未答复的持有：它没有任何可等的事。
+ * - 名下既没有 `doing` / `need` 卡，也没有推送未答复的持有（含 failed 卡的重试推送）：它没有任何可等的事。
  * - 宿主会话已不在运行态（`live` 给出且不含它）且名下没有 `doing` 卡：回合结束、被中断或已销毁，
  *   `need` 卡的批复由看板与 review 继续推进，不靠这个席位。
  * `live` 读不到（`undefined`）时只按第一条判：读不到不等于没有活会话。
@@ -536,7 +543,11 @@ export function stepScheduler(state: SchedulerState, tick: SchedulerTick, partia
       return !!seat && seat.state === 'idle' && !next.held[seatId] && !usedSeats.has(seatId)
     })
     if (idle.length === 0) return undefined
-    if (task.preferSeat && idle.includes(task.preferSeat)) return board.seats[task.preferSeat]
+    // preferSeat 可写 seatId（UUID）或席位的逻辑名（subagent 创建时的 name，如 split-core-rsi）；两者都认。
+    if (task.preferSeat) {
+      const preferred = idle.find(seatId => seatId === task.preferSeat || board.seats[seatId]?.name === task.preferSeat)
+      if (preferred) return board.seats[preferred]
+    }
     for (let offset = 0; offset < board.seatOrder.length; offset += 1) {
       const index = (next.cursor + offset) % board.seatOrder.length
       const seatId = board.seatOrder[index]

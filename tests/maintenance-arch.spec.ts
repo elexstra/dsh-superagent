@@ -17,7 +17,7 @@ import type { ViewHost } from '../src/app/views/records.ts'
 import { dimensionViews, type MaintenanceMetricDay, type MaintenanceOptimizationPath } from '../src/app/views/maintenance.ts'
 import { architectureMetrics, idlePolledThreads, listSourceFiles, liveModuleLines, refreshArchitecture, scanArchitecture, weekStamp,
   type ArchFileAccess } from '../src/maintenance/architecture.ts'
-import { dailyMetrics, METRICS } from '../src/maintenance/telemetry.ts'
+import { dailyMetrics, METRICS, recordMetrics } from '../src/maintenance/telemetry.ts'
 import { Maintenance, type MaintenanceHost } from '../src/maintenance/service.ts'
 import { RSI_RULES, Rsi, dimensionStateOf, riskOfPath, verifyClassOf, type RsiContext } from '../src/maintenance/rsi.ts'
 import { ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS,
@@ -240,6 +240,25 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     const withSources = await architectureMetrics(store, { threads: [thread(['t1'])], roundMs: 90_000, lagSamples: [5, 10, 80], now: at(NOW) })
     expect(withSources).toMatchObject({ 'arch.idlePolledThreads': 1, 'arch.maintenanceRoundMs': 90_000, 'arch.eventLoopLagP90Ms': 80 })
     expect(await architectureMetrics(store, { lagSamples: [], now: at(NOW) })).toEqual({})
+  })
+
+  it('clears stale same-day arch.* readings when a later recordMetrics round measures them at 0', async () => {
+    store.maintenance.metrics.save(day('2026-12-23', {
+      'arch.idlePolledThreads': 23,
+      'arch.snapshotStale': 1,
+      'arch.snapshotAgeHours': 165,
+      'context.compactions': 4,
+    }))
+    const files = tree({ 'v/src/a.ts': moduleOf(50) })
+    const saved = await recordMetrics(store, at(NOW), {
+      arch: { sourceDir: 'v/src', files, threads: [], lagSamples: [], now: at(NOW) },
+    })
+    expect(saved.metrics['arch.idlePolledThreads']).toBeUndefined()
+    expect(saved.metrics['arch.snapshotStale']).toBeUndefined()
+    expect(saved.metrics['arch.snapshotAgeHours']).toBeUndefined()
+    expect(saved.metrics['arch.snapshotFresh']).toBe(1)
+    // Event-folded non-arch keys from earlier in the same day are still preserved.
+    expect(saved.metrics['context.compactions']).toBe(4)
   })
 
   it('forces a fresh snapshot on demand inside the week, keeping the growth-streak rule', async () => {

@@ -411,7 +411,12 @@ export async function recordMetrics(store: TelemetryStore, now = new Date(), opt
   const previous = store.maintenance.metrics.list().find(day => day.date === row.date)
   // The event half starts from what the day already folded (a key with no new event keeps its value), then adds only
   // the events past the cursor, which then advances: passing the same stream again counts nothing twice.
-  for (const [name, value] of Object.entries(previous?.metrics ?? {})) if (row.metrics[name] === undefined) row.metrics[name] = value
+  // When `options.arch` was freshly measured on this round, an omitted `arch.*` key is a measured 0 (or cleared
+  // mutually-exclusive stale flag), never a missing event key - do not resurrect stale same-day readings from `previous`.
+  for (const [name, value] of Object.entries(previous?.metrics ?? {})) {
+    if (options.arch && name.startsWith('arch.')) continue
+    if (row.metrics[name] === undefined) row.metrics[name] = value
+  }
   const events = options.events ?? []
   if (events.length) {
     const cursor = store.get(KV.maintenance.metricCursor)

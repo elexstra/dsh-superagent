@@ -16,7 +16,10 @@
 | `rsi.ts` | RSI 的门面：一句话职责与既有公开再导出；实现分类在同目录的 `rsi/` 子模块（见下）。 |
 | `rsi/ledger.ts` | 提案账本与验效：`RsiRecord` 的存取、指纹占用与 14 天冷却的唯一判据、分级观察窗、前后对比投影、退化告警与回退提案、前厅契约投递。`RsiLedger` 是 `Rsi` 继承链的基类。 |
 | `rsi/cycle.ts` | 评估单生命周期：待办队列与节拍状态、前厅评审（`review`）、外部原子提案进件、超龄提醒、打包成提案并注入 Trigger、评审包与任务包文本。`RsiCycle` 继承 `RsiLedger`。 |
-| `rsi/engine.ts` | 引擎与对外的 `Rsi` 类（继承 `RsiCycle`）：动态触发、一次合并、`reconcile` 四段投影（含已派发触发器对齐 `reconcileDispatched`）、实态存活门禁（含第七维磁盘复核）、`evaluate` / `due` / `cycle` 的周期入口。 |
+| `rsi/engine.ts` | 引擎与对外的 `Rsi` 类（继承 `RsiCycle`）：一次合并（`merge`）、批次证据合并与类级聚合（`pathsOf` / `classPathOf` / `fullWindow` / `closeSheets`）、`evaluate` / `due` / `cycle` 的周期入口，以及把门禁、`reconcile` 与动态触发委托给下列三个协作者。 |
+| `rsi/liveness.ts` | 实态存活门禁 `RsiLiveness`：`isStillLive` 统一入口（`livenessOf` 判过期、`avoidanceOf` / `archKindSwapOf` 判避让）、探针与指标读数（`probeStateOf` / `metricStateOf`）、第七维实时磁盘复核（`archDiskMismatch` / `refreshArch`，同一份可疑快照只重扫一次）。 |
+| `rsi/reconcile.ts` | `reconcile` 四段投影 `RsiReconcile`：已派发触发器对齐 `reconcileDispatched`、评估单与提案镜像 `reconcileMirror`、旧记录归一 `normalizeObsolete`、待审单新鲜度 `reconcileStale` 与存量善后 `reconcileLegacy`。 |
+| `rsi/schedule.ts` | 动态触发与突增 `RsiSchedule`：`triggerOf` 四层节拍（突增 / 活跃 / 低谷 / 上限）、突增防抖 `spikeNotDebounced`、类指纹与返工率突增（`spikesOf` / `reworkSpike`）、突增 path 与落点表（`spikePaths` / `SPIKE_TARGET`）。 |
 | `rsi/rules.ts` | 13 条确定性规则与唯一的 `RSI_RULES` 列表；每条只在证据过线时提案，纯函数、不写 Store。 |
 | `rsi/dimensions.ts` | 维度判据：`arch.*` 读数（规则与门禁共用）、指标移动判定 `moveOf`、窗口完整性 `windowGapOf`、维度状态表 `DIMENSION_STATE` 与验效分级 `verifyClassOf`。 |
 | `rsi/paths.ts` | 路径与指纹工具：实例指纹→类级指纹、冷却与别名键、落点提取与重叠、arch 周戳与模块行数表、同一 finding 的合并。 |

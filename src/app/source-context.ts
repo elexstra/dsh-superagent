@@ -22,8 +22,8 @@ export interface SourceContextDeps {
   readonly setupProblem?: SetupProblem | undefined
   /** Why setup found no Feishu bot even though the Feishu Source names a CLI. */
   readonly feishuProblem?: SetupProblem | undefined
-  /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
-  receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /** Hands a Trigger to the Engine and schedules the pass that assesses it; with `attachTo`, it is attached to that ticket instead of queuing for Eval (see `Passes.receive`). */
+  receive(trigger: Trigger, attachTo?: string): ReceiveResult | Promise<ReceiveResult>
 }
 
 /**
@@ -43,7 +43,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       const instance = deps.sources.instance<C>(id)
       return instance?.enabled ? instance.config : undefined
     },
-    receive: trigger => deps.receive(trigger),
+    receive: (trigger, attachTo) => deps.receive(trigger, attachTo),
     atomic: work => store.atomic(work),
     state: {
       get: name => store.get(name),

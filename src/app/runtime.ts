@@ -436,7 +436,8 @@ export class Runtime extends Service implements SourceHost {
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.inbox.drainInbox() }
-      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue, assignmentHealth: () => engine.assignmentHealth(),
+      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger),
+        attach: (ticketId, triggerId) => engine.attach(ticketId, triggerId), evaluateDue, assignmentHealth: () => engine.assignmentHealth(),
         attentionDue: () => engine.attentionDue(), aggregateFollowups: () => engine.aggregateFollowups() }, effects,
         reconcile: async () => {
           // Legacy stale attention (a later blocked review already superseded the question) is cleared before the
@@ -452,7 +453,7 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
-        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: (trigger, attachTo) => passes.receive(trigger, attachTo) }
       // 「前厅」就是 Session 来源的回复集中目标 replySessionId，与 Outbox 认定的人读链条一致；没配置时回落到主会话 relay。
       // RSI 评审包与 dragon_report 的契约唤醒共用这一处：二者都只投内部会话，绝不落到 GitHub 或任何外部渠道。
       const deliverFront = (requestId: string, text: string): { channel: 'front'; sessionId: string } | { channel: 'relay' } => {

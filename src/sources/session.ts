@@ -491,8 +491,16 @@ async function runSession(
                 if (!structured) {
                     if (human.length) {
                         // 人在 owner 标记的窗口里打字：说话的是人类用户，不是 owner 代理身份——这一支不传 `owner`。
-                        context.receive(triggerOf(session.id, human[0]!.id, turnText(human, config.replies === false ? undefined : reply),
-                            config.addressed === 'direct', replyChannel(config, session.id)))
+                        const trigger = triggerOf(session.id, human[0]!.id, turnText(human, config.replies === false ? undefined : reply),
+                            config.addressed === 'direct', replyChannel(config, session.id))
+                        // 2026-12-31：前厅会话（replySessionId 非空且就是本会话）里人直接回话、本轮没调 dragon_decide /
+                        // dragon_command 时，若全局恰好一张未结束工单挂着 attention，这句话就是那张工单在等人的回答：
+                        // 确定性挂到该工单（它的 review 层收到 Input），不再先当 Eval 候选。0 张、≥2 张或非前厅会话仍走
+                        // 原来的 receive → Eval。只解除「前厅人话回到工单」这一件，不恢复 2026-11-14 取消过的按 thread
+                        // 订阅自动 fanout。structured 的回合同样保持跳过（见上面的 `if (!structured)`）。
+                        const asking = config.replySessionId !== '' && session.id === config.replySessionId
+                            ? context.tickets.open().filter(ticket => ticket.attention) : []
+                        context.receive(trigger, asking.length === 1 ? asking[0]!.id : undefined)
                     } else if (cached && reply !== undefined && !(internalOnly && !relayed)) {
                         // 只被通知唤醒、没有说话的一轮：回复仍按既有 `agent_reply` 成为候选；owner 会话里的这条回复才按人待。
                         // 工具/子代理收工回执唤醒的续话不在此列：那只是同一次派发的收尾，不是新的一轮需求。

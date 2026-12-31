@@ -36,6 +36,52 @@ import {
   type SubagentMessaging,
 } from './shared.ts'
 
+/** `ctx.subagents.listDescendants` 里插件读的最小一行：子会话 id 与创建时的逻辑名（subagent name）。 */
+interface NamedSubagentRow {
+  id: string
+  name?: string
+}
+
+/** The slice of DSH's subagent service the seat naming reads. */
+interface NamedSubagents {
+  listDescendants?(rootSessionId: string, signal?: AbortSignal): Promise<readonly NamedSubagentRow[]>
+}
+
+/**
+ * 读席位的逻辑名：review 用 `subagent` 创建席位时给的 `name`，DSH 记在父会话的子代理目录（`subagent/catalog`）里。
+ * 宿主没提供目录接口、会话查不到或没有 name 时返回 undefined：preferSeat 退回只认 seatId 的老行为。
+ */
+async function seatCatalogName(self: SessionsToolingHost, parentSessionId: string | undefined, seatId: string): Promise<string | undefined> {
+  if (!parentSessionId) return undefined
+  const subagents = self.ctx.get('subagents') as NamedSubagents | undefined
+  if (typeof subagents?.listDescendants !== 'function') return undefined
+  try {
+    const rows = await subagents.listDescendants(parentSessionId)
+    const name = rows.find(row => row.id === seatId)?.name
+    return typeof name === 'string' && name.trim() !== '' ? name : undefined
+  } catch (error) {
+    self.ctx.logger.warn('dsh-superagent: could not read the seat name of %s from the subagent catalog: %s', seatId, describeError(error))
+    return undefined
+  }
+}
+
+/**
+ * 把 DSH 的 `subagent/catalog` 事实（review 会话上的子代理目录项）写回看板席位：带 name 的目录项记的正是
+ * review 传给 `subagent` 的逻辑名，任务卡的 `preferSeat` 可以按它点名。席位还没登记时不做任何事：
+ * `bindSeat` 登记时会从同一份目录补读。
+ */
+export function observeSeatCatalog(host: SessionsHost, parentSessionId: string, data: unknown): void {
+  const ticketId = reviewOfSession(parentSessionId)
+  if (ticketId === undefined) return
+  const entry = data as { childId?: unknown; name?: unknown } | undefined
+  if (typeof entry?.childId !== 'string' || typeof entry.name !== 'string' || entry.name.trim() === '') return
+  const board = host.swarm.board(ticketId)
+  const seat = board.state.seats[entry.childId]
+  if (!seat || seat.name === entry.name) return
+  host.swarm.append(ticketId, { ...host.swarm.stamp(ticketId, entry.childId, 'seat'), kind: 'seat', seatId: seat.seatId,
+    model: seat.model, role: seat.role, workspace: seat.workspace, tools: seat.tools, state: seat.state, name: entry.name })
+}
+
 /** The Sessions surface tooling functions need. Implemented by `Sessions` in manager.ts. */
 export interface SessionsToolingHost {
   readonly host: SessionsHost
@@ -380,10 +426,14 @@ export async function bindSeat(self: SessionsToolingHost, agent: Agent, binding:
   // overrides a person's later choice.
   if (!board.state.seats[agent.id]) {
     // 先钉模型再登记：看板的 seat 事件写真实选中的 `provider/model`，不是只写模型名或 'default'；工具的可见性也
-    // 晚于登记，等待 `swarm_board` 出现的调用方因此能读到已钉好的模型。
-    const model = await seatModel(self, agent, settings)
+    // 晚于登记，等待 `swarm_board` 出现的调用方因此能读到已钉好的模型。逻辑名来自父会话的子代理目录
+    // （`subagent` 的 name）；目录还没写入时由 observeSeatCatalog 在 catalog 事件到达后补上。
+    const [model, name] = await Promise.all([
+      seatModel(self, agent, settings),
+      seatCatalogName(self, agent.session.header.parentSession, agent.id),
+    ])
     const stamp = self.host.swarm.stamp(ticketId, agent.id, 'seat')
-    self.host.swarm.append(ticketId, { ...stamp, kind: 'seat', seatId: agent.id, model,
+    self.host.swarm.append(ticketId, { ...stamp, kind: 'seat', seatId: agent.id, ...(name ? { name } : {}), model,
       role: 'builder', workspace: { kind: 'subdir', path: self.host.store.tickets.get(ticketId)?.execution?.directory ?? '' },
       tools: ['swarm_board', 'swarm_peer', 'swarm_ask'], state: 'idle' })
     registerSurface()
@@ -393,6 +443,15 @@ export async function bindSeat(self: SessionsToolingHost, agent: Agent, binding:
     registerSurface()
     // 重载/恢复时旧 seat 可能仍钉着已下架或已冷却的模型：发消息前对齐到当前链首位活模型。
     await alignExecutorRoute(self, agent)
+    // 旧看板的席位没有逻辑名（升级前的 seat 事件）：从父会话的子代理目录补读一次，有就补一条同状态席位的 seat 事件。
+    const existing = self.host.swarm.board(ticketId).state.seats[agent.id]
+    if (existing && !existing.name) {
+      const name = await seatCatalogName(self, agent.session.header.parentSession, agent.id)
+      if (name) {
+        self.host.swarm.append(ticketId, { ...self.host.swarm.stamp(ticketId, agent.id, 'seat'), kind: 'seat', seatId: existing.seatId,
+          model: existing.model, role: existing.role, workspace: existing.workspace, tools: existing.tools, state: existing.state, name })
+      }
+    }
   }
 }
 

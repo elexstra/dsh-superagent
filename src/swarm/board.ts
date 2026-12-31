@@ -48,6 +48,8 @@ export interface SeatWorkspace {
 export interface SeatEvent extends SwarmEventBase {
   kind: 'seat'
   seatId: string
+  /** 逻辑名（`subagent` 创建时的 `name`，如 split-core-rsi）；老事件没有这一项。 */
+  name?: string
   /** 模型档位或具体模型名，用于异构复核匹配。 */
   model: string
   role: SeatRole
@@ -181,6 +183,8 @@ export interface OpenView {
 
 export interface SeatView {
   seatId: string
+  /** 逻辑名（`subagent` 创建时的 `name`）；老事件没有这一项。 */
+  name?: string
   model: string
   role: SeatRole
   workspace: SeatWorkspace
@@ -452,7 +456,9 @@ export function project(ticketId: string, events: readonly SwarmEvent[]): BoardS
       if (!state.open) state.open = { goal: event.goal, criteria: [...event.criteria], ticketDir: event.ticketDir, branch: event.branch, worktree: event.worktree, by: event.by, time: event.time }
     } else if (event.kind === 'seat') {
       if (!state.seats[event.seatId]) state.seatOrder.push(event.seatId)
-      state.seats[event.seatId] = { seatId: event.seatId, model: event.model, role: event.role, workspace: { ...event.workspace }, tools: [...event.tools], state: event.state, rev: event.id }
+      // 逻辑名创建后不变：后续状态事件没带 name 时沿用最近一次的名字（老事件与外部写法都容错）。
+      const name = event.name ?? state.seats[event.seatId]?.name
+      state.seats[event.seatId] = { seatId: event.seatId, ...(name !== undefined ? { name } : {}), model: event.model, role: event.role, workspace: { ...event.workspace }, tools: [...event.tools], state: event.state, rev: event.id }
     } else if (event.kind === 'say') {
       state.says.push(event)
     }

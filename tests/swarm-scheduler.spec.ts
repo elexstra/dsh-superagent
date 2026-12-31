@@ -376,6 +376,55 @@ describe('调度器', () => {
     expect(take(actions, 'push')).toEqual([expect.objectContaining({ taskId: 't1', retry: true })])
   })
 
+  it('重推的 failed 卡在席位答复前算持有：不落回 idle，也不再重推', () => {
+    const card = add(3, 't1')
+    const failed = task(4, 't1', card.id, 'failed', { who: 'a' })
+    const events: SwarmEvent[] = [open(1), seat(2, 'a'), card, failed]
+    const pushed = stepScheduler(initialSchedulerState(), { now: NOW, board: boardOf(events) })
+    expect(take(pushed.actions, 'push')).toEqual([expect.objectContaining({ seatId: 'a', taskId: 't1', retry: true })])
+    expect(pushed.state.held.a).toMatchObject({ taskId: 't1', rev: boardOf(events).tasks.t1!.rev })
+    // 宿主执行 push：席位落 busy，卡仍是 failed（席位还没 take）。下一轮对账不能把席位打回 idle。
+    const busy = boardOf([...events, seat(5, 'a', { state: 'busy' })])
+    const second = stepScheduler(pushed.state, { now: NOW + 1, board: busy })
+    expect(take(second.actions, 'seat-idle')).toEqual([])
+    expect(take(second.actions, 'push')).toEqual([])
+    expect(second.state.held.a).toMatchObject({ taskId: 't1' })
+    expect(second.state.wakes).toBe(1)
+    // 席位认领后（doing）照常保持忙。
+    const taken = boardOf([...events, seat(5, 'a', { state: 'busy' }), task(6, 't1', failed.id, 'doing', { who: 'a' })])
+    expect(take(stepScheduler(second.state, { now: NOW + 2, board: taken }).actions, 'seat-idle')).toEqual([])
+  })
+
+  it('重推的 failed 卡再次失败（新 revision）才清持有并再重试，触顶则熔断', () => {
+    const card = add(3, 't1')
+    const failed1 = task(4, 't1', card.id, 'failed', { who: 'a' })
+    const events: SwarmEvent[] = [open(1), seat(2, 'a'), card, failed1]
+    const pushed = stepScheduler(initialSchedulerState(), { now: NOW, board: boardOf(events) })
+    const doing = task(5, 't1', failed1.id, 'doing', { who: 'a' })
+    const failed2 = task(6, 't1', doing.id, 'failed', { who: 'a' })
+    const second = stepScheduler(pushed.state, { now: NOW + 1, board: boardOf([...events, doing, failed2]) })
+    expect(take(second.actions, 'push')).toEqual([expect.objectContaining({ seatId: 'a', taskId: 't1', retry: true })])
+    expect(second.state.held.a).toMatchObject({ taskId: 't1', rev: failed2.id })
+    // 第三次失败到达重试上限：不再重推，升级暂停。
+    const failed3 = task(7, 't1', failed2.id, 'failed', { who: 'a' })
+    const capped = stepScheduler(second.state, { now: NOW + 2, board: boardOf([...events, doing, failed2, failed3]) })
+    expect(take(capped.actions, 'push')).toEqual([])
+    expect(take(capped.actions, 'escalate')[0]).toMatchObject({ reason: 'retry-cap' })
+    expect(capped.state.paused).toBe(true)
+  })
+
+  it('preferSeat 按席位逻辑名（subagent name）匹配，不只 seatId', () => {
+    // 点名逻辑名的是第二张席位：只按 seatId 匹配会轮转到第一张，测试才能分辨。
+    const events: SwarmEvent[] = [
+      open(1),
+      seat(2, 'seat-uuid-other', { name: 'split-tools-client' }),
+      seat(3, 'seat-uuid-named', { name: 'split-core-rsi' }),
+      add(4, 't1', { preferSeat: 'split-core-rsi' }),
+    ]
+    const { actions } = stepScheduler(initialSchedulerState(), { now: NOW, board: boardOf(events) })
+    expect(take(actions, 'push').map(action => action.seatId)).toEqual(['seat-uuid-named'])
+  })
+
   it('已退役的卡不再重试、不触发熔断，结案判据把它当终态', () => {
     const card = add(3, 't1')
     const failed1 = task(4, 't1', card.id, 'failed', { who: 'a' })

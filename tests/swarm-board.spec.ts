@@ -108,6 +108,11 @@ describe('无锁看板', () => {
     expect(journal.load('ticket')).toHaveLength(1)
   })
 
+  it('席位逻辑名进投影，后续不带 name 的状态事件沿用最近一次的名字', () => {
+    const board = project('ticket', [open(1), seat(2, 'seat-a', { name: 'split-core-rsi' }), seat(3, 'seat-a', { state: 'busy' })])
+    expect(board.seats['seat-a']).toMatchObject({ seatId: 'seat-a', name: 'split-core-rsi', state: 'busy' })
+  })
+
   it('同一个 on 分叉时终态 done 优先，其余完成分支进 others 作旁证', () => {
     const card = add(2, 't1')
     const doing = task(3, 't1', card.id, 'doing')

@@ -84,6 +84,8 @@ agent 侧读同一份投影不需要 web 凭据：席位工具 `swarm_board` 的
   `TaskView.others` 作旁证，事件本身永不删除。
 - 依赖是卡片元数据：`amend` 事件替换 `needs`，按全序最后一条生效，不进状态分支；写入口只收已存在的任务 id，
   拒绝自依赖、成环与已退役的目标。`retired` 是终态：不派发、不重试、不阻塞结案，但分叉收敛时 `done` 仍优先于它。
+- 席位逻辑名：`seat` 事件可带 `name`（review 用 `subagent` 创建席位时给的逻辑名，DSH 记在 review 会话的 `subagent/catalog` 里）；投影后后续不带 `name` 的状态事件沿用最近一次的名字。任务卡的 `preferSeat` 写 seatId 或这个逻辑名都能点名（`stepScheduler` 的 `pickSeat` 两处都认）。
+- 重试推送也算持有：`failed` 卡被重试推送后、席位答复前仍是 `failed`。`heldAlive` 把「同一 revision 的 failed 重试推送」算作持有，席位对账不会把 busy 的席位置回 idle 再重推同一张卡；席位再次失败会写新 revision，旧持有随之作废并照常再重试（到上限则熔断）。
 - 写域互斥按路径段比较（`a/b` 与 `a/b/c` 重叠，`a/b` 与 `a/bc` 不重叠，Windows 大小写不敏感）；
   `isolatedWorktrees` 打开时改由独立 worktree 隔离，末置合流任务靠依赖串行。
 - 写域占用的是 `doing` 与 `need` 两种状态：任务转 `need` 等审批时席位 worktree 里已经有改动，所以派发

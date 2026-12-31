@@ -224,7 +224,7 @@ export abstract class ExecutorSwarm extends ExecutorCore {
   /** Writes a seat event with a new state (busy when a task is pushed, idle when it finishes or is reclaimed). */
   private appendSeat(ticketId: string, seat: SeatView, state: SeatView['state']): void {
     const event: SeatEvent = { ...this.host.swarm.stamp(ticketId, seat.seatId, 'seat'), kind: 'seat', seatId: seat.seatId,
-      model: seat.model, role: seat.role, workspace: seat.workspace, tools: seat.tools, state }
+      ...(seat.name ? { name: seat.name } : {}), model: seat.model, role: seat.role, workspace: seat.workspace, tools: seat.tools, state }
     this.host.swarm.append(ticketId, event)
   }
 

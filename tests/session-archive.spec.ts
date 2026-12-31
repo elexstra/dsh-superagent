@@ -18,6 +18,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { latestAssignment } from '../src/core/index.ts'
+import { samePath, workspacePath } from '../src/app/sessions/shared.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host | undefined
@@ -723,4 +724,35 @@ it('drops an ended ticket\'s leftover registration on the startup reconcile, and
   expect(removed).toBeGreaterThan(0)
   expect(h!.workspaces.has(ticket.execution!.directory)).toBe(false)
   expect(h!.workspaces.has(open.ticket.execution!.directory)).toBe(true)
+})
+
+it('resolves workspace main directories from both DSH 0.3 item.path and DSH 0.4 defaultEnvironmentId/environments', async () => {
+  expect(samePath(undefined, 'C:\\repo')).toBe(false)
+  expect(samePath('C:\\Repo', 'c:\\repo')).toBe(true)
+  const v3Registry = {
+    environments: {
+      get: (id: string) => id === 'env-1' ? { id, resources: [{ kind: 'dir', path: 'C:\\Work\\Project' }] } : undefined,
+    },
+  }
+  expect(workspacePath(v3Registry, { id: 'ws-v2', path: 'C:\\Legacy' })).toBe('C:\\Legacy')
+  expect(workspacePath(v3Registry, { id: 'ws-v3', defaultEnvironmentId: 'env-1' })).toBe('C:\\Work\\Project')
+  expect(workspacePath(v3Registry, { id: 'ws-missing', defaultEnvironmentId: 'env-none' })).toBeUndefined()
+
+  // Simulate DSH 0.4 list() returning entities without .path and exposing paths through .environments.get().
+  h = await startRuntime()
+  const dir = join(h.directory, 'v3-env-ws')
+  const created = await h.workspaceRegistry.create(dir)
+  const origList = h.workspaceRegistry.list.bind(h.workspaceRegistry)
+  const envMap = new Map<string, { id: string; resources: { kind: 'dir'; path: string }[] }>()
+  Object.assign(h.workspaceRegistry, { environments: { get: (id: string) => envMap.get(id) } })
+  vi.spyOn(h.workspaceRegistry, 'list').mockImplementation(() => origList().map((item, idx) => {
+    const envId = `env-${idx}`
+    envMap.set(envId, { id: envId, resources: [{ kind: 'dir', path: item.path }] })
+    return { id: item.id, defaultEnvironmentId: envId, sessionIds: item.sessionIds, record: (item as unknown as { record?: unknown }).record } as never
+  }))
+  h.workspaceRegistry.insertBefore.mockClear()
+  await h.runtime.sessions.ensure('session-v3-check', dir, 'v3 check', 'worker')
+  // Already exists via environments.get(defaultEnvironmentId), so ensure must not throw or reorder it.
+  expect(h.workspaceRegistry.insertBefore).not.toHaveBeenCalled()
+  expect(created.id).toBeTruthy()
 })

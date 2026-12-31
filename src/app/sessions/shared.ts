@@ -162,7 +162,23 @@ export interface SessionBinding {
  */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router', REVIEW_PRESET = 'dsh-superagent-review'
 /** Whether two Workspace paths name the same directory: records hold the canonical path, whose case may differ on Windows. */
-export const samePath = (a: string, b: string): boolean => a === b || a.toLowerCase() === b.toLowerCase()
+export const samePath = (a: string | undefined, b: string | undefined): boolean =>
+  typeof a === 'string' && typeof b === 'string' && (a === b || a.toLowerCase() === b.toLowerCase())
+
+/**
+ * Resolves a workspace entity's main directory across DSH versions:
+ * - DSH 0.2/0.3 exposes `item.path` directly on each workspace entity.
+ * - DSH 0.4 moves directories into `registry.environments` keyed by `item.defaultEnvironmentId`.
+ */
+export function workspacePath(registry: unknown, item: unknown): string | undefined {
+  const entity = item as { path?: unknown; defaultEnvironmentId?: unknown } | undefined
+  if (typeof entity?.path === 'string') return entity.path
+  const envId = typeof entity?.defaultEnvironmentId === 'string' ? entity.defaultEnvironmentId : undefined
+  if (!envId) return undefined
+  const environments = (registry as { environments?: { get?: (id: string) => { resources?: readonly { path?: unknown }[] } | undefined } } | undefined)?.environments
+  const dir = environments?.get?.(envId)?.resources?.[0]?.path
+  return typeof dir === 'string' ? dir : undefined
+}
 /**
  * 已结束工单的追溯索引文件名：每张结束的工单一行（工单 id、标题、目录、结局、时间、目录是否已不在）。侧栏不再为
  * 结束工单保留文件夹（`archiveTicket` 归档会话并删注册，见 `bundles/dsh-session-lazy/docs/DETAIL.md` 的 11-27 定案），

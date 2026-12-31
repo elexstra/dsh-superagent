@@ -29,6 +29,7 @@ import {
   WORKER_PRESET,
   describeError,
   samePath,
+  workspacePath,
   upsertTicketFolderIndex,
   type MainPresetMigration,
   type MainSessionPreset,
@@ -175,7 +176,7 @@ export class Sessions {
       // 只在**新建** Workspace 时置顶：`create` 对已有记录不改顺序，review/master/state 目录的注册不应被 ensure 顶掉
       // （2026-12-06 复核）。锚点 = 首个非自己的注册；`insertBefore` 插到它之前。
       const existed = typeof ctx.workspaceRegistry.list === 'function'
-        && ctx.workspaceRegistry.list().some((item: { path: string }) => samePath(item.path, cwd))
+        && ctx.workspaceRegistry.list().some(item => samePath(workspacePath(ctx.workspaceRegistry, item), cwd))
       const workspace = await ctx.workspaceRegistry.create(cwd)
       if (!existed) {
         const anchor = typeof ctx.workspaceRegistry.list === 'function'
@@ -325,7 +326,7 @@ export class Sessions {
     // （只有 review 与 worker），而注册的 record 还会粘上本单的 seat/子分身会话——它们按目录附着进注册——于是
     // `raw.every(id => mine.has(id))` 永不成立，结案的注册留在侧栏；可见会话全被归档或被 getter 过滤后，侧栏里
     // 就只剩一个空文件夹。seat 会话也从不进归档集合，启动清理的旧判据同样兜不住，所以两条路径必须同口径。
-    type Registration = { path: string, sessionIds: readonly SessionId[], record?: { sessionIds?: readonly SessionId[] } }
+    type Registration = { path?: string, defaultEnvironmentId?: string, sessionIds: readonly SessionId[], record?: { sessionIds?: readonly SessionId[] } }
     const mine = new Set<string>(this.executorSessions(ticketId))
     const target = directory ? resolve(directory) : undefined
     /** The Sessions the registration's record accounts, or `undefined` when it exposes no record to judge ownership by. */
@@ -378,7 +379,7 @@ export class Sessions {
         const owning = registry.list().filter((item: Registration) => {
           const raw = accounted(item)
           if (raw === undefined || !raw.every(accountedId => mine.has(accountedId))) return false
-          if (!(raw.includes(id as SessionId) || (target !== undefined && samePath(item.path, target)))) return false
+          if (!(raw.includes(id as SessionId) || (target !== undefined && samePath(workspacePath(registry, item), target)))) return false
           // 2026-12-27：本单的 review/worker 会话被用户 unarchive 过（不在归档集合里）时，注册整条保留，与 prune 同口径。
           return !this.keepsUnarchivedOwn(raw, ticketId, stillArchived())
         })
@@ -448,29 +449,32 @@ export class Sessions {
        * 候选工单从两处取：会话名里的工单 id（`review-`/`worker-`），以及与注册同路径的结束工单目录；
        * seat 会话本身认不出工单，靠这两条候选把它带回自己那张单。
        */
-      const owner = (accounted: readonly SessionId[], path: string): Ticket | undefined => {
+      const owner = (accounted: readonly SessionId[], path: string | undefined): Ticket | undefined => {
         const candidates = new Set<string>()
         for (const id of accounted) {
           const ticketId = reviewOfSession(String(id)) ?? ticketOfSession(String(id))
           if (ticketId !== undefined && endedById.has(ticketId)) candidates.add(ticketId)
         }
-        for (const ticket of ended) {
-          const directory = ticket.execution?.directory
-          if (directory !== undefined && samePath(directory, path)) candidates.add(ticket.id)
+        if (path !== undefined) {
+          for (const ticket of ended) {
+            const directory = ticket.execution?.directory
+            if (directory !== undefined && samePath(directory, path)) candidates.add(ticket.id)
+          }
         }
         for (const ticketId of candidates) {
           if (accounted.every(id => executorsOf(ticketId).has(String(id)))) return endedById.get(ticketId)
         }
         return undefined
       }
-      for (const item of registry.list() as { id: string, path: string, record?: { sessionIds?: readonly SessionId[] } }[]) {
-        if (liveDirs.some(directory => samePath(directory, item.path))) continue
+      for (const item of registry.list() as { id: string, path?: string, defaultEnvironmentId?: string, record?: { sessionIds?: readonly SessionId[] } }[]) {
+        const itemPath = workspacePath(registry, item)
+        if (itemPath !== undefined && liveDirs.some(directory => samePath(directory, itemPath))) continue
         const accounted = item.record?.sessionIds ?? []
         // 空注册没有会话可判归属：只剩路径这一条兜底，要求与某张结束工单的目录同路径。
         if (accounted.length === 0) {
-          if (!endedDirs.some(directory => samePath(directory, item.path))) continue
+          if (itemPath === undefined || !endedDirs.some(directory => samePath(directory, itemPath))) continue
         } else {
-          const owning = owner(accounted, item.path)
+          const owning = owner(accounted, itemPath)
           if (owning === undefined) continue
           // 2026-12-27：用户 unarchive 过的本单 review/worker 会话让注册整条保留（2026-12-06 的门禁，收窄到 review/worker）。
           if (this.keepsUnarchivedOwn(accounted, owning.id, stillArchived)) continue
@@ -564,7 +568,7 @@ export class Sessions {
       // 用户手动 unarchive 不走这里（已不在 archived 集合，前面已 return false），所以不会误清。
       this.host.store.delete(KV.sessions.archiveSeen(id))
       if (!cwd) return unarchivedBySystem
-      const workspace = registry.list().find(item => item.path === cwd) ?? await registry.create(cwd)
+      const workspace = registry.list().find(item => samePath(workspacePath(registry, item), cwd)) ?? await registry.create(cwd)
       if (!workspace.sessionIds.includes(id as SessionId)) await workspace.attachSession(id as SessionId)
       return unarchivedBySystem
     } catch {

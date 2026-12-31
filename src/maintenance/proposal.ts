@@ -3,6 +3,7 @@
  * deterministic Trigger id that makes a retried submission idempotent, and the Trigger text the orchestrator's Eval reads.
  */
 import { createHash } from 'node:crypto'
+import { z } from 'zod'
 import type { Trigger } from '../core/index.ts'
 
 /** The three action kinds of 卷宗 §3.1 item 2. */
@@ -26,6 +27,41 @@ export interface AtomicProposal {
 export interface ProposalOrigin { file?: string; script?: string }
 /** The `POST intake/proposals` body. */
 export interface ProposalSubmission { proposal: AtomicProposal; origin?: ProposalOrigin }
+
+/** Loopback file-spool directory name under `<stateDir>` for local CLI intake when browser HTTP access is disabled. */
+export const INTAKE_SPOOL_DIR = 'intake-spool'
+/** Poll interval (ms) for draining `<stateDir>/intake-spool/pending`. */
+export const INTAKE_SPOOL_POLL_MS = 2_000
+/** Maximum byte length of one spooled proposal file (matches HTTP route body cap). */
+export const INTAKE_SPOOL_MAX_BYTES = 128 * 1024
+/** Retention (ms) for completed spool receipts in `<stateDir>/intake-spool/receipts`. */
+export const INTAKE_SPOOL_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Shared mechanical validation schema for external atomic proposals (used by both the HTTP route and the loopback
+ * file-spool intake seam). License gating, fingerprint derivation, and rejection cooldown remain in the submitting CLI.
+ */
+const UpstreamSchema = z.object({ repo: z.string().min(1), path: z.string().min(1).optional(), commit: z.string().min(1).optional(),
+  license: z.string().min(1), codeCopyAllowed: z.boolean().optional() })
+  .refine(upstream => upstream.path !== undefined || upstream.commit !== undefined,
+    { message: 'upstream.path or upstream.commit is required', path: ['path'] })
+const AtomicProposalSchema = z.looseObject({ atomId: z.string().min(1), fingerprint: z.string().min(1),
+  actionKind: z.enum(['hot_load_plugin', 'hot_swap_plugin', 'atomic_code_merge']), upstream: UpstreamSchema,
+  localTarget: z.object({ pain: z.string().min(1), target: z.string().min(1), files: z.array(z.string().min(1)).optional() }),
+  planAndRollback: z.object({ steps: z.array(z.string().min(1)).min(1), verify: z.string().min(1), backup: z.string().min(1),
+    rollback: z.string().min(1) }), risk: z.enum(['low', 'medium', 'high']) })
+export const ProposalSubmissionSchema = z.object({ proposal: AtomicProposalSchema,
+  origin: z.object({ file: z.string().min(1).optional(), script: z.string().min(1).optional() }).strict().optional() }).strict()
+
+/** Maps a `Maintenance.submitProposal` result onto the uniform status/body contract used by HTTP and file-spool receipts. */
+export function proposalSubmissionResponse(submitted: ProposalSubmissionResult):
+  { status: 200; body: ProposalReceipt } | { status: 409 | 503; body: { error: string } } {
+  if (submitted.status === 'busy') return { status: 409, body: { error: `An assessment is already awaiting main review: ${submitted.pendingId}` } }
+  if (submitted.status === 'cooldown') return { status: 409, body: { error: `This fingerprint is cooling down until ${submitted.until}` } }
+  if (submitted.status === 'filtered') return { status: 409, body: { error: 'The Trigger was filtered by the Source scope' } }
+  if (submitted.status === 'unavailable') return { status: 503, body: { error: 'The Trigger receive seam is unavailable' } }
+  return { status: 200, body: submitted.receipt }
+}
 
 /** The receipt a script writes into its ledger: the id it submitted under and where it went. */
 export interface ProposalReceipt {

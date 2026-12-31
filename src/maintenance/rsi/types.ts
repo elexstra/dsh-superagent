@@ -80,13 +80,20 @@ export interface RsiRecord extends MaintenanceProposalView {
    * running the proposal's own criteria, so `verify` leaves the record alone instead of opening a 7-day metric window.
    */
   pointer?: 'ticket'
+  /** Concrete path fingerprints packed into a dispatched assessment proposal, so post-landing observation avoids coarse target overlap. */
+  pathFingerprints?: string[]
+  /** The internal Trigger id injected when dispatching an assessment, used to reconcile Eval ignore/fanout outcomes. */
+  injectedTriggerId?: string
+  /** Machine reason when an assessment proposal is settled automatically (e.g. `eval_ignored`, `trigger_filtered`). */
+  settledReason?: string
 }
 /** What a new proposal needs: everything of the contract view except the fields the loop itself sets. */
 export type RsiProposalInput = Omit<MaintenanceProposalView, 'createdAt' | 'status'>
-  & { status?: MaintenanceProposalStatus; createdAt?: string; rollbackOf?: string; snapshotAt?: string }
+  & { status?: MaintenanceProposalStatus; createdAt?: string; rollbackOf?: string; snapshotAt?: string; pathFingerprints?: string[] }
 /** Everything the RSI loop reads and writes. */
 export interface RsiHost {
   store: Pick<Store, 'maintenance' | 'tickets' | 'get' | 'set' | 'keys' | 'read' | 'contracts'>
+    & Partial<Pick<Store, 'triggers' | 'decisions'>>
   /** Queues a message to the main Session (`Sessions.relay`), delivered once per request id. */
   relay: (requestId: string, text: string) => void
   /**

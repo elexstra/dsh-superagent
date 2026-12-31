@@ -16,6 +16,7 @@
  * writes to the host's logs or to the workspace, and it stops cleanly: `stop` refuses new rounds and waits for the one
  * in flight.
  */
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { followupPool, liveMaintenance, type Engine, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -36,7 +37,9 @@ import { healthOf, inspect, reverify, PROBES, type FileAccess, type InspectorDep
 import { liveModuleLines, refreshArchitecture, type ArchSources } from './architecture.ts'
 import { RepairBridge, type RepairOutcome } from './repair-bridge.ts'
 import { Rsi, archivedSheet, riskOfPath, type RsiReviewRequest } from './rsi.ts'
-import { higherRisk, proposalTrigger, type ProposalSubmission, type ProposalSubmissionResult } from './proposal.ts'
+import { higherRisk, INTAKE_SPOOL_DIR, INTAKE_SPOOL_MAX_BYTES, INTAKE_SPOOL_POLL_MS, INTAKE_SPOOL_RECEIPT_TTL_MS,
+  ProposalSubmissionSchema, proposalSubmissionResponse, proposalTrigger,
+  type ProposalSubmission, type ProposalSubmissionResult } from './proposal.ts'
 import { recordMetrics, windowMetrics, type MaintenanceEvent } from './telemetry.ts'
 import { yieldTo } from './scheduling.ts'
 import { share, SEVERITY_RANK } from './summary.ts'
@@ -90,6 +93,8 @@ export interface MaintenanceHost {
   readonly intervalMs?: number
   /** Debounce before an event-driven fast round; defaults to `FAST_DEBOUNCE_MS` (5-15s per 架构 §3.1). */
   readonly fastDebounceMs?: number
+  /** Poll interval for the loopback intake spool; defaults to `INTAKE_SPOOL_POLL_MS`. */
+  readonly intakeSpoolMs?: number
   /** Completed tickets between two RSI evaluations; defaults to `RSI_BATCH_SIZE`. */
   readonly rsiBatchSize?: number
   /** Sheets merged into one RSI batch; defaults to `RSI_BATCH_SHEETS`. */
@@ -231,6 +236,8 @@ export class Maintenance {
   private stopped = false
   /** The pending fast-channel debounce, if any. */
   private fastTimer?: ReturnType<typeof setTimeout>
+  /** Periodic poller for `<stateDir>/intake-spool/pending`. */
+  private spoolTimer?: ReturnType<typeof setInterval>
   /** The reasons a fast round was requested since it last ran: a burst collapses into one round. */
   private readonly fastReasons = new Set<string>()
   /** Whether this installation already had state when the service was built: a reload or restart, not a first boot. */
@@ -307,9 +314,17 @@ export class Maintenance {
 
   /**
    * Called by the Runtime once it finished loading: an installation that already had a persisted anchor was reloaded or
-   * restarted, so one fast round follows. A first boot has nothing to react to and schedules nothing.
+   * restarted, so one fast round follows. Also activates the loopback file-spool intake poller so local CLI scripts can
+   * submit validated atomic proposals even when desktop browser HTTP access is disabled.
    */
-  onStart(): void { if (this.resumed) this.onEvent('plugin-reload') }
+  onStart(): void {
+    if (this.resumed) this.onEvent('plugin-reload')
+    this.drainIntakeSpool()
+    if (this.spoolTimer === undefined && !this.stopped && !this.host.closing()) {
+      this.spoolTimer = setInterval(() => { this.drainIntakeSpool() }, this.host.intakeSpoolMs ?? INTAKE_SPOOL_POLL_MS)
+      this.spoolTimer.unref?.()
+    }
+  }
 
   /**
    * One fast round: the event-driven probe subset with repair, written nowhere - no sheet, no metric row, no RSI cycle
@@ -347,6 +362,9 @@ export class Maintenance {
 
   /** The pass-cycle hook: runs a round when the anchor is due (including an overdue one from before a restart), and nothing otherwise. */
   async due(): Promise<void> {
+    this.drainIntakeSpool()
+    // Settle dispatched RSI proposals whose triggers Eval already ignored or routed before judging pending reviews.
+    this.rsi.reconcileDispatched()
     // A pending assessment whose paths all went stale is settled first: it must not keep the front hall reminded
     // about evidence that no longer exists. The reminder is checked on every pass, with or without a new round.
     this.rsi.reconcileStale()
@@ -678,11 +696,75 @@ export class Maintenance {
     }
   }
 
+  /**
+   * Drains `<stateDir>/intake-spool/pending/*.json` through the exact same `ProposalSubmissionSchema` and
+   * `submitProposal` pipeline as `POST /orchestrator/api/intake/proposals`, writing one atomic JSON receipt per file
+   * into `<stateDir>/intake-spool/receipts/<name>`. Returns how many spooled files were processed.
+   */
+  drainIntakeSpool(): number {
+    if (this.stopped || this.host.closing()) return 0
+    const spoolDir = join(this.host.machine.stateDir, INTAKE_SPOOL_DIR)
+    const pendingDir = join(spoolDir, 'pending')
+    if (!existsSync(pendingDir)) return 0
+    let entries: string[]
+    try { entries = readdirSync(pendingDir).filter(name => /^[a-zA-Z0-9._-]+\.json$/.test(name) && !name.startsWith('.')).sort() }
+    catch { return 0 }
+    if (!entries.length) return 0
+    const receiptsDir = join(spoolDir, 'receipts')
+    let processed = 0
+    for (const name of entries) {
+      const pendingPath = join(pendingDir, name)
+      let response: { status: 200 | 400 | 409 | 503; body: unknown }
+      try {
+        const size = statSync(pendingPath).size
+        if (size > INTAKE_SPOOL_MAX_BYTES) {
+          response = { status: 400, body: { error: `Request exceeds ${INTAKE_SPOOL_MAX_BYTES} bytes` } }
+        } else {
+          const parsed = ProposalSubmissionSchema.safeParse(JSON.parse(readFileSync(pendingPath, 'utf8')))
+          if (!parsed.success) {
+            const issue = parsed.error.issues[0]
+            response = { status: 400, body: { error: issue ? `${issue.path.join('.') || 'proposal'}: ${issue.message}` : 'Invalid proposal payload' } }
+          } else {
+            response = proposalSubmissionResponse(this.submitProposal(parsed.data))
+          }
+        }
+      } catch (error) {
+        response = { status: 400, body: { error: message(error) } }
+      }
+      try {
+        mkdirSync(receiptsDir, { recursive: true, mode: 0o700 })
+        const tmp = join(receiptsDir, `.${name}.${process.pid}.tmp`)
+        writeFileSync(tmp, `${JSON.stringify({ ...response, at: this.now().toISOString() })}\n`, { mode: 0o600 })
+        renameSync(tmp, join(receiptsDir, name))
+        rmSync(pendingPath, { force: true })
+        processed++
+      } catch (error) {
+        this.host.report?.(error)
+      }
+    }
+    this.pruneIntakeReceipts(receiptsDir)
+    return processed
+  }
+
+  private pruneIntakeReceipts(receiptsDir: string): void {
+    const cutoff = this.now().getTime() - INTAKE_SPOOL_RECEIPT_TTL_MS
+    try {
+      for (const name of readdirSync(receiptsDir)) {
+        if (!name.endsWith('.json') || name.startsWith('.')) continue
+        const target = join(receiptsDir, name)
+        try {
+          if (statSync(target).mtimeMs < cutoff) rmSync(target, { force: true })
+        } catch { /* Another process may have removed it. */ }
+      }
+    } catch { /* Receipts directory is optional. */ }
+  }
+
   /** Refuses new rounds and waits for the running one (and a running merge); idempotent. */
   async stop(): Promise<void> {
     this.stopped = true
     // A debounced fast round never runs after stop.
     if (this.fastTimer !== undefined) { clearTimeout(this.fastTimer); this.fastTimer = undefined }
+    if (this.spoolTimer !== undefined) { clearInterval(this.spoolTimer); this.spoolTimer = undefined }
     await this.running?.catch(() => { /* A failed round is already reported; shutdown does not fail on it. */ })
     await this.rsi.settle()
   }

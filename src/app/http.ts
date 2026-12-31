@@ -33,6 +33,7 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import type { Maintenance } from '../maintenance/service.ts'
+import { ProposalSubmissionSchema, proposalSubmissionResponse } from '../maintenance/proposal.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -165,21 +166,6 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor', 'superagent']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
-/**
- * The atomic proposal of 卷宗 §3.1: the mechanical shape only. The license gate, the fingerprint derivation and the
- * cooldown stay in the submitting script (proposal-shapes.js), which owns them.
- */
-const UpstreamSchema = z.object({ repo: z.string().min(1), path: z.string().min(1).optional(), commit: z.string().min(1).optional(),
-  license: z.string().min(1), codeCopyAllowed: z.boolean().optional() })
-  .refine(upstream => upstream.path !== undefined || upstream.commit !== undefined,
-    { message: 'upstream.path or upstream.commit is required', path: ['path'] })
-const AtomicProposalSchema = z.looseObject({ atomId: z.string().min(1), fingerprint: z.string().min(1),
-  actionKind: z.enum(['hot_load_plugin', 'hot_swap_plugin', 'atomic_code_merge']), upstream: UpstreamSchema,
-  localTarget: z.object({ pain: z.string().min(1), target: z.string().min(1), files: z.array(z.string().min(1)).optional() }),
-  planAndRollback: z.object({ steps: z.array(z.string().min(1)).min(1), verify: z.string().min(1), backup: z.string().min(1),
-    rollback: z.string().min(1) }), risk: z.enum(['low', 'medium', 'high']) })
-const ProposalSubmissionSchema = z.object({ proposal: AtomicProposalSchema,
-  origin: z.object({ file: z.string().min(1).optional(), script: z.string().min(1).optional() }).strict().optional() }).strict()
 
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
@@ -267,12 +253,9 @@ function routes(runtime: HttpHost): Routes {
     // high waits in the one assessment slot the front hall reviews.
     'POST intake/proposals': async ({ body }) => {
       const request = ProposalSubmissionSchema.parse(await body())
-      const submitted = runtime.maintenance.submitProposal(request)
-      if (submitted.status === 'busy') throw new RouteError(409, `An assessment is already awaiting main review: ${submitted.pendingId}`)
-      if (submitted.status === 'cooldown') throw new RouteError(409, `This fingerprint is cooling down until ${submitted.until}`)
-      if (submitted.status === 'filtered') throw new RouteError(409, 'The Trigger was filtered by the Source scope')
-      if (submitted.status === 'unavailable') throw new RouteError(503, 'The Trigger receive seam is unavailable')
-      return submitted.receipt
+      const response = proposalSubmissionResponse(runtime.maintenance.submitProposal(request))
+      if (response.status !== 200) throw new RouteError(response.status, response.body.error)
+      return response.body
     },
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },

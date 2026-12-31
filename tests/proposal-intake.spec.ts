@@ -6,13 +6,13 @@
  * They run on a real Store in a temporary directory with an injected clock and a collecting receive seam, so no test
  * depends on the wall clock or on the host.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { Maintenance, type MaintenanceHost } from '../src/maintenance/service.ts'
-import { proposalTrigger, proposalTriggerId, type AtomicProposal } from '../src/maintenance/proposal.ts'
+import { INTAKE_SPOOL_DIR, proposalTrigger, proposalTriggerId, type AtomicProposal } from '../src/maintenance/proposal.ts'
 import type { RsiRecord } from '../src/maintenance/rsi.ts'
 import type { ViewHost } from '../src/app/views/records.ts'
 import type { ReceiveResult, Trigger } from '../src/core/index.ts'
@@ -207,5 +207,54 @@ describe('submitting a proposal', () => {
     expect(after).toMatchObject({ status: 'sent' })
     expect(after.verifiedAt).toBeUndefined()
     expect(after.postMetrics).toBeUndefined()
+  })
+})
+
+describe('loopback intake spool', () => {
+  const pendingDir = () => join(directory, INTAKE_SPOOL_DIR, 'pending')
+  const receiptsDir = () => join(directory, INTAKE_SPOOL_DIR, 'receipts')
+  const enqueue = (name: string, content: unknown) => {
+    mkdirSync(pendingDir(), { recursive: true })
+    writeFileSync(join(pendingDir(), name), typeof content === 'string' ? content : JSON.stringify(content))
+  }
+  const receiptOf = (name: string) => JSON.parse(readFileSync(join(receiptsDir(), name), 'utf8')) as { status: number; body: Record<string, unknown>; at: string }
+
+  it('drains low/medium proposals through submitProposal and writes atomic receipts', () => {
+    const received: Trigger[] = []
+    const service = serviceOf({ receive: trigger => { received.push(trigger); return 'stored' } })
+    enqueue('req-1.json', { proposal: baseProposal(), origin: { file: 'state/proposals/2026-12-31.json', script: 'test' } })
+    expect(service.drainIntakeSpool()).toBe(1)
+    expect(received).toHaveLength(1)
+    expect(existsSync(join(pendingDir(), 'req-1.json'))).toBe(false)
+    expect(receiptOf('req-1.json')).toMatchObject({ status: 200, body: { accepted: true, route: 'direct', duplicate: false, triggerId: received[0]!.id } })
+  })
+
+  it('routes high-risk spooled proposals to main-review and reports 409 busy on a second one', () => {
+    const front: string[] = []
+    const service = serviceOf({ front: id => { front.push(id) }, receive: () => 'stored' })
+    enqueue('high-1.json', { proposal: baseProposal({ risk: 'high' }) })
+    enqueue('high-2.json', { proposal: baseProposal({ atomId: 'acme/tool#second', fingerprint: 'acme/tool#second', risk: 'high' }) })
+    expect(service.drainIntakeSpool()).toBe(2)
+    expect(front).toHaveLength(1)
+    const first = receiptOf('high-1.json')
+    expect(first).toMatchObject({ status: 200, body: { accepted: true, route: 'main-review' } })
+    const second = receiptOf('high-2.json')
+    expect(second.status).toBe(409)
+    expect(String(second.body.error)).toContain(String(first.body.assessmentId))
+  })
+
+  it('rejects malformed or schema-invalid spooled files with 400 and prunes expired receipts', () => {
+    const service = serviceOf({ receive: () => 'stored' })
+    mkdirSync(receiptsDir(), { recursive: true })
+    const stale = join(receiptsDir(), 'old-receipt.json')
+    writeFileSync(stale, '{"status":200}\n')
+    const oldTime = new Date(Date.parse(NOW) - 48 * 3600_000)
+    utimesSync(stale, oldTime, oldTime)
+    enqueue('bad-json.json', '{not json')
+    enqueue('bad-shape.json', { proposal: { atomId: 'only-id' } })
+    expect(service.drainIntakeSpool()).toBe(2)
+    expect(receiptOf('bad-json.json').status).toBe(400)
+    expect(receiptOf('bad-shape.json').status).toBe(400)
+    expect(existsSync(stale)).toBe(false)
   })
 })

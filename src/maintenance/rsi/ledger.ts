@@ -269,8 +269,10 @@ export class RsiLedger {
       const comparable = names.filter(name => !gaps.some(gap => gap.name === name))
       const incomparable = gaps.length ? this.incomparableOf(pair, gaps) : undefined
       if (!comparable.length && gaps.length) {
-        // Nothing is comparable: the record keeps its status, draws no verdict and opens no rollback. The marker is
-        // rewritten by the next verify of the same window, so a repeated pass is idempotent.
+        // Nothing is comparable: the record keeps its status, draws no verdict and opens no rollback. Skip writing
+        // again when the exact same window and incomparable marker are already stored.
+        if (record.appliedAt === appliedAt && record.windowEnd === windowEnd
+          && JSON.stringify(record.incomparable) === JSON.stringify(incomparable)) continue
         const next: RsiRecord = { ...record, appliedAt, windowEnd, ...incomparable ? { incomparable } : {} }
         this.host.store.maintenance.proposals.save(next); changed.push(next)
         continue
@@ -281,6 +283,10 @@ export class RsiLedger {
       const regressed = moves.filter(item => item.move === 'regressed')
       const improved = moves.some(item => item.move === 'improved')
       const status: MaintenanceProposalStatus = regressed.length ? 'verified_regress' : improved ? 'verified_gain' : record.status
+      // A flat reading over the exact same closed window already recorded needs no repeated rewrite.
+      if (status === record.status && record.appliedAt === appliedAt && record.windowEnd === windowEnd && record.verifiedAt
+        && JSON.stringify(record.postMetrics) === JSON.stringify(post)
+        && JSON.stringify(record.incomparable) === JSON.stringify(incomparable)) continue
       if (status === 'verified_regress') {
         // The rollback proposal is opened first, so the alert that follows is the last word on the regression.
         this.rollback(record, { baseline, post, baselineSpan: pair.baselineSpan, postSpan: pair.postSpan, incomparable })

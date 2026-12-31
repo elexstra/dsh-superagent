@@ -10,21 +10,21 @@
 
 | 文件 | 职责 |
 |---|---|
-| `service.ts` | `Maintenance` 门面：一轮巡检的编排、快通道（`onEvent` / `onStart`）、派前复核与修复后复测、巡检单与面板投影、管理路由入口；`MaintenanceHost` 是它与宿主的唯一接口。 |
+| `service.ts` | `Maintenance` 门面：一轮巡检的编排、快通道（`onEvent` / `onStart`）、派前复核与修复后复测、本地回环文件队列进件（`drainIntakeSpool`）、巡检单与面板投影、管理路由入口；`MaintenanceHost` 是它与宿主的唯一接口。 |
 | `inspector.ts` | 确定性只读探针（配置与部署、会话与代次、通道、预算、流程与 hold），每条返回一条 finding，判据与阈值集中在这里；历史表探针的水位线（`historySince`）与派前复核（`reverify`）也在这里。 |
 | `repair-bridge.ts` | 把探针错配整理成带指纹、一手证据、来源巡检单、去重键与严重级别的维修请求；结案时推进水位、把指纹交给即时复测，复测复绿时回写凭据（`regreenNow`）。 |
 | `rsi.ts` | RSI 的门面：一句话职责与既有公开再导出；实现分类在同目录的 `rsi/` 子模块（见下）。 |
 | `rsi/ledger.ts` | 提案账本与验效：`RsiRecord` 的存取、指纹占用与 14 天冷却的唯一判据、分级观察窗、前后对比投影、退化告警与回退提案、前厅契约投递。`RsiLedger` 是 `Rsi` 继承链的基类。 |
 | `rsi/cycle.ts` | 评估单生命周期：待办队列与节拍状态、前厅评审（`review`）、外部原子提案进件、超龄提醒、打包成提案并注入 Trigger、评审包与任务包文本。`RsiCycle` 继承 `RsiLedger`。 |
-| `rsi/engine.ts` | 引擎与对外的 `Rsi` 类（继承 `RsiCycle`）：动态触发、一次合并、`reconcile` 三段投影、实态存活门禁（含第七维磁盘复核）、`evaluate` / `due` / `cycle` 的周期入口。 |
+| `rsi/engine.ts` | 引擎与对外的 `Rsi` 类（继承 `RsiCycle`）：动态触发、一次合并、`reconcile` 四段投影（含已派发触发器对齐 `reconcileDispatched`）、实态存活门禁（含第七维磁盘复核）、`evaluate` / `due` / `cycle` 的周期入口。 |
 | `rsi/rules.ts` | 13 条确定性规则与唯一的 `RSI_RULES` 列表；每条只在证据过线时提案，纯函数、不写 Store。 |
 | `rsi/dimensions.ts` | 维度判据：`arch.*` 读数（规则与门禁共用）、指标移动判定 `moveOf`、窗口完整性 `windowGapOf`、维度状态表 `DIMENSION_STATE` 与验效分级 `verifyClassOf`。 |
 | `rsi/paths.ts` | 路径与指纹工具：实例指纹→类级指纹、冷却与别名键、落点提取与重叠、arch 周戳与模块行数表、同一 finding 的合并。 |
 | `rsi/types.ts` | 公开类型（`RsiHost`、`RsiContext`、`RsiRecord`、窗口对等）与视图投影 `proposalView` / `archivedSheet`。 |
 | `rsi/constants.ts` | 跨子模块共用的常量（观察窗兜底、冷却时长、判定容差、批次大小、不可用率、outbox 失败线）。 |
 | `telemetry.ts` | 每日指标汇总（只读 Store 与看板 KV），`METRICS` 是每个指标键、方向、聚合方式与所属维度的唯一定义；七维遥测、事件流增量游标与最近窗口旧日行的重算（`recomputeMetricDays`）也在这里。 |
-| `architecture.ts` | 只读架构体检：有界扫描部署源码与已装插件（巨石模块、重复导出、源码总量与连续增长），采样事件循环延迟、维护轮耗时与空转订阅线程；文件面按周快照存 KV（`ArchitectureSnapshot`），给第七维提供 `arch.*` 读数。 |
-| `proposal.ts` | 外部进件桥的原子提案（卷宗 §3.1）：提案类型、键序无关的内容哈希与确定性 Trigger id、Trigger 文本与机器字段的构造。 |
+| `architecture.ts` | 只读架构体检：有界扫描部署源码与已装插件（巨石模块、重复导出、源码总量与连续增长），采样事件循环延迟、维护轮耗时与轮询来源空转订阅线程；文件面按周快照存 KV（`ArchitectureSnapshot`），给第七维提供 `arch.*` 读数。 |
+| `proposal.ts` | 外部进件桥的原子提案：共享 schema（`ProposalSubmissionSchema`）与回执映射（HTTP 与本地 spool 共用）、键序无关的内容哈希与确定性 Trigger id、Trigger 文本与机器字段的构造。 |
 | `thresholds.ts` | 探针、巡检单与 RSI 规则共用的阈值，一处定义。 |
 | `summary.ts` | 严重度序、窗口天数、百分比与分位数等小工具，无内部依赖。 |
 | `scheduling.ts` | 维护轮在事件循环上协作让出，长列表分块处理。 |

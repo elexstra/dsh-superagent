@@ -7,7 +7,7 @@ import { KV, type ArchitectureSnapshot, type MaintenanceSpike } from '../../kv.t
 import { LIMITS } from '../../limits.ts'
 
 import type { PrefixRole } from '../../app/tax.ts'
-import type { MaintenanceBatchPath, MaintenanceDroppedPath, MaintenanceOptimizationPath, MaintenanceProposalView, MaintenanceRsiBatchView, MaintenanceSeverity, MaintenanceSheetView } from '../../app/views/maintenance.ts'
+import type { MaintenanceBatchPath, MaintenanceDroppedPath, MaintenanceOptimizationPath, MaintenanceProbeFinding, MaintenanceProposalView, MaintenanceRsiBatchView, MaintenanceSeverity, MaintenanceSheetView } from '../../app/views/maintenance.ts'
 import { deadHoldOf, STALE_TICKET_MS } from '../inspector.ts'
 
 import { metricDay, windowMetrics } from '../telemetry.ts'
@@ -107,14 +107,80 @@ export class Rsi extends RsiCycle {
   }
 
   /**
-   * One maintenance pass over the assessment ledger, in a fixed order: the legacy re-handling of old rows
-   * (`reconcileLegacy`), then the projection between each assessment and its linked proposal (`reconcileMirror`),
-   * then the freshness of pending assessments (`reconcileStale`). Run with every evaluation and every cycle.
+   * One maintenance pass over the assessment ledger, in a fixed order: settle dispatched triggers that Eval already
+   * ignored or routed (`reconcileDispatched`), legacy re-handling (`reconcileLegacy`), projection between each
+   * assessment and its linked proposal (`reconcileMirror`), then freshness of pending assessments (`reconcileStale`).
    */
   reconcile(): void {
+    this.reconcileDispatched()
     this.reconcileLegacy()
     this.reconcileMirror()
     this.reconcileStale()
+  }
+
+  /**
+   * Reconciles dispatched assessment proposals that have no linked ticket yet against their injected Trigger's
+   * disposition and Eval decision:
+   * - If the trigger opened or fanned out to a real ticket, binds `ticketId` onto the proposal (and batch if kept).
+   * - If Eval settled the trigger as `ignore` (with no ticket fanout) or the source scope filtered it, settles the
+   *   proposal as `dismissed` WITHOUT writing a 14-day cooldown, breaking the permanent deadlock where an ignored
+   *   RSI trigger held its target files in `sent` forever.
+   */
+  reconcileDispatched(): string[] {
+    const triggers = this.host.store.triggers
+    if (!triggers) return []
+    const decisions = this.host.store.decisions
+    const tickets = this.host.store.tickets.list()
+    const now = this.now().toISOString()
+    const settled: string[] = []
+    for (const record of this.records()) {
+      if ((record.status !== 'sent' && record.status !== 'accepted') || record.ticketId || record.appliedAt) continue
+      if (!record.fingerprint.startsWith('rsi:assessment:')) continue
+      const batchId = record.fingerprint.slice('rsi:assessment:'.length)
+      const batch = this.host.store.maintenance.rsiBatches.get(batchId)
+      const candidates = [...new Set([
+        record.injectedTriggerId,
+        batch?.injectedTriggerId,
+        `rsi-assessment:${batchId}:auto:risk`,
+        ...batch?.review?.anchor ? [`rsi-assessment:${batchId}:${batch.review.anchor}`] : [],
+      ].filter((id): id is string => typeof id === 'string' && id.length > 0))]
+      const triggerId = candidates.find(id => triggers.disposition(id) !== undefined || triggers.get(id) !== undefined)
+      if (!triggerId) continue
+      const bindTicket = (ticketId: string): void => {
+        this.host.store.maintenance.proposals.save({ ...record, ticketId, ...record.injectedTriggerId ? {} : { injectedTriggerId: triggerId } })
+        if (batch && !batch.ticketId) this.host.store.maintenance.rsiBatches.save({ ...batch, ticketId, boundAt: batch.boundAt ?? now })
+        settled.push(record.proposalId)
+      }
+      // 1. Direct ticket origin match (e.g. ticket opened while bindAssessmentTicket did not run).
+      const opened = tickets.find(ticket => ticket.origin.triggerIds.includes(triggerId))
+      if (opened) { bindTicket(opened.id); continue }
+      const disposition = triggers.disposition(triggerId)
+      if (!disposition || disposition.requeued) continue
+      // 2. Routed/fanned-out to an existing ticket.
+      const routed = disposition.fanout.find(id => this.host.store.tickets.get(id) !== undefined)
+      if (routed) { bindTicket(routed); continue }
+      // 3. Filtered before Eval.
+      if (disposition.filtered) {
+        const next: RsiRecord = { ...record, status: 'dismissed', dismissedAt: now,
+          settledReason: 'trigger_filtered', ...record.injectedTriggerId ? {} : { injectedTriggerId: triggerId } }
+        this.host.store.maintenance.proposals.save(next)
+        settled.push(record.proposalId)
+        continue
+      }
+      // 4. Eval explicitly decided on the trigger.
+      const decision = disposition.decisionId ? decisions?.get(disposition.decisionId) : undefined
+      if (!decision) continue
+      const decidedTicket = [decision.ticketId, ...decision.ticketIds ?? []]
+        .find((id): id is string => typeof id === 'string' && this.host.store.tickets.get(id) !== undefined)
+      if (decidedTicket) { bindTicket(decidedTicket); continue }
+      if (decision.kind === 'ignore') {
+        const next: RsiRecord = { ...record, status: 'dismissed', dismissedAt: now,
+          settledReason: 'eval_ignored', ...record.injectedTriggerId ? {} : { injectedTriggerId: triggerId } }
+        this.host.store.maintenance.proposals.save(next)
+        settled.push(record.proposalId)
+      }
+    }
+    return settled
   }
 
   /**
@@ -429,7 +495,16 @@ export class Rsi extends RsiCycle {
       if (!this.holding(record, now)) continue
       // 同一指纹的另一份周快照是新证据：旧记录不再按落点重叠二次拦截，否则新快照永远被旧提案挡住。
       if (this.sameSnapshot(record, candidate.fingerprint, snapshotAt) === false) continue
-      if (same(record.fingerprint) || overlap(record.target)) return { state: 'held', reason: `已有在办优化单：提案 ${record.proposalId}（${record.status}）` }
+      const assessmentId = record.fingerprint.startsWith('rsi:assessment:') ? record.fingerprint.slice('rsi:assessment:'.length) : undefined
+      const knownFingerprints = assessmentId
+        ? (record.pathFingerprints ?? this.host.store.maintenance.rsiBatches.get(assessmentId)?.paths.map(path => path.fingerprint))
+        : [record.fingerprint]
+      const matchesFp = same(record.fingerprint) || (knownFingerprints?.some(same) ?? false)
+      // Once a proposal has landed and is only waiting out its observation window, hold only its own fingerprints
+      // (when known) instead of blocking unrelated dimensions that happen to share a core file like dsh.ts/sessions.ts.
+      const landed = this.landingOf(record) !== undefined
+      const matchesTarget = landed && knownFingerprints && knownFingerprints.length > 0 ? false : overlap(record.target)
+      if (matchesFp || matchesTarget) return { state: 'held', reason: `已有在办优化单：提案 ${record.proposalId}（${record.status}）` }
     }
     const probeId = probeIdOfClass(key)
     for (const ticket of this.host.store.tickets.list()) {
@@ -644,11 +719,18 @@ export class Rsi extends RsiCycle {
   protected spikesOf(now: Date): RsiSpike[] {
     const hits = new Map<string, { ids: Set<string>; at: string; evidence: string }>()
     const latest = new Map<string, MaintenanceSeverity>()
+    const latestByProbe = new Map<string, MaintenanceProbeFinding[]>()
     const rounds = [...this.host.store.maintenance.inspections.list()].sort((left, right) => Date.parse(right.at ?? '') - Date.parse(left.at ?? ''))
     for (const round of rounds) {
       const at = Date.parse(round.at ?? '')
       if (!Number.isFinite(at) || now.getTime() - at > RSI_SPIKE_WINDOW_MS) continue
+      const byProbe = new Map<string, MaintenanceProbeFinding[]>()
       for (const finding of round.findings) {
+        if (finding.probeId) {
+          const list = byProbe.get(finding.probeId) ?? []
+          list.push(finding)
+          byProbe.set(finding.probeId, list)
+        }
         const name = classOfFingerprint(finding.fingerprint)
         if (!name) continue
         if (!latest.has(name.key)) latest.set(name.key, finding.severity)
@@ -657,9 +739,20 @@ export class Rsi extends RsiCycle {
         entry.ids.add(name.id)
         hits.set(name.key, entry)
       }
+      for (const [probeId, findings] of byProbe) {
+        if (!latestByProbe.has(probeId)) latestByProbe.set(probeId, findings)
+      }
     }
     const spikes: RsiSpike[] = [...hits.entries()]
-      .filter(([key, entry]) => entry.ids.size >= RSI_SPIKE_MIN_INSTANCES && latest.get(key) === 'mismatch')
+      .filter(([key, entry]) => {
+        if (entry.ids.size < RSI_SPIKE_MIN_INSTANCES || latest.get(key) !== 'mismatch') return false
+        // A real green round emits an instance-less `ok` finding (e.g. `session:stale-ticket`), which `classOfFingerprint`
+        // skips. Check the newest round that actually ran this probe so a recovered probe cannot trigger a spike storm.
+        const recent = latestByProbe.get(probeIdOfClass(key))
+        if (!recent) return true
+        if (recent.some(finding => finding.fingerprint.startsWith('probe-error:') || finding.code.endsWith('.error'))) return true
+        return recent.some(finding => finding.severity === 'mismatch' && classKeyOf(`probe:${finding.fingerprint}`) === key)
+      })
       .map(([key, entry]) => ({ key, instances: entry.ids.size, at: entry.at, evidence: entry.evidence }))
     const rework = this.reworkSpike()
     return rework ? [...spikes, rework] : spikes

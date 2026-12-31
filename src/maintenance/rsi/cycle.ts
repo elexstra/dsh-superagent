@@ -250,14 +250,16 @@ export class RsiCycle extends RsiLedger {
   protected dispatchAssessment(assessment: MaintenanceRsiBatchView, paths: readonly MaintenanceBatchPath[], anchor: string): string | undefined {
     const at = this.now().toISOString()
     const proposalId = `rsi-assessment:${assessment.batchId}@${at}`
+    const pathFingerprints = [...new Set(paths.map(path => path.fingerprint))]
+    const injectedTriggerId = this.inject(assessment, paths, anchor, proposalId)
     const proposal: RsiRecord = { proposalId, fingerprint: `rsi:assessment:${assessment.batchId}`,
       target: [...new Set(paths.map(path => path.suggestedPath))].slice(0, 5).join('；'),
       hypothesis: `${assessment.sheetIds.length} 张已存档巡检单里识别出 ${paths.length} 条可落地优化路径（${anchor}），打包成一张 RSI 任务包。`,
       evidence: paths.map(path => `[${path.severity}${path.risk ? `/${path.risk}` : ''}] ${path.fingerprint} 命中 ${path.occurrences}/${assessment.sheetIds.length}：${path.evidence}`).join('\n'),
       expectedDelta: assessment.expectedDelta, risk: assessment.risk ?? 'low', status: 'sent', baselineMetrics: assessment.baselineMetrics,
-      createdAt: at, sentAt: at, ...assessment.external ? { pointer: 'ticket' as const } : {} }
+      createdAt: at, sentAt: at, ...pathFingerprints.length ? { pathFingerprints } : {},
+      ...injectedTriggerId ? { injectedTriggerId } : {}, ...assessment.external ? { pointer: 'ticket' as const } : {} }
     this.host.store.maintenance.proposals.save(proposal)
-    const injectedTriggerId = this.inject(assessment, paths, anchor, proposalId)
     this.host.store.maintenance.rsiBatches.save({ ...assessment, status: 'dispatched', proposalId, dispatchedAt: at,
       ...injectedTriggerId ? { injectedTriggerId } : {} })
     return injectedTriggerId

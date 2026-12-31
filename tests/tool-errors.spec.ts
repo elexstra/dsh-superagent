@@ -146,12 +146,16 @@ it('describes every top-level field of the registered orchestrator, swarm and dr
   expect(missing).toEqual([])
 })
 
-/** The tools directory, each `fail('INVALID_ARGUMENT', …)` call in it, and the source text of its next step. */
+/** The tools directory and the resources module beside it: each `fail('INVALID_ARGUMENT', …)` call and its next step. */
 function invalidArgumentFails(): { file: string; line: number; args: number; next: string }[] {
-  const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'app', 'tools')
+  const app = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'app')
+  const files = [
+    ...readdirSync(join(app, 'tools')).filter(name => name.endsWith('.ts')).map(name => join('tools', name)),
+    'resources.ts',
+  ]
   const found: { file: string; line: number; args: number; next: string }[] = []
-  for (const file of readdirSync(dir).filter(name => name.endsWith('.ts'))) {
-    const source = ts.createSourceFile(file, readFileSync(join(dir, file), 'utf8'), ts.ScriptTarget.Latest, true)
+  for (const file of files) {
+    const source = ts.createSourceFile(file, readFileSync(join(app, file), 'utf8'), ts.ScriptTarget.Latest, true)
     const visit = (node: ts.Node): void => {
       const first = ts.isCallExpression(node) ? node.arguments[0] : undefined
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'fail'
@@ -168,7 +172,7 @@ function invalidArgumentFails(): { file: string; line: number; args: number; nex
 
 it('gives every INVALID_ARGUMENT fail a concrete next step, not a generic retry line', () => {
   const fails = invalidArgumentFails()
-  expect(fails.length).toBeGreaterThanOrEqual(15)
+  expect(fails.length).toBeGreaterThanOrEqual(18)
   expect(fails.filter(fail => fail.args !== 3).map(fail => `${fail.file}:${fail.line} takes ${fail.args} arguments`)).toEqual([])
   // A next step is concrete when it is a full imperative sentence that names a field, a value or where to read state;
   // a bare "retry" / "fix the arguments" line, or one shorter than this, fails the mechanical bar.

@@ -112,7 +112,7 @@ export function ticketRepository(host: ResourceHost, ticketId: string | undefine
 async function sourcePage(read: Read, source: string, fetch: () => Promise<unknown>) {
   const { host, resource, offset, sessionId } = read
   const body = offset === 0 ? JSON.stringify(await fetch()) : host.pages.get(`${sessionId}:${resource}`)
-  if (body === undefined) fail('INVALID_ARGUMENT', `Read this ${source === 'feishu' ? 'Feishu' : 'GitHub'} resource from offset 0 first`, 'Retry with offset 0, then copy next_offset from the page it returns.')
+  if (body === undefined) fail('INVALID_ARGUMENT', `Read this ${source === 'feishu' ? 'Feishu' : 'GitHub'} resource from offset 0 first`, 'Pass offset 0 for this same resource, then copy next_offset from the page it returns.')
   if (offset === 0) host.pages.set(`${sessionId}:${resource}`, body)
   return text(read, body)
 }

@@ -504,6 +504,29 @@ it('resumes dispatch after review approves a wake-budget escalation', async () =
   await vi.waitFor(() => expect(sentTo(seat).some(call => call.text.includes(`把看板任务 ${task.task_id}`))).toBe(true))
 })
 
+it('lifts a rejected wake-budget pause on a newer authorization even after the budget is spent', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const seat = await startSeat(one.ticket.id)
+  const review = `review-${one.ticket.id}`
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  seedScheduler(one.ticket.id, { wakes: 40, paused: false, escalations: [] })
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  await vi.waitFor(() => expect(schedulerOf(one.ticket.id)?.paused).toBe(true))
+  const ask = askEvent(one.ticket.id, id => id.includes('wake-budget'))!
+  await h.runTool(review, 'swarm_decide', { approval_id: ask.packet.approvalId, verdict: 'rejected', constraints: '暂停自动派发' })
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  expect(schedulerOf(one.ticket.id)).toMatchObject({ paused: true, wakes: 40, escalations: [] })
+  // review 之后写下返工授权（orchestrator_review_result(passed=false) / orchestrator_authorize 都刷新 authorizedAt）：
+  // 新授权解除残留暂停并重开唤醒窗口，不再卡死在 40/40。
+  await h.runTool(review, 'orchestrator_authorize', { ticket_id: one.ticket.id, instruction: '返工：修掉残留的无用 import。' })
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  expect(schedulerOf(one.ticket.id)).toMatchObject({ paused: false, wakes: 0, escalations: [] })
+  const task = await boardCall(seat, { op: 'add', title: '返工 a' })
+  await h.runtime.executor.swarmTick(one.ticket.id)
+  await vi.waitFor(() => expect(sentTo(seat).some(call => call.text.includes(`把看板任务 ${task.task_id}`))).toBe(true))
+})
+
 it('grants another retry window after review approves a retry-cap escalation', async () => {
   swarm(true)
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

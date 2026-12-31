@@ -1,12 +1,12 @@
 /** Pass scheduling, coalescing, and runtime health reporting. */
 import { expect, it, vi } from 'vitest'
 import { Passes } from '../src/app/passes.ts'
-import type { Trigger } from '../src/core/index.ts'
+import type { ReceiveResult, Trigger } from '../src/core/index.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 
 function passes(closing = () => false) {
   const health = new HealthBoard().claim('runtime', { state: 'starting', detail: '' })
-  const engine = { receive: vi.fn(() => 'stored' as const), evaluateDue: vi.fn(), assignmentHealth: vi.fn(), attentionDue: vi.fn(),
+  const engine = { receive: vi.fn((): ReceiveResult => 'stored'), attach: vi.fn(), evaluateDue: vi.fn(), assignmentHealth: vi.fn(), attentionDue: vi.fn(),
     aggregateFollowups: vi.fn(() => []) }
   const effects = { kick: vi.fn(), idle: vi.fn(async () => {}) }
   const value = new Passes({ engine, effects, health, lifetime: new AbortController().signal, configured: () => true, closing })
@@ -46,6 +46,27 @@ it('refuses a Trigger while dsh-superagent stops, before the Engine stores anyth
   expect(h.passes.receive(trigger)).toBe('stored')
   await h.passes.idle()
   expect(h.engine.evaluateDue).toHaveBeenCalledOnce()
+})
+
+it('attaches a Trigger it was told to attach to once received, and leaves a refused one queued for Eval', async () => {
+  const h = passes()
+  expect(h.passes.receive(trigger, 'ticket-1')).toBe('stored')
+  expect(h.engine.receive).toHaveBeenCalledWith(trigger)
+  expect(h.engine.attach).toHaveBeenCalledWith('ticket-1', trigger.id)
+  // A replay (duplicate) still attempts the attach: attaching is idempotent, and a ticket may have become able to take it.
+  h.engine.receive.mockReturnValueOnce('duplicate')
+  expect(h.passes.receive(trigger, 'ticket-1')).toBe('duplicate')
+  expect(h.engine.attach).toHaveBeenCalledTimes(2)
+  // A ticket that refuses the Trigger leaves it where receive put it; the call still answers what receive did.
+  h.engine.attach.mockImplementationOnce(() => { throw new Error('ticketStopped') })
+  h.engine.receive.mockReturnValueOnce('stored')
+  expect(h.passes.receive(trigger, 'ticket-1')).toBe('stored')
+  // A filtered Trigger was never ingested and is not attached.
+  h.engine.attach.mockClear()
+  h.engine.receive.mockReturnValueOnce('filtered')
+  expect(h.passes.receive(trigger, 'ticket-1')).toBe('filtered')
+  expect(h.engine.attach).not.toHaveBeenCalled()
+  await h.passes.idle()
 })
 
 it('starts no timer once stopped, as a start-up that ends after a stop asks', async () => {

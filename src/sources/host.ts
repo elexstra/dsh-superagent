@@ -40,8 +40,13 @@ export interface SourceContext {
   readonly problem?: SetupProblem | undefined
   /** Returns a Source's configuration while enabled, or undefined while disabled or uninstalled. */
   config<C extends Record<string, unknown>>(kind: string): C | undefined
-  /** Ingests a trigger into the Engine and schedules the next evaluation pass; callers should await completion before advancing read cursors. */
-  receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /**
+   * Ingests a trigger into the Engine and schedules the next evaluation pass; callers should await completion before advancing read cursors.
+   * With `attachTo`, the Trigger is also attached to that ticket in the same call: the ticket the message answers (the
+   * front hall's plain-text turn answering the one open ticket that carries an attention) receives it as an Input for
+   * its review layer instead of leaving it queued on its Thread for Eval.
+   */
+  receive(trigger: Trigger, attachTo?: string): ReceiveResult | Promise<ReceiveResult>
   atomic<T>(work: () => T): T
   /** Source-scoped KV records (such as read cursors); setting `undefined` removes an entry. */
   state: { get<V>(key: Key<V>): V | undefined; set<V>(key: Key<V>, value: V | undefined): void; keys<V>(family: Family<V, never>): Key<V>[] }

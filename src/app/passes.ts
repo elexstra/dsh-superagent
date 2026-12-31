@@ -4,7 +4,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import type { Effects } from './effects.ts'
 
 export interface PassesHost {
-  readonly engine: Pick<Engine, 'receive' | 'evaluateDue' | 'assignmentHealth' | 'attentionDue' | 'aggregateFollowups'>
+  readonly engine: Pick<Engine, 'receive' | 'attach' | 'evaluateDue' | 'assignmentHealth' | 'attentionDue' | 'aggregateFollowups'>
   readonly effects: Pick<Effects, 'kick' | 'idle'>
   readonly health: HealthEntry
   readonly lifetime: AbortSignal
@@ -37,9 +37,19 @@ export class Passes {
     clearInterval(this.timer)
     return Promise.allSettled([this.pumping, this.pumpAgain])
   }
-  receive(trigger: Trigger): ReceiveResult {
+  /**
+   * Receives a Trigger through the Engine. With `attachTo`, the Trigger is also attached to that ticket in the same
+   * call: the front hall's plain-text turn that answers the one open ticket carrying an attention reaches the
+   * ticket's review layer as an Input, instead of queuing on its Thread for Eval. A ticket that can no longer take it
+   * (stopped, ended or revoked meanwhile) leaves the Trigger where `receive` put it, queued for Eval as before.
+   */
+  receive(trigger: Trigger, attachTo?: string): ReceiveResult {
     if (this.host.closing()) throw new Error('Orchestrator is stopping')
     const result = this.host.engine.receive(trigger)
+    if (attachTo !== undefined && result !== 'filtered') {
+      try { this.host.engine.attach(attachTo, trigger.id) }
+      catch { /* The ticket refused it; the Trigger stays queued for Eval. */ }
+    }
     if (result === 'stored') this.request()
     return result
   }

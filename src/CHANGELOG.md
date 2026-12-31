@@ -7,6 +7,16 @@ Notable public changes to `dsh-superagent-general`.
 - Public baseline for the DSH SuperAgent runtime package.
 - Provides the orchestrator/worker prompt runtime, source integrations, ticket and contract bus, swarm coordination, and management panel.
 
+## 2026-12-31
+- 修复：放宽 `engines.dsh` 版本范围至 `>=0.2.2-rc.5 <0.5.0-0` 以兼容 DSH `0.4.x`，补齐本地回环文件队列进件通道，并解除 RSI 评估循环的长期死锁、伪突增风暴与空转线程误报。
+  - **兼容与进件通道**：`package.json` 的 `engines.dsh` 更新为 `>=0.2.2-rc.5 <0.5.0-0`。将 `ProposalSubmissionSchema` 与状态映射收敛至 `src/maintenance/proposal.ts`（HTTP 与文件队列共用单一定义），并在 `Maintenance` 新增 `<stateDir>/intake-spool/pending/*.json` → `receipts/<name>` 的本地回环进件轮询（复用 `submitProposal`，不绕过风险升档、冷却或前厅评审），供关闭浏览器 HTTP 访问时的本机脚本进件。
+  - **RSI 循环修复**：
+    1. `Rsi.reconcileDispatched` 对未绑工单的已派发评估提案核对其注入 Trigger 的 disposition/decision：已路由（`fanout`）或已开单的回绑 `ticketId`，被 Eval `ignore` 或作用域过滤的自动收口为 `dismissed`（不写 14 天冷却），避免被忽略的 RSI 触发器长期锁死相关维度。
+    2. `RsiCycle.dispatchAssessment` 记录 `pathFingerprints` 与 `injectedTriggerId`；`avoidanceOf` 对已落地并进入观察窗的记录仅按其自身指纹避让，不再因共享核心文件（如 `dsh.ts`、`sessions.ts`）误伤无关维度。
+    3. `spikesOf` 在判定类级异常突增时核对对应探针最新一轮的真实 finding，避免真实复绿轮次（无实例 id 的 `ok` finding）被忽略而每 30 分钟刷出 `no_action` 批次。
+    4. `idlePolledThreads` 排除推模型与内部来源（`session`、`maintenance`、`contract`），仅统计真实轮询来源的空转订阅线程。
+    5. `tax.pressure` 提示建议预留 ≥5% 余量避免在 90% 边界反复震荡；`verify()` 对同一已闭窗且读数未变的记录跳过冗余重写。
+
 ## 2026-12-28
 - 修复：attention 的「等待回答」ask 必须落到前厅主会话（replySessionId || masterId），不能落到无人值守 Router，也不能被 attention 契约签名去重吞掉（工单 7e31acbd）。
   - **判据**：上一单（0c2b186）已把 `internalChannel` 的缺渠道回落与面板 reply 目标修好，但 Engine 的 `mainChannel` 仍写死 `masterId`（Router，`orchestrator-c5f`，无人值守）；`Replies.frontContractDuplicate` / `Outbox.contractBusDuplicate` 对 `purpose=attention` 命中即落 `dropped`/`contractBusDuplicate`。结果 attention 契约签名能到前厅（`reportMatter → contractWake`），但 ask 永远进不了前厅：`orchestrator_reply(purpose=attention)` 回落到 Router 后被契约硬闸吞掉，outbox 里 purpose=attention 行全时段为 0，前厅只见签名、没有可回答的等待回答消息。

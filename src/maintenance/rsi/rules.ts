@@ -47,10 +47,12 @@ const taxPressure: RsiRule = { id: 'tax.pressure', run(context) {
     const limit = LIMITS.staticPrefix[role]
     const ratio = Math.max(chars.value / limit.chars, bytes.value / limit.bytes)
     if (!chars.value || ratio < TAX_PRESSURE) return []
+    const targetRatio = Math.max(0.5, TAX_PRESSURE - 0.05)
+    const targetChars = Math.floor(limit.chars * targetRatio)
     return [{ fingerprint: `tax:pressure:${role}`, target: TAX_TARGET[role],
-      hypothesis: `${role} 的固定前缀已占上限 ${share(ratio)}，每轮请求都付这笔税；删掉该段与别处重复的话或压缩措辞，能直接降低每轮成本而不减能力。`,
+      hypothesis: `${role} 的固定前缀已占上限 ${share(ratio)}，每轮请求都付这笔税；删掉该段与别处重复的话或压缩措辞，并一次性留出 ≥5% 余量（≤${targetChars} 字符），能直接降低每轮成本并避免在阈值边界反复震荡。`,
       evidence: `${role} 静态税 ${chars.value}/${limit.chars} 字符、${bytes.value}/${limit.bytes} 字节（${share(ratio)}），取自 ${chars.day} 的遥测行；上限只在 src/limits.ts 一处。`,
-      expectedDelta: `tax.${role}Chars 下降（回到上限的 ${share(TAX_PRESSURE)} 以下）`,
+      expectedDelta: `tax.${role}Chars 下降（回到上限的 ${share(TAX_PRESSURE)} 以下，建议压至 ≤${targetChars} 字符/${share(targetRatio)} 留出安全余量）`,
       risk: 'low',
       baselineMetrics: { [`tax.${role}Chars`]: chars.value, [`tax.${role}Bytes`]: bytes.value } }]
   })

@@ -2336,3 +2336,144 @@ describe('arch live recheck and kind-swap guard', () => {
     expect(kept.paths.map(path => path.fingerprint)).toEqual([archPrint('module-lines')])
   })
 })
+
+describe('reconcileDispatched, post-landing avoidance, and green-probe spike guard', () => {
+  const probeRound = (at: string, findings: { fingerprint: string; severity?: 'ok' | 'warn' | 'mismatch'; code?: string }[]) => {
+    store.maintenance.inspections.add({
+      at,
+      health: findings.some(item => (item.severity ?? 'mismatch') === 'mismatch') ? 'mismatch' : 'ok',
+      findings: findings.map(item => ({
+        probeId: 'session.stale-ticket',
+        category: 'session' as const,
+        severity: item.severity ?? 'mismatch',
+        code: item.code ?? `maintenance.probe.session.stale-ticket.${item.severity ?? 'mismatch'}`,
+        summary: item.fingerprint,
+        evidence: `${item.fingerprint} 证据`,
+        fingerprint: item.fingerprint,
+        checkedAt: at,
+      })),
+    })
+  }
+
+  it('settles an ignored RSI assessment trigger without cooldown so it stops deadlocking future batches', async () => {
+    const batchId = 'rsi-20261219-1000-1'
+    const triggerId = `rsi-assessment:${batchId}:auto:risk`
+    const proposal: RsiRecord = {
+      proposalId: `rsi-assessment:${batchId}@2026-12-19T02:00:00.000Z`,
+      fingerprint: `rsi:assessment:${batchId}`,
+      target: 'src/app/sessions.ts 的 reviewPrompt、prompts/work.md',
+      hypothesis: 'test',
+      evidence: 'e',
+      expectedDelta: 'd',
+      risk: 'medium',
+      status: 'sent',
+      baselineMetrics: {},
+      createdAt: '2026-12-19T02:00:00.000Z',
+      sentAt: '2026-12-19T02:00:00.000Z',
+    }
+    store.maintenance.proposals.save(proposal)
+    store.decisions.save({
+      id: 'dec-ignore-1', evalId: 'eval-1', threadKey: `maintenance:${batchId}`, triggerIds: [triggerId],
+      policyVersion: 'v1', at: '2026-12-19T02:05:00.000Z', kind: 'ignore', reason: [], strength: 'explicit',
+    })
+    store.triggers.saveDisposition(triggerId, { decisionId: 'dec-ignore-1', fanout: [], at: '2026-12-19T02:05:00.000Z' })
+
+    const { rsi } = rsiOf(() => NOW)
+    const settled = rsi.reconcileDispatched()
+    expect(settled).toEqual([proposal.proposalId])
+    expect(storedOf(proposal.proposalId)).toMatchObject({ status: 'dismissed', settledReason: 'eval_ignored' })
+    // Must not cool down the dimension when Eval merely ignored a duplicate/already-covered trigger.
+    expect(store.get(KV.maintenance.proposalCooldown(proposal.fingerprint))).toBeUndefined()
+
+    // Subsequent cycle targeting src/app/sessions.ts must NOT be deadlocked by the settled proposal.
+    addSheets(1, 2, [{ ...autoPathOf('stage:bottleneck', 'mismatch'), suggestedPath: 'src/app/sessions.ts' }])
+    const next = (await rsi.cycle({ force: true }))!
+    expect(next.paths.map(path => path.fingerprint)).toContain('stage:bottleneck')
+  })
+
+  it('binds ticketId when an RSI assessment trigger fanned out to an existing ticket', () => {
+    const batchId = 'rsi-20261219-1000-2'
+    const triggerId = `rsi-assessment:${batchId}:auto:risk`
+    store.tickets.save(ticket('t-fanout', { ended: { at: '2026-12-19T06:00:00.000Z', by: 'orchestrator', outcome: 'completed' } }))
+    const proposal: RsiRecord = {
+      proposalId: `rsi-assessment:${batchId}@2026-12-19T02:00:00.000Z`,
+      fingerprint: `rsi:assessment:${batchId}`,
+      target: 'src/executor/dsh.ts',
+      hypothesis: 'test',
+      evidence: 'e',
+      expectedDelta: 'd',
+      risk: 'medium',
+      status: 'sent',
+      baselineMetrics: {},
+      createdAt: '2026-12-19T02:00:00.000Z',
+      sentAt: '2026-12-19T02:00:00.000Z',
+    }
+    store.maintenance.proposals.save(proposal)
+    store.maintenance.rsiBatches.save({
+      batchId, seq: 2, at: '2026-12-19T02:00:00.000Z', status: 'dispatched', sheetIds: [], paths: [],
+      baselineMetrics: {}, expectedDelta: 'd', risk: 'medium', proposalId: proposal.proposalId, injectedTriggerId: triggerId,
+    })
+    store.triggers.saveDisposition(triggerId, { fanout: ['t-fanout'], at: '2026-12-19T02:01:00.000Z' })
+
+    const { rsi } = rsiOf(() => NOW)
+    expect(rsi.reconcileDispatched()).toEqual([proposal.proposalId])
+    expect(storedOf(proposal.proposalId).ticketId).toBe('t-fanout')
+    expect(store.maintenance.rsiBatches.get(batchId)?.ticketId).toBe('t-fanout')
+  })
+
+  it('does not block an unrelated dimension sharing a core file during another landed proposal observation window', async () => {
+    landed('t-reload', '2026-12-19T06:00:00.000Z')
+    const landedReload: RsiRecord = {
+      proposalId: 'rsi-assessment:rsi-reload@2026-12-19T05:00:00.000Z',
+      fingerprint: 'rsi:assessment:rsi-reload',
+      pathFingerprints: ['reload:resume'],
+      target: 'src/executor/dsh.ts',
+      hypothesis: 'reload',
+      evidence: 'e',
+      expectedDelta: 'd',
+      risk: 'medium',
+      status: 'sent',
+      ticketId: 't-reload',
+      baselineMetrics: { 'reload.interrupted': 5 },
+      createdAt: '2026-12-19T05:00:00.000Z',
+      sentAt: '2026-12-19T05:00:00.000Z',
+    }
+    store.maintenance.proposals.save(landedReload)
+    addSheets(1, 2, [
+      { ...autoPathOf('reload:resume', 'mismatch'), suggestedPath: 'src/executor/dsh.ts' },
+      { ...autoPathOf('models:stability', 'mismatch'), suggestedPath: 'src/executor/dsh.ts' },
+    ])
+    const { rsi } = rsiOf(() => NOW)
+    const next = (await rsi.cycle({ force: true }))!
+    // Same fingerprint stays held during its observation window, while unrelated models:stability proceeds.
+    expect(next.paths.map(path => path.fingerprint)).toEqual(['models:stability'])
+    expect(next.droppedPaths?.find(item => item.fingerprint === 'reload:resume')?.reason).toContain('已有在办优化单')
+  })
+
+  it('stops spike triggering when the newest round emits a real instance-less ok finding for that probe', async () => {
+    probeRound('2026-12-19T08:00:00.000Z', [{ fingerprint: 'session:stale-ticket:t1' }])
+    probeRound('2026-12-19T09:00:00.000Z', [{ fingerprint: 'session:stale-ticket:t2' }])
+    probeRound('2026-12-19T10:00:00.000Z', [{ fingerprint: 'session:stale-ticket:t3' }])
+    // Real inspector green shape: no ticket id suffix in fingerprint.
+    probeRound('2026-12-19T11:30:00.000Z', [{ fingerprint: 'session:stale-ticket', severity: 'ok' }])
+    const { rsi } = rsiOf(() => NOW)
+    expect(await rsi.cycle()).toBeUndefined()
+  })
+
+  it('does not redundantly rewrite an unchanged flat proposal on repeated verify passes', async () => {
+    landed('t-flat', '2026-12-01T00:00:00.000Z')
+    seedRows('2026-11-24', '2026-11-30', () => ({ 'tax.orchestratorChars': 26_100 }))
+    seedRows('2026-12-02', '2026-12-07', () => ({ 'tax.orchestratorChars': 26_050 }))
+    const { rsi } = rsiOf(() => NOW)
+    rsi.add({
+      proposalId: 'p-flat', fingerprint: 'tax:pressure:orchestrator', target: 'prompts/orchestrator.md',
+      hypothesis: 'trim', evidence: 'e', expectedDelta: 'd', risk: 'low',
+      baselineMetrics: { 'tax.orchestratorChars': 26_100 },
+    })
+    rsi.dispatch('p-flat', 't-flat')
+    const first = await rsi.verify()
+    expect(first.map(item => item.proposalId)).toEqual(['p-flat'])
+    const second = await rsi.verify()
+    expect(second).toEqual([])
+  })
+})

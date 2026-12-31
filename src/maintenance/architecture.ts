@@ -306,10 +306,18 @@ export async function scanArchitecture(dirs: { sourceDir?: string; pluginDir?: s
   }
 }
 
-/** Subscribed threads whose newest trigger is older than the poll window, or that never had one: the polling is idle. */
-export function idlePolledThreads(threads: readonly Pick<Thread, 'lastAt' | 'subscriptions'>[], now: Date): number {
+/** Push-driven and internal sources that `pollThreads` (`src/sources/poll.ts`) never polls. */
+const NON_POLLED_SOURCES: ReadonlySet<string> = new Set(['session', 'maintenance', 'contract'])
+
+function isPolledThread(thread: Pick<Thread, 'lastAt' | 'subscriptions'> & Partial<Pick<Thread, 'key' | 'ref'>>): boolean {
+  const source = thread.ref?.source ?? (thread.key?.includes(':') ? thread.key.slice(0, thread.key.indexOf(':')) : undefined)
+  return source === undefined || !NON_POLLED_SOURCES.has(source)
+}
+
+/** Subscribed threads from polled sources whose newest trigger is older than the poll window, or that never had one: the polling is idle. */
+export function idlePolledThreads(threads: readonly (Pick<Thread, 'lastAt' | 'subscriptions'> & Partial<Pick<Thread, 'key' | 'ref'>>)[], now: Date): number {
   const since = now.getTime() - ARCH_IDLE_THREAD_WINDOW_MS
-  return threads.filter(thread => thread.subscriptions.length > 0
+  return threads.filter(thread => thread.subscriptions.length > 0 && isPolledThread(thread)
     && (thread.lastAt === undefined || Date.parse(thread.lastAt) < since)).length
 }
 

@@ -141,6 +141,18 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     expect(idlePolledThreads([thread(['t1'], old), thread(['t1']), thread(['t1'], recent), thread([], old)], at(NOW))).toBe(2)
   })
 
+  it('ignores push-driven and internal thread sources (session, maintenance, contract) when counting idle polled threads', () => {
+    const old = new Date(Date.parse(NOW) - ARCH_IDLE_THREAD_WINDOW_MS - DAY).toISOString()
+    const typed = (source: string, id: string) => ({ ...thread(['t1'], old), key: `${source}:${id}`, ref: { source, id } })
+    expect(idlePolledThreads([
+      typed('session', 's1'),
+      typed('maintenance', 'm1'),
+      typed('contract', 'c1'),
+      typed('github', 'owner/repo#1'),
+      typed('feishu', 'oc_123'),
+    ], at(NOW))).toBe(2)
+  })
+
   it('keeps one snapshot for a week, then rescans and counts consecutive growth', async () => {
     const first = tree({ 'v/src/a.ts': moduleOf(100) })
     const metrics = await architectureMetrics(store, { sourceDir: 'v/src', files: first, lagSamples: [], now: at(NOW) })

@@ -128,7 +128,8 @@ function domainClashText(clash: DomainClash): string {
 }
 
 /** The structured red-line facts of an approval packet; its keys are RED_LINES ids, so a new line needs no second edit. */
-const touchesSchema = z.object(Object.fromEntries(RED_LINES.map(({ id }) => [id, z.boolean().optional()]))).strict()
+const touchesSchema = z.object(Object.fromEntries(RED_LINES.map(({ id }) => [id, z.boolean().optional().describe(
+  `true when the action touches this red line (${id}); omit the key when it does not, and pass booleans only.`)]))).strict()
   .describe(`Structured facts: ${RED_LINES.map(({ id }) => id).join(', ')}, true when touched; an unknown key is rejected.`)
 
 /**
@@ -151,7 +152,8 @@ export function swarmTools(host: SwarmToolsHost): Tool[] {
     name: 'swarm_board',
     description: '读蜂群看板摘要，或用 add/take/step/done/drop/retire/needs/seal 推进与维护任务卡。',
     schema: z.object({
-      op: z.enum(['summary', 'add', 'take', 'step', 'done', 'drop', 'retire', 'needs', 'seal']).default('summary'),
+      op: z.enum(['summary', 'add', 'take', 'step', 'done', 'drop', 'retire', 'needs', 'seal']).default('summary')
+        .describe('summary (default): read the board; add/take/step/done/drop/retire/needs move or maintain a card; seal finishes the board. Each op reads only the fields its description names.'),
       task_id: z.string().min(1).optional().describe('take/step/done/drop/retire/needs: the task card.'),
       title: z.string().trim().min(1).optional().describe('add: one line naming the task.'),
       details: z.string().trim().optional().describe('add: what to do and how it is checked; not just the title.'),
@@ -231,7 +233,7 @@ export function swarmTools(host: SwarmToolsHost): Tool[] {
         }
         case 'drop': {
           if (!mine) fail('NOT_YOURS', `Task ${args.task_id ?? ''} is not yours to drop`, 'Take the task first; only its holder drops it.')
-          if (!args.why) fail('INVALID_ARGUMENT', 'drop needs why: what cannot go on and what was ruled out', 'Pass why, and say what you ruled out.')
+          if (!args.why) fail('INVALID_ARGUMENT', 'drop needs why: what cannot go on and what was ruled out', 'Pass why: what cannot go on, and what you ruled out.')
           swarm.append(ticketId, { ...stamp('task'), kind: 'task', taskId: mine.taskId, on: mine.rev, state: 'failed', who: seatId, why: args.why })
           const seat = seatOf(state, seatId)
           if (seat) seatState(seat, 'idle')
@@ -315,7 +317,7 @@ export function swarmTools(host: SwarmToolsHost): Tool[] {
       action: z.string().trim().min(1).max(500).describe('What is blocked and what exactly is being approved.'),
       risk: z.string().trim().min(1).max(500).describe('Reversibility, impact, paths involved.'),
       evidence: z.string().trim().min(1).max(ATTENTION_CHECK_MAX).describe(`First-hand check (command and output, or file:line), last line ending with ${ATTENTION_HELD} or ${ATTENTION_NONE}.`),
-      options: z.array(z.object({ id: z.string().min(1), label: z.string().min(1) }).strict()).min(1).max(6)
+      options: z.array(z.object({ id: z.string().min(1).describe('The option id the approver replies with, such as yes or no.'), label: z.string().min(1).describe('One line saying what choosing this option does.') }).strict()).min(1).max(6)
         .describe('The choices offered, so the approver picks instead of rewriting.'),
       touches: touchesSchema.optional(),
       paths: z.array(z.string().min(1)).optional().describe('Paths the action touches; persona and credential paths grade it owner by themselves.'),

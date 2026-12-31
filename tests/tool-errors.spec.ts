@@ -9,7 +9,11 @@
  * failed call says how to recover instead of only what broke.
  */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import * as ts from 'typescript'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
@@ -95,4 +99,83 @@ it('keeps the code of every registered tool, worker and review ones included', a
   const review = await failure(h.runTool(`review-${ticket.id}`, 'orchestrator_authorize', {}))
   expect(review).toBeInstanceOf(HarnessError)
   expect(review).toMatchObject({ code: 'INVALID_ARGS' })
+})
+
+/** Every property a registered plugin tool's parameter schema declares must carry a description the model can read. */
+function undescribedProperties(schema: unknown, path: string): string[] {
+  if (schema === null || typeof schema !== 'object') return []
+  const properties = (schema as { properties?: Record<string, unknown> }).properties
+  if (!properties) return []
+  return Object.entries(properties).flatMap(([name, field]) => descriptionOf(field) ? [] : [`${path}.${name}`])
+}
+/** The description carried by a property: on it directly, or on the branch a nullable union (anyOf / oneOf) wraps around it. */
+function descriptionOf(field: unknown): string {
+  if (field === null || typeof field !== 'object') return ''
+  const node = field as { description?: unknown; anyOf?: unknown[]; oneOf?: unknown[] }
+  if (typeof node.description === 'string' && node.description.trim() !== '') return node.description
+  for (const branch of [...(node.anyOf ?? []), ...(node.oneOf ?? [])]) {
+    const found = descriptionOf(branch)
+    if (found) return found
+  }
+  return ''
+}
+
+it('describes every top-level field of the registered orchestrator, swarm and dragon tool schemas', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // The front hall (dragon_inbox / dragon_decide / dragon_command) and a seat (swarm_board / swarm_peer / swarm_ask)
+  // are Sessions the runtime decorates too, so open both the way DSH does to read their registered tool definitions.
+  await h.controller.create({ sessionId: 'front-hall' })
+  ;(h.agents.get('front-hall') as unknown as { session: { header: Record<string, unknown> } }).session.header = {}
+  await h.ctx.parallel('agent/created', { agent: h.agents.get('front-hall') } as never)
+  // Seats carry the swarm tools only in swarm mode; the worker and review Sessions above are already decorated.
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, swarm: true } })
+  await h.controller.create({ sessionId: 'seat-1' })
+  ;(h.agents.get('seat-1') as unknown as { session: { header: { parentSession?: string } } }).session.header = { parentSession: `review-${ticket.id}` }
+  h.ctx.emit('agent/created', { agent: h.agents.get('seat-1') } as never)
+  await vi.waitFor(() => expect(h.tools.get('seat-1')?.has('swarm_board')).toBe(true))
+  const sessions = [h.runtime.masterId, `review-${ticket.id}`, `worker-${ticket.id}`, 'front-hall', 'seat-1']
+  const tools = new Map<string, { parameters?: unknown }>()
+  for (const sessionId of sessions) for (const tool of h.tools.get(sessionId)?.values() ?? []) {
+    if (/^(orchestrator_|swarm_|dragon_)/.test(tool.name)) tools.set(tool.name, tool as unknown as { parameters?: unknown })
+  }
+  expect([...tools.keys()]).toEqual(expect.arrayContaining(['orchestrator_review_result', 'orchestrator_route', 'orchestrator_authorize',
+    'orchestrator_verify', 'orchestrator_ticket_note', 'orchestrator_report', 'orchestrator_review_history', 'orchestrator_eval_decide',
+    'orchestrator_prompts_save', 'swarm_board', 'swarm_ask', 'swarm_decide', 'dragon_inbox', 'dragon_decide', 'dragon_command']))
+  const missing = [...tools].flatMap(([name, tool]) => undescribedProperties(tool.parameters, name))
+  expect(missing).toEqual([])
+})
+
+/** The tools directory, each `fail('INVALID_ARGUMENT', …)` call in it, and the source text of its next step. */
+function invalidArgumentFails(): { file: string; line: number; args: number; next: string }[] {
+  const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'app', 'tools')
+  const found: { file: string; line: number; args: number; next: string }[] = []
+  for (const file of readdirSync(dir).filter(name => name.endsWith('.ts'))) {
+    const source = ts.createSourceFile(file, readFileSync(join(dir, file), 'utf8'), ts.ScriptTarget.Latest, true)
+    const visit = (node: ts.Node): void => {
+      const first = ts.isCallExpression(node) ? node.arguments[0] : undefined
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'fail'
+        && first !== undefined && ts.isStringLiteralLike(first) && first.text === 'INVALID_ARGUMENT') {
+        found.push({ file, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1,
+          args: node.arguments.length, next: node.arguments[2]?.getText(source) ?? '' })
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+  }
+  return found
+}
+
+it('gives every INVALID_ARGUMENT fail a concrete next step, not a generic retry line', () => {
+  const fails = invalidArgumentFails()
+  expect(fails.length).toBeGreaterThanOrEqual(15)
+  expect(fails.filter(fail => fail.args !== 3).map(fail => `${fail.file}:${fail.line} takes ${fail.args} arguments`)).toEqual([])
+  // A next step is concrete when it is a full imperative sentence that names a field, a value or where to read state;
+  // a bare "retry" / "fix the arguments" line, or one shorter than this, fails the mechanical bar.
+  const vague = /^(try again|retry|fix (it|the arguments?|the input)|check (the|your) (arguments?|input)|invalid (arguments?|input)|call again|correct the arguments?)\b/i
+  const concrete = fails.filter(fail => {
+    const text = fail.next.replace(/^['"`]|['"`]$/g, '').replace(/\$\{[^}]*\}/g, 'X')
+    return text.length < 24 || vague.test(text) || !/^(Pass|Use|Write|Read|Drop|Omit|Add|End|Set|Copy|Open)\b/.test(text)
+  })
+  expect(concrete.map(fail => `${fail.file}:${fail.line} ${fail.next}`)).toEqual([])
 })

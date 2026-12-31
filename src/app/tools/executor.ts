@@ -29,7 +29,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       name: 'orchestrator_feishu_api',
       description: '通过已配置的飞书应用操作消息、云文档、知识库、表格等资源；权限受应用授权与任务范围约束，请求须符合飞书开放平台 API。',
       schema: z.object({
-        method: z.enum(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']),
+        method: z.enum(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']).describe('The HTTP method of the open-platform API call: GET, POST, PATCH, PUT or DELETE.'),
         path: z.string().regex(/^\/open-apis\/(im|docx|wiki|drive|sheets|bitable|calendar|task)\//)
           .describe('The API path, not a URL: it starts with /open-apis/ and one of im, docx, wiki, drive, sheets, bitable, calendar or task, such as /open-apis/im/v1/messages.'),
         body: z.record(z.string(), z.unknown()).optional()
@@ -77,7 +77,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       }).strict(),
       execute: async args => host.store.atomic(() => {
         const at = args.thread.indexOf(':')
-        if (at < 1 || at === args.thread.length - 1) fail('INVALID_ARGUMENT', 'A thread key is <source>:<id>, such as github:<number>', 'Write the key of the thread the message shows, such as github:<number> or feishu:<chat>:<root>.')
+        if (at < 1 || at === args.thread.length - 1) fail('INVALID_ARGUMENT', 'A thread key is <source>:<id>, such as github:<number>', 'Pass thread as <source>:<id> — copy the key the message shows, such as github:<number> or feishu:<chat>:<root>.')
         const followed = host.engine.followForContext(ticketId, { source: args.thread.slice(0, at), id: args.thread.slice(at + 1) })
         if (followed) host.sessions.notify(...threadFollowedNotice(ticketId, args.thread, args.reason))
         return { followed, thread: args.thread }
@@ -97,7 +97,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       description: 'Report progress, ready, blocked, failed or dropped.',
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']).describe('progress: still working, it updates the record without pausing; ready: the goal is met and verified; blocked: a missing prerequisite stops it; failed: it actually failed; dropped: nothing is left to do and no person is needed.'),
-        summary: z.string().min(1),
+        summary: z.string().min(1).describe('The report in one or two sentences: what happened now, and what is next (required).'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('The concrete question the review layer must judge, also with state=progress or blocked; omit to keep the pending one, null to clear it. It reaches review, which asks a person only when it cannot decide.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question; the review layer asks it where that person wrote, never in another Source.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
@@ -106,7 +106,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         verification: z.object({
           command: z.string().trim().min(1).describe('真的跑过的命令，原样写上，连同它证明的具体目标。'),
           output: z.string().trim().min(1).describe('这条命令的实际输出，原样摘录关键部分；它要能看出原问题已消失。'),
-        }).strict().nullish().describe('执行 oracle：真的跑过的命令与它的实际输出。ready 且这次动过代码或文件时必须带；只比对格式、结构的断言不算验证。'),
+        }).strict().nullish().describe('执行 oracle：真的跑过的命令与它的实际输出，必须是对象 { command, output }，不能是一个字符串。ready 且这次动过代码或文件时必须带；只比对格式、结构的断言不算验证。'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
@@ -180,7 +180,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       name: 'orchestrator_github_review',
       description: 'Submit a GitHub review of this ticket\'s PR.',
       schema: z.object({
-        event: z.enum(['APPROVE', 'REQUEST_CHANGES', 'COMMENT']),
+        event: z.enum(['APPROVE', 'REQUEST_CHANGES', 'COMMENT']).describe('APPROVE, REQUEST_CHANGES or COMMENT: REQUEST_CHANGES needs body with the findings.'),
         body: z.string().trim().max(10000).describe('The review text; REQUEST_CHANGES needs the findings.'),
         commit: z.string().optional().describe('The commit that was reviewed; omit to review the head the tool reads now.'),
       }).strict(),

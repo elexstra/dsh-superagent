@@ -77,7 +77,7 @@ function contractResolution(args: { verdict: ContractVerdict; instruction: strin
 /** The ticket a contract decides: the one named, else its source; refused when neither is a real ticket. */
 function contractTicket(host: MainToolsHost, contract: ContractEnvelope, ticketId?: string): Ticket {
   const id = ticketId ?? contract.sourceTicketId
-  if (!id) fail('INVALID_ARGUMENT', `Contract ${contract.id} names no ticket`, 'Pass ticket_id: the ticket this contract decides.')
+  if (!id) fail('INVALID_ARGUMENT', `Contract ${contract.id} names no ticket`, 'Pass ticket_id: the existing ticket this contract decides; the contract itself names no source ticket.')
   const ticket = host.store.tickets.get(id)
   if (!ticket) fail('UNKNOWN_TARGET', `No ticket ${id}`, 'Pass an existing ticket id, or read the contract again with dragon_inbox.')
   return ticket
@@ -319,7 +319,7 @@ export function dragonDecideTool(host: MainToolsHost, agent: Agent): Tool {
       if (closed) fail('WRONG_STATE', closedReason, closedHelp)
       if (contract.kind === 'attention' && args.ticket_id && args.ticket_id !== contract.sourceTicketId) {
         fail('INVALID_ARGUMENT', `Contract ${contract.id} is about ticket ${contract.sourceTicketId}; ticket_id cannot retarget an attention`,
-          'Drop ticket_id: an attention contract always decides its own ticket.')
+          `Omit ticket_id: an attention contract always decides its own ticket (${contract.sourceTicketId}).`)
       }
       // Settle an attention's exact question before hold/open_ticket/authorize alike, so no verdict leaves the old
       // question mounted. The non-human assistant reply is bound when this turn ends.
@@ -378,7 +378,7 @@ export function dragonDecideTool(host: MainToolsHost, agent: Agent): Tool {
           result = { assessment_id: assessmentId, assessment_status: assessment.status }
         }
       } else {
-        fail('INVALID_ARGUMENT', `${args.verdict} does not apply to a ${contract.kind} contract`, 'Use open_ticket, authorize_ticket, hold, defer or close.')
+        fail('INVALID_ARGUMENT', `${args.verdict} does not apply to a ${contract.kind} contract`, 'Use one of approve, reject, open_ticket, authorize_ticket, hold, defer or close.')
       }
       const resolution = contractResolution({ verdict: args.verdict, instruction: args.instruction, specPath: args.spec_path,
         ownerApproved: args.owner_approved }, resultTicketId)

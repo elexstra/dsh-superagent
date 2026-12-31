@@ -206,7 +206,7 @@ const toolFriction: RsiRule = { id: 'tools.friction', run(context) {
   const [name, count] = [...families].sort((left, right) => right[1] - left[1])[0]!
   if (!count) return []
   const top = count / failed
-  return [{ fingerprint: 'tools:friction', target: '工具 schema 与守卫规则（src/app/tools 的参数描述、src/app/context.ts 的门阀）',
+  return [{ fingerprint: 'tools:friction', target: '工具参数校验与失败形态（src/app/tools 的字段 describe、src/app/failure.ts 的 failureText/ToolFailure、src/app/sessions/shared.ts 的 toolFailure→INVALID_ARGS）',
     hypothesis: `失败调用 ${failed} 次里${name}占 ${share(top)}`
       + `${top >= TOOL_FAILURE_SHARE ? '（集中在同一类，先修这一处）' : '（分散在多类，先统一错误提示）'}；工具参数描述或守卫判据是落点。`,
     evidence: `近 ${RULE_WINDOW_DAYS} 日：tools.failedCalls=${failed}（样本下限 ${RSI_MIN_SAMPLES}），分族 参数校验 ${families[0][1]}、守卫 ${families[1][1]}、`

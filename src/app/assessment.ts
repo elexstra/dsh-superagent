@@ -40,20 +40,20 @@ export const RoutedSplitSchema = z.array(z.object(Object.fromEntries(
   Object.keys(SplitRequestSchema.shape).map(field => [field, z.unknown().nullish()])) as Record<string, z.ZodType>)).nullish()
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
 export const AssessmentSchema = z.object({
-  decision: z.enum(['accept', 'ignore', 'unavailable']),
+  decision: z.enum(['accept', 'ignore', 'unavailable']).describe('accept, ignore or unavailable: what to do with the candidate; accept also needs title, scope, worktree_name and facts.'),
   rule_assessments: z.array(RuleAssessmentSchema)
     .refine(assessments => new Set(assessments.map(assessment => assessment.rule_id)).size === assessments.length,
       'Duplicate rule assessment IDs').describe('One per enabled rule.'),
   direction: AdmissionDirectionSchema.describe('Required for every decision.'),
-  title: z.string().min(1).max(160),
+  title: z.string().min(1).max(160).describe('accept: a short label of at most 160 characters describing the request; no added requirements or implementation advice.'),
   worktree_name: WorktreeNameSchema.optional(),
   workspace: z.string().trim().max(120).nullish().describe('For acceptance: the folder under the ticket root this work belongs to, relative to it; your prompt\'s Workspaces section says which one to give. Created when missing.'),
-  scope: z.string().max(1500),
+  scope: z.string().max(1500).describe('The mandate scope, at most 1500 characters; for accept it says what the ticket is to do.'),
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
   facts: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the fact check the scope rests on, one claim per line as 断言 → 来源 → 结论. A source is primary: file:路径:行, cmd:命令及实际输出, ticket:id, trigger:id or a URL; 结论 is 一致, 不符 or 未核. A summary, relay, notice or a report\'s paraphrase is no source, and a claim no primary source confirms stays out of the scope. Write 无事实断言（纯指令） when the message only instructs.'),
   acknowledgement: AcknowledgementSchema.nullish().describe('For acceptance: one sentence in the source language, posted as a reply to the trigger; omit only when a matched rule asks for silence.'),
   split: SplitRequestsSchema.optional(),
-  reason: z.string().min(1).max(500),
+  reason: z.string().min(1).max(500).describe('Why this decision was made, at most 500 characters; required for every decision.'),
 }).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
   || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
   .refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
@@ -94,7 +94,8 @@ export interface AssessorHost {
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
 export const EvalReadSchema = z.object({
   trigger_id: z.string().min(1).describe('Original candidate ID returned by orchestrator_eval; every reference is scoped to this trigger.'),
-  resource: z.enum(['message', 'root', 'parent', 'thread', 'file', 'directory', 'image']),
+  resource: z.enum(['message', 'root', 'parent', 'thread', 'file', 'directory', 'image'])
+    .describe('What to read: message, root, parent, thread, file, directory or image; the other keys apply only to the resource they name.'),
   path: z.string().optional().describe('Repository-relative path, only for file/directory.'),
   message_id: z.string().optional().describe('Only for message: omit for the trigger, or the id of a window message or stub.'),
   cursor: z.string().optional().describe('Only for thread: omit on the first page, then the next_cursor of the window or the cursor of next_read. Never a thread or message ID.'),

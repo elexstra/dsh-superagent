@@ -446,3 +446,42 @@ it('owes the verdict again once the last seat finishes, not while another is run
   endTurn(review)
   await vi.waitFor(() => expect(bounces(id)).toHaveLength(1))
 })
+
+it('wakes the review of a working ticket whose scheduler is paused without an escalation packet, once per step', async () => {
+  swarm(true)
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const id = one.ticket.id
+  const review = reviewOf(id)
+  quiet(review)
+  // 夹具的 review 轮次从不收尾：inbox 里还留着未认领的投递，swarmTick 的 wakeParkedReview 会把它再送一次并刷新活动时间。
+  // 真实停机态里那些消息已被认领进历史（inbox 为空），这里清掉它们模拟同一状态。
+  const parked = h.agents.get(review) as unknown as { inbox: { nextTurn: unknown[]; nextStep: unknown[] } }
+  parked.inbox.nextTurn.length = 0
+  parked.inbox.nextStep.length = 0
+  const executor = h.runtime.executor as unknown as {
+    swarmActivity: { set(key: string, value: number): void }
+    host: { swarm: { state(ticketId: string): SchedulerState; save(ticketId: string, state: SchedulerState): void } }
+  }
+  executor.swarmActivity.set(review, Date.now() - 20 * 60_000)
+  executor.host.swarm.save(id, { ...executor.host.swarm.state(id), paused: true, wakes: 40, escalations: [] })
+  const stored = h.runtime.store.tickets.get(id)!
+  h.runtime.store.tickets.save({ ...stored, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
+  h.deliveries.mockClear()
+  const queueNotes = () => h.deliveries.mock.calls.map(([call]) => call)
+    .filter(call => call.sessionId === review && call.text.includes('【工单队列续接】'))
+  // 第一轮只按调度状态签名探测一次（没有晚于判决的新授权，stepScheduler 解不开暂停），不直接叫醒 review。
+  h.runtime.executor.reconcile()
+  await h.runtime.executor.swarmTick(id)
+  expect(queueNotes()).toHaveLength(0)
+  // 探测后仍停在同一暂停态：按同一静默窗口叫醒 review，告诉它调度暂停且无待批包，要新计划 / 授权或落 hold。
+  h.runtime.executor.reconcile()
+  await vi.waitFor(() => expect(queueNotes()).toHaveLength(1))
+  expect(queueNotes()[0]!.text).toContain('调度器仍停在暂停，且没有待批的升级包')
+  expect(queueNotes()[0]!.text).toContain('orchestrator_authorize')
+  expect(queueNotes()[0]!.text).toContain('paused true')
+  // 同一状态再扫不重复轰炸。
+  h.runtime.executor.reconcile()
+  await h.runtime.idle()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(queueNotes()).toHaveLength(1)
+})

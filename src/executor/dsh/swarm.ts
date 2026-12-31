@@ -419,7 +419,11 @@ export abstract class ExecutorSwarm extends ExecutorCore {
    * 队列保活（2026-12-27）：工单仍显示执行中（最新 Assignment 已 decided、review 已授权、无 hold/attention/预结案/待投递输入），
    * 但没有 review、席位或 worker 在跑时，补一条续接提示把 review 叫醒。蜂群里没有 worker 会话，review 自己的
    * `orchestrator_review_result(passed=false)` 或 authorize 指令不会自动投给任何人；它只回文字结束轮次后队列会永远空转。
-   * 同一状态只投一次（request id 含 stepOf，投递层按 id 去重）；调度器暂停的残留交给最近一次新授权解除，不硬唤醒待批的暂停。
+   * 同一状态只投一次（request id 含 stepOf，投递层按 id 去重）；待批的暂停（有升级包）等人 / review 的批复，不硬唤醒。
+   * 2026-12-31（stale-ticket 维修）：暂停中的工单没有待批升级包时，先让调度器按当前授权重跑一轮——晚于最后判决的新授权
+   * 会解除残留暂停并重开唤醒窗口（stepScheduler）；那一轮跑完仍停在暂停，说明缺的是新计划或人的决定，按同一静默窗口
+   * 把 review 叫醒写新授权或落 hold。探测按调度状态签名只跑一次，叫醒受静默窗口、claimReviewWake 与 stepOf 请求 id 约束，
+   * 不重复轰炸。
    */
   protected queueHealth(): void {
     if (this.host.closing() || this.host.paused() || !this.swarm()) return
@@ -442,39 +446,60 @@ export abstract class ExecutorSwarm extends ExecutorCore {
       if (live === undefined || executors.some(id => live.has(id))) continue
       const scheduler = this.host.swarm.state(ticket.id)
       if (scheduler.paused) {
-        if (!scheduler.escalations.length) {
-          const probe = `${ticket.authorizedAt}:${scheduler.wakes}:${JSON.stringify(scheduler.retries)}:${scheduler.review?.at ?? ''}`
-          if (this.queueProbes.get(ticket.id) !== probe) {
-            this.queueProbes.set(ticket.id, probe)
-            this.requestSwarmTick(ticket.id)
-          }
+        // 待批升级包还没答复：等人 / review 的决定，不硬唤醒。
+        if (scheduler.escalations.length) continue
+        const probe = `${ticket.authorizedAt}:${scheduler.wakes}:${JSON.stringify(scheduler.retries)}:${scheduler.review?.at ?? ''}`
+        if (this.queueProbes.get(ticket.id) !== probe) {
+          this.queueProbes.set(ticket.id, probe)
+          this.requestSwarmTick(ticket.id)
+          continue
         }
+        // 探测的调度轮次还没跑完就等它跑完，避免和它自己触发的复核请求双发。
+        if (this.swarmTicks.has(ticket.id)) continue
+        this.driveQueueHealth(ticket, scheduler, now, 'paused')
         continue
       }
+      this.queueProbes.delete(ticket.id)
       if (now - (scheduler.review?.at ?? 0) < QUEUE_IDLE_REDRIVE_MS) continue
-      if (!this.claimReviewWake(ticket.id, now, QUEUE_IDLE_REDRIVE_MS)) continue
-      const requestId = key('queue-stall', ticket.id, this.stepOf(ticket))
-      if (this.queueDrives.has(requestId)) continue
-      this.queueDrives.add(requestId)
-      const board = this.host.swarm.board(ticket.id)
-      const text = `【工单队列续接】工单 ${ticket.id} 在队列里仍标着「执行中」，但检查发现 review、席位与 worker 都没有在跑，也没有待投递输入（已静默 ${Math.round((now - Date.parse(ticket.updatedAt)) / 60_000)} 分钟）。上一轮可能只回了文字，或把返工写成不会投递的指令。\n`
-        + `复核状态：${ticket.reviewState?.state ?? '无'}；调度：wakes ${scheduler.wakes}，paused false。\n\n`
-        + `${boardSummary(board.state, { expand: true, scheduler })}\n\n`
-        + '请立刻按实况推进，不要只回文字：\n'
-        + '- 仍有验收缺口：用 swarm_board add 建返工卡，或用 send_message 让原席位继续；蜂群里没有 worker 会话，orchestrator_review_result(passed=false) 写下的 instruction 不会自动投给谁。\n'
-        + '- 卡片全部 done 且验收通过：调 orchestrator_review_result(passed=true) 交预结案（followups 一并列出）。\n'
-        + '- 需要等前置工单或要人拍板：按现有规则交 orchestrator 落 hold 或提交 blocked（question + attention_check），不要只回文字。\n'
-        + '只处理当前这一步。'
-      void this.background((async () => {
-        try {
-          if (!this.host.context.agents.get(reviewSessionId(ticket.id) as SessionId)) await this.ensureReview(ticket)
-          await this.promptReview(ticket, requestId, text)
-        } catch (error) {
-          this.queueDrives.delete(requestId)
-          this.host.context.logger.warn('dsh-superagent: queue-stall re-drive of %s failed: %s', ticket.id, String(error))
-        }
-      })())
+      this.driveQueueHealth(ticket, scheduler, now, 'stalled')
     }
+  }
+
+  /**
+   * One queue-health wake for a ticket nothing works on (see `queueHealth`): the review layer is told whether the scheduler
+   * merely stalled (`stalled`) or still holds a residual pause without an escalation packet (`paused`). Both kinds share
+   * the silence window and the `reviewWakes` / message-id gates, so one step is woken once.
+   */
+  private driveQueueHealth(ticket: Ticket, scheduler: SchedulerState, now: number, kind: 'stalled' | 'paused'): void {
+    if (!this.claimReviewWake(ticket.id, now, QUEUE_IDLE_REDRIVE_MS)) return
+    const requestId = key(kind === 'paused' ? 'queue-stall-paused' : 'queue-stall', ticket.id, this.stepOf(ticket))
+    if (this.queueDrives.has(requestId)) return
+    this.queueDrives.add(requestId)
+    const board = this.host.swarm.board(ticket.id)
+    const silent = Math.round((now - Date.parse(ticket.updatedAt)) / 60_000)
+    const state = kind === 'paused'
+      ? `调度器仍停在暂停，且没有待批的升级包（wakes ${scheduler.wakes}，paused true）。`
+      : '上一轮可能只回了文字，或把返工写成不会投递的指令。'
+    const text = `【工单队列续接】工单 ${ticket.id} 在队列里仍标着「执行中」，但检查发现 review、席位与 worker 都没有在跑，也没有待投递输入（已静默 ${silent} 分钟）。${state}\n`
+      + `复核状态：${ticket.reviewState?.state ?? '无'}；调度：wakes ${scheduler.wakes}，paused ${scheduler.paused}。\n\n`
+      + `${boardSummary(board.state, { expand: true, scheduler })}\n\n`
+      + '请立刻按实况推进，不要只回文字：\n'
+      + (kind === 'paused'
+        ? '- 要继续自动派发：用 orchestrator_authorize 写下新的计划或授权——晚于最后判决的新授权会解除残留暂停并重开唤醒窗口。\n'
+        : '')
+      + '- 仍有验收缺口：用 swarm_board add 建返工卡，或用 send_message 让原席位继续；蜂群里没有 worker 会话，orchestrator_review_result(passed=false) 写下的 instruction 不会自动投给谁。\n'
+      + '- 卡片全部 done 且验收通过：调 orchestrator_review_result(passed=true) 交预结案（followups 一并列出）。\n'
+      + '- 需要等前置工单或要人拍板：按现有规则交 orchestrator 落 hold 或提交 blocked（question + attention_check），不要只回文字。\n'
+      + '只处理当前这一步。'
+    void this.background((async () => {
+      try {
+        if (!this.host.context.agents.get(reviewSessionId(ticket.id) as SessionId)) await this.ensureReview(ticket)
+        await this.promptReview(ticket, requestId, text)
+      } catch (error) {
+        this.queueDrives.delete(requestId)
+        this.host.context.logger.warn('dsh-superagent: queue-stall re-drive of %s failed: %s', ticket.id, String(error))
+      }
+    })())
   }
 
   /**

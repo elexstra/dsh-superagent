@@ -274,7 +274,7 @@ export interface SchedulerTick {
    * 已经问满的次数照旧生效，不会被这一跳绕过。
    */
   pendingClose?: boolean
-  /** The ticket's latest authorization time; one newer than the last escalation verdict lifts a rejected / revise pause. */
+  /** The ticket's latest authorization time; one newer than the last escalation verdict lifts a rejected / revise pause, reopening the wake window when it is already spent. */
   authorizedAt?: string
 }
 
@@ -384,8 +384,11 @@ export function stepScheduler(state: SchedulerState, tick: SchedulerTick, partia
   // 0.5 已批复的熔断包不再扣着派发：answerEscalation 本该在批复时清包并重开窗口，但重载或写回丢失后
   //     paused 会永久 latch（维修单 a17d5bad：done 的 maxRetries=0 卡每轮都判触顶）。只有确实没有触顶任务
   //     时才清，否则第 3 步会重发同一审批通知；rejected / revise 的包保持暂停，等新的计划或授权。
-  // 2026-12-27（队列维修）：旧的熔断包已移出而 paused 残留时，晚于最后判决的新授权就是「新的计划或授权」；
-  // 还要求唤醒预算有余量且没有触顶任务，否则下一轮会立即再次熔断。
+  // 2026-12-27（队列维修）：旧的熔断包已移出而 paused 残留时，晚于最后判决的新授权就是「新的计划或授权」。
+  // 2026-12-31（stale-ticket 维修）：预算已用尽也认这条新授权——驳回 / 要求改法后 review 写的返工授权
+  // 曾因 `wakes < wakeBudget` 永远解不开暂停（工单 49e6c96f 静默 2.2h）。用尽时同时重开唤醒窗口（wakes 归零，
+  // 与 approved 的 answerEscalation 同语义）；否则下一步会拿同一个 wakes 值再发已驳回的 wake-budget 包、又回到暂停。
+  // 有触顶任务时仍不解除，否则第 3 步会立刻熔断。
   if (next.paused) {
     const stuck = board.taskOrder.some(taskId => {
       const task = board.tasks[taskId]
@@ -399,10 +402,13 @@ export function stepScheduler(state: SchedulerState, tick: SchedulerTick, partia
       const left = next.escalations.filter(packet => !approved.has(packet.approvalId))
       if (left.length !== next.escalations.length) next.escalations = left
       if (hadEscalation && !left.length) next.paused = false
-      else if (!hadEscalation && next.wakes < config.wakeBudget) {
+      else if (!hadEscalation) {
         const authorizedAt = tick.authorizedAt ? Date.parse(tick.authorizedAt) : NaN
         const verdicts = board.approvals.flatMap(approval => approval.verdict ? [Date.parse(approval.verdict.at)] : []).filter(Number.isFinite)
-        if (Number.isFinite(authorizedAt) && verdicts.length && authorizedAt > Math.max(...verdicts)) next.paused = false
+        if (Number.isFinite(authorizedAt) && verdicts.length && authorizedAt > Math.max(...verdicts)) {
+          next.paused = false
+          if (next.wakes >= config.wakeBudget) next.wakes = 0
+        }
       }
     }
   }

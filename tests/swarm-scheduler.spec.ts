@@ -579,6 +579,27 @@ describe('调度器', () => {
     expect(stepScheduler(paused, { now: NOW, board }).state.paused).toBe(true)
     expect(stepScheduler(paused, { now: NOW, board, authorizedAt: timeOf(9) }).state.paused).toBe(false)
   })
+
+  it('驳回后唤醒预算已用尽的残留暂停被新授权解除并重开窗口，不重发已驳回的包', () => {
+    const events: SwarmEvent[] = [open(1), seat(2, 'a'), seat(3, 'b'), seat(4, 'c'), add(5, 't1'), add(6, 't2'), add(7, 't3')]
+    const hit = stepScheduler(initialSchedulerState(), { now: NOW, board: boardOf(events) }, { wakeBudget: 2 })
+    expect(hit.state).toMatchObject({ paused: true, wakes: 2 })
+    expect(take(hit.actions, 'push').map(action => action.taskId)).toEqual(['t1', 't2'])
+    const packet = hit.state.escalations[0]!
+    const rejected = { ...stamp(9, 'ask-rejected', 'review'), kind: 'ask' as const, packet,
+      verdict: { state: 'rejected' as const, by: 'review', at: timeOf(9) } }
+    const board = boardOf([...events, rejected])
+    // decide() 的 rejected 路径：升级包移出，paused 与已用尽的 wakes 留着。
+    const residual = dropEscalation(hit.state, [packet.approvalId])
+    expect(residual).toMatchObject({ paused: true, wakes: 2, escalations: [] })
+    expect(stepScheduler(residual, { now: NOW + 1, board, authorizedAt: timeOf(8) }, { wakeBudget: 2 }).state.paused).toBe(true)
+    expect(stepScheduler(residual, { now: NOW + 1, board }, { wakeBudget: 2 }).state.paused).toBe(true)
+    // 判决之后的新授权：解除暂停、wakes 归零重开窗口，同一 tick 立刻派发 t3，不再重发已驳回的 wake-budget 包。
+    const lifted = stepScheduler(residual, { now: NOW + 2, board, authorizedAt: timeOf(10) }, { wakeBudget: 2 })
+    expect(lifted.state).toMatchObject({ paused: false, wakes: 1, escalations: [] })
+    expect(take(lifted.actions, 'escalate')).toEqual([])
+    expect(take(lifted.actions, 'push').map(action => action.taskId)).toEqual(['t3'])
+  })
 })
 
 describe('席位对账（僵尸 busy 自愈）', () => {

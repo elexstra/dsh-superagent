@@ -4,6 +4,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment } from '../src/core/index.ts'
+import { TRANSIENT_BACKOFF_MS, TRANSIENT_JITTER } from '../src/executor/dsh/constants.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host | undefined
@@ -27,7 +28,7 @@ const retries = (worker: string) => deliveries(worker).filter(call => call.text.
 const report = (ticketId: string) => latestAssignment(h!.runtime.store.tickets.get(ticketId)!)?.report as { state?: string; summary?: string; code?: string } | undefined
 
 describe('worker retry: 429 respects provider Retry-After (aligned with review)', () => {
-  it('waits the delay the provider named instead of the fixed local backoff', async () => {
+  it('waits the delay the provider named instead of the longer local backoff', async () => {
     h = await startRuntime()
     const one = await accepted()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -62,21 +63,22 @@ describe('worker retry: 429 respects provider Retry-After (aligned with review)'
     failTurn(one.worker, error)
     await vi.waitFor(() => expect(h!.controller.agents.selectForNextRequest)
       .toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ provider: 'fallback', model: 'two' })))
-    // Switched to next model and resumed at once (no fixed backoff, no "asked to wait" failure).
+    // Switched to next model and resumed at once (no local backoff, no "asked to wait" failure).
     await vi.waitFor(() => expect(retries(one.worker)).toHaveLength(1))
     expect(report(one.ticket.id)?.state).not.toBe('failed')
   })
 
-  it('keeps the fixed exponential backoff for a transient error with no Retry-After', async () => {
+  it('jitters the exponential backoff inside a bounded window for a transient error with no Retry-After', async () => {
     h = await startRuntime()
     const one = await accepted()
+    const floor = Math.ceil(TRANSIENT_BACKOFF_MS * (1 - TRANSIENT_JITTER))
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       failTurn(one.worker, Object.assign(new Error('Service Unavailable'), { status: 503 }))
-      // Before the first 15s backoff expires, no retry is sent.
-      await vi.advanceTimersByTimeAsync(14_999)
+      // The first retry waits inside [floor, cap]: nothing one millisecond before the floor, one retry by the cap.
+      await vi.advanceTimersByTimeAsync(floor - 1)
       expect(retries(one.worker)).toEqual([])
-      await vi.advanceTimersByTimeAsync(2)
+      await vi.advanceTimersByTimeAsync(TRANSIENT_BACKOFF_MS - (floor - 1))
       expect(retries(one.worker)).toHaveLength(1)
     } finally { vi.useRealTimers() }
   })

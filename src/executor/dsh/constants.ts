@@ -9,6 +9,13 @@ export const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
 export const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
 
+/**
+ * The share of the exponential window a transient retry may give up: the retry wait is drawn uniformly from
+ * [1 - ratio, 1] × the window, so workers and reviews that failed together spread out instead of retrying at
+ * the same instant (bounded full jitter; see `transientBackoffMs` in ./model.ts).
+ */
+export const TRANSIENT_JITTER = 0.5
+
 /** A provider-requested wait longer than this is not worth a review turn's retry budget: the turn stops instead of sleeping through it. */
 export const RETRY_AFTER_CAP_MS = 60_000
 

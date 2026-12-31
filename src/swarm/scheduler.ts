@@ -75,6 +75,15 @@ export function occupiesWriteDomain(task: Pick<TaskView, 'state'>): boolean {
   return task.state === 'doing' || task.state === 'need'
 }
 
+/**
+ * Whether every seat runs in an isolated worktree and there is at least one seat.
+ * Same predicate used by scheduler config, executor dispatch, tool-side precheck, and telemetry:
+ * when true, write-domain overlap is not an actual runtime conflict (each seat has its own worktree).
+ */
+export function isolatedWorktreeSeats(seats: readonly { workspace: { kind: string } }[]): boolean {
+  return seats.length > 0 && seats.every(seat => seat.workspace.kind === 'worktree')
+}
+
 /** 席位当前持有（已推送、未答复）的任务。 */
 export interface HeldTask {
   taskId: string

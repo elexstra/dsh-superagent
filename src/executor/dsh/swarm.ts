@@ -12,7 +12,7 @@ import type { BoardState, SeatEvent, SeatView, TaskEvent, TaskView } from '../..
 import { settled } from '../../swarm/board.ts'
 import type { ApprovalPacket } from '../../swarm/approval.ts'
 import type { SchedulerAction, SchedulerState } from '../../swarm/scheduler.ts'
-import { cardsOfSeat, DEFAULT_SCHEDULER_CONFIG, reanchorScheduler, stepScheduler } from '../../swarm/scheduler.ts'
+import { cardsOfSeat, DEFAULT_SCHEDULER_CONFIG, isolatedWorktreeSeats, reanchorScheduler, stepScheduler } from '../../swarm/scheduler.ts'
 import { QUEUE_IDLE_REDRIVE_MS, SWARM_TICK_MS } from './constants.ts'
 import { ExecutorCore, now } from './core.ts'
 import { deliveryMode, reviewSessionId, workerSessionId } from './ids.ts'
@@ -124,8 +124,10 @@ export abstract class ExecutorSwarm extends ExecutorCore {
     const state = this.host.swarm.state(ticketId)
     // 活会话集合一处读：停滞判定与席位对账都用它，不各自去问一遍。
     const live = this.host.sessions.liveSessions(board.state.seatOrder)
+    // 隔离 worktree 时同一路径不构成实际冲突：按席位工作区判一次 config，子目录/共享工作区仍保持互斥。
+    const isolated = isolatedWorktreeSeats(board.state.seatOrder.map(seatId => board.state.seats[seatId]!))
     const { state: next, actions } = stepScheduler(state, { now, board: board.state, activity: this.swarmLiveActivity(board.state, now, live),
-      liveSeats: live, pendingClose: ticket.pendingClose !== undefined, authorizedAt: ticket.authorizedAt })
+      liveSeats: live, pendingClose: ticket.pendingClose !== undefined, authorizedAt: ticket.authorizedAt }, { ...DEFAULT_SCHEDULER_CONFIG, isolatedWorktrees: isolated })
     // 每个 30 秒 tick 都保存一次会把同一份状态反复写库；只有真变了才落盘，重试窗口由下一次 tick 再判。
     if (JSON.stringify(next) !== JSON.stringify(state)) this.host.swarm.save(ticketId, next)
     for (const action of actions) {

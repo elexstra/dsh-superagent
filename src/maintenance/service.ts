@@ -32,7 +32,7 @@ import type { Store } from '../app/store.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { MainPresetMigration, MainSessionPreset } from '../app/sessions.ts'
 import type { PrefixMeasure, PrefixRole } from '../app/tax.ts'
-import { KV, record, type MaintenanceRsiCycle, type MaintenanceSchedule } from '../kv.ts'
+import { KV, record, type MaintenanceRoundStages, type MaintenanceRsiCycle, type MaintenanceSchedule } from '../kv.ts'
 import { healthOf, inspect, reverify, PROBES, type FileAccess, type InspectorDeps, type Probe } from './inspector.ts'
 import { liveModuleLines, refreshArchitecture, type ArchSources } from './architecture.ts'
 import { RepairBridge, type RepairOutcome } from './repair-bridge.ts'
@@ -40,7 +40,7 @@ import { Rsi, archivedSheet, riskOfPath, type RsiReviewRequest } from './rsi.ts'
 import { higherRisk, INTAKE_SPOOL_DIR, INTAKE_SPOOL_MAX_BYTES, INTAKE_SPOOL_POLL_MS, INTAKE_SPOOL_RECEIPT_TTL_MS,
   ProposalSubmissionSchema, proposalSubmissionResponse, proposalTrigger,
   type ProposalSubmission, type ProposalSubmissionResult } from './proposal.ts'
-import { recordMetrics, windowMetrics, type MaintenanceEvent } from './telemetry.ts'
+import { recordMetrics, recordRoundPerf, windowMetrics, type MaintenanceEvent, type PerfSources } from './telemetry.ts'
 import { yieldTo } from './scheduling.ts'
 import { share, SEVERITY_RANK } from './summary.ts'
 import { FOLLOWUP_BACKLOG, HOLD_HOTSPOT, REVIEW_RETURN_RATE, REWORK_RATE, RSI_BATCH_SHEETS, RSI_MERGE_INTERVAL_MS, RSI_MIN_SAMPLES,
@@ -88,6 +88,18 @@ export interface MaintenanceHost {
   readonly views: () => ViewHost
   readonly profileDir?: string
   readonly sharedDir?: string
+  /** Extra component roots for the architecture scan (neutral config `archComponentRoots`). */
+  readonly archComponentRoots?: readonly string[]
+  /** Component name or path exclusion patterns for the architecture scan (`archExcludePatterns`). */
+  readonly archExcludePatterns?: readonly string[]
+  /** Optional neutral component catalog file for the architecture scan (`archCatalogPath`). */
+  readonly archCatalogPath?: string
+  /** Optional archived-bundle directory for the unused-bundle inventory (`archBundleArchiveDir`). */
+  readonly archBundleArchiveDir?: string
+  /** Where the RSI bottleneck targets file is exported; empty means the default under the state directory. */
+  readonly rsiTargetsExportPath?: string
+  /** Runtime performance readings for the telemetry row; absent measures process memory and the Store's own DB size. */
+  readonly perf?: () => Partial<PerfSources>
   readonly tax?: () => Record<PrefixRole, PrefixMeasure>
   /** Inspection period in milliseconds; defaults to `MAINTENANCE_INTERVAL_MS`. */
   readonly intervalMs?: number
@@ -137,6 +149,15 @@ const SUGGESTED_PATH: Record<string, string> = { config: 'profile 的 cordis.yml
   session: 'src/core/tickets.ts 与 src/executor/dsh.ts 的会话续接', channel: 'src/app/outbox.ts 与来源适配',
   budget: 'src/limits.ts 与提示词分段', flow: 'src/core/tickets.ts 的尾巴聚合与准入' }
 const message = (error: unknown): string => error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+
+/** Bytes of the Store's SQLite database plus its WAL file under `stateDir`; undefined when neither file exists yet. */
+function stateDbBytes(stateDir: string): number | undefined {
+  let total = 0, found = false
+  for (const name of ['orchestrator.sqlite', 'orchestrator.sqlite-wal']) {
+    try { total += statSync(join(stateDir, name)).size; found = true } catch { /* A missing WAL is the normal case before the first write. */ }
+  }
+  return found ? total : undefined
+}
 
 /**
  * The flow-stall section of a sheet: how many open tickets and holds the round scanned, how many stall findings it
@@ -467,14 +488,20 @@ export class Maintenance {
 
   /**
    * The file half of the architecture scan's sources: the deployment's own source and installed plugins when the host
-   * knows their directories, the file seam, and the round's clock. Absent when the host has nothing to read - the arch
-   * metrics then stay out of the row instead of reading 0. The live recheck's re-scan uses only this half.
+   * knows their directories, the neutral multi-component configuration (extra roots, exclusions, catalog, archive
+   * directory), the file seam, and the round's clock. Absent when the host has nothing to read - the arch metrics then
+   * stay out of the row instead of reading 0. The live recheck's re-scan uses only this half.
    */
   private archScanSources(): ArchSources | undefined {
-    const { sharedDir, profileDir, files } = this.host
-    if (!sharedDir && !profileDir && !files) return undefined
+    const { sharedDir, profileDir, files, archComponentRoots, archExcludePatterns, archCatalogPath, archBundleArchiveDir } = this.host
+    const roots = archComponentRoots ?? []
+    if (!sharedDir && !profileDir && !files && !roots.length) return undefined
     return { ...files ? { files } : {}, ...sharedDir ? { sourceDir: join(sharedDir, 'src') } : {},
-      ...profileDir ? { pluginDir: profileDir } : {}, now: this.now() }
+      ...profileDir ? { pluginDir: profileDir } : {},
+      ...roots.length ? { componentRoots: roots } : {},
+      ...archExcludePatterns?.length ? { excludePatterns: archExcludePatterns } : {},
+      ...archCatalogPath ? { catalogPath: archCatalogPath } : {},
+      ...archBundleArchiveDir ? { bundleArchiveDir: archBundleArchiveDir } : {}, now: this.now() }
   }
 
   /**
@@ -488,30 +515,50 @@ export class Maintenance {
     return { ...sources, threads: this.host.store.threads.list(), ...roundMs === undefined ? {} : { roundMs } }
   }
 
-  /** Where a stored module path may live when it is relative: the roots the scan reads, then the process directory. */
+  /**
+   * The round's performance readings for the telemetry row: the process memory sampled here, the Store's own database
+   * size (main file plus WAL, derived from the host's state directory), and anything the host injects. `reloadMs` is
+   * not sampled here: it is the KV record the Runtime writes when it reaches ready.
+   */
+  private perfSources(): PerfSources {
+    const injected = this.host.perf?.() ?? {}
+    const memory = process.memoryUsage()
+    const bytes = stateDbBytes(this.host.machine.stateDir)
+    return { rssMb: memory.rss / (1024 * 1024), heapUsedMb: memory.heapUsed / (1024 * 1024),
+      ...bytes === undefined ? {} : { dbSizeMb: bytes / (1024 * 1024) }, ...injected }
+  }
+
+  /** Where a stored module path may live when it is relative: the configured component roots, the scan roots, then the process directory. */
   private archRoots(): string[] {
-    const { sharedDir, profileDir } = this.host
-    return [...sharedDir ? [sharedDir] : [], ...profileDir ? [profileDir] : [], process.cwd()]
+    const { sharedDir, profileDir, archComponentRoots } = this.host
+    return [...archComponentRoots ?? [], ...sharedDir ? [sharedDir] : [], ...profileDir ? [profileDir] : [], process.cwd()]
   }
 
   private async run(options: { autoRepair?: boolean; trigger: 'scheduled' | 'manual'; fast?: boolean; reasons?: readonly string[] }): Promise<MaintenanceInspectionView & { at: string }> {
     const started = this.now()
     const fast = options.fast === true
     const errors: string[] = []
+    // The stage timings of a slow round (`perf.*` attribution): measured here and stored with the round's sample.
+    const stages: MaintenanceRoundStages = {}
     // One ticket table for the whole round: the roll-up, every probe and the bridge judge the same moment instead of
     // re-reading and re-parsing the table once each.
     const tickets = this.host.store.tickets.list()
     // A fast round writes no metric row: it is not a cadence tick, and the day's roll-up belongs to the slow round.
     if (!fast) {
       const events = this.host.events
-      const arch = this.archSources()
+      const base = this.archSources()
+      // The architecture scan times itself inside the telemetry pass: that reading is this round's archScan stage.
+      const arch = base === undefined ? undefined : { ...base, onScanMs: (ms: number) => { stages.archScanMs = ms } }
+      const metricsStarted = performance.now()
       try { await recordMetrics(this.host.store, started, { ...this.host.tax ? { tax: this.host.tax } : {}, tickets,
-        ...arch ? { arch } : {}, ...events ? { events: await events() } : {} }) }
+        ...arch ? { arch } : {}, ...events ? { events: await events() } : {}, perf: this.perfSources() }) }
       catch (error) { errors.push(`遥测失败：${message(error)}`) }
+      stages.metricsMs = performance.now() - metricsStarted
       await yieldTo()
     }
     let findings: MaintenanceProbeFinding[] = []
     let healed: ReadonlySet<string> = new Set()
+    const probesStarted = performance.now()
     try {
       const mainPreset = await this.readMainPreset()
       const deps = this.probeDeps(tickets, started, mainPreset, fast)
@@ -521,6 +568,8 @@ export class Maintenance {
       findings = verified.findings
       healed = new Set(verified.healed)
     } catch (error) { errors.push(`探针失败：${message(error)}`) }
+    // The probe stage covers the preset read, the probes and the pre-request re-verification.
+    if (!fast) stages.inspectProbesMs = performance.now() - probesStarted
     // The inspector isolates a throwing probe into a degraded finding; the sheet keeps it in its errors as well.
     for (const item of findings) if (item.fingerprint.startsWith('probe-error:')) errors.push(`探针 ${item.probeId}：${item.evidence}`)
     await yieldTo()
@@ -565,7 +614,11 @@ export class Maintenance {
     this.host.store.maintenance.inspections.add(record)
     this.advanceAnchor(started.getTime())
     // The RSI cycle runs after the sheet is on disk, so an inspection failure never stops it.
+    const rsiStarted = performance.now()
     try { await this.rsi.cycle() } catch (error) { this.host.report?.(error) }
+    stages.rsiCycleMs = performance.now() - rsiStarted
+    // The round's duration and stage timings become today's rolling distribution (`perf.roundP50Ms` / P90 / samples).
+    recordRoundPerf(this.host.store, finished, { durationMs, stages })
     return record
   }
 

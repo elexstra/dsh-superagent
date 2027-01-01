@@ -148,6 +148,8 @@ export class Runtime extends Service implements SourceHost {
   readonly maintenance: Maintenance
   /** Counts repeated process errors by class and hands one to the main Session; see its class comment for the rules. */
   private readonly processErrors: ProcessErrors
+  /** When this instance began constructing: the reload reading runs to the moment it reaches ready (see `KV.maintenance.reload`). */
+  private readonly bootStarted = performance.now()
   readonly ready: Promise<void>
   /** The read-only status file a seat reads after a reload (see `RuntimeStatus`); writes on every health change and heartbeat. */
   private readonly status: RuntimeStatus
@@ -493,6 +495,12 @@ export class Runtime extends Service implements SourceHost {
         // The deployment's own source is the shared checkout: the profile mounts it as an `@local` junction, so
         // packageRoot() is that source root - the arch scan reads it and a stored relative module path resolves on it.
         sharedDir: packageRoot(),
+        // 中性多组件配置：由部署配置注入，组件根 / 排除匹配 / 分类目录 / 闲置包盘点目录不在代码里写死。
+        archComponentRoots: machine.archComponentRoots,
+        archExcludePatterns: machine.archExcludePatterns,
+        archCatalogPath: machine.archCatalogPath,
+        archBundleArchiveDir: machine.archBundleArchiveDir,
+        rsiTargetsExportPath: machine.rsiTargetsExportPath,
         // The machine's file access for the probes. `list` is left out on purpose: the same object also reaches the
         // architecture scan (service.ts archScanSources), whose own listing is source-aware - it skips node_modules
         // and follows @local junctions - while the inspector's generic listing walks everything under a root.
@@ -700,6 +708,8 @@ export class Runtime extends Service implements SourceHost {
     this.maintenance.onStart()
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+    // 插件从构造到 ready 的耗时（启动/热重载观测）：写进 KV，维护面按当天读成 perf.reloadMs。
+    try { this.store.set(KV.maintenance.reload, { at: new Date().toISOString(), ms: Math.round(performance.now() - this.bootStarted) }) } catch { /* 观测不影响运行 */ }
   }
   /** Retries a failed setup on its own, backing off: a manual reload or settings save is no longer the only way out (see `passes` skipping work while unconfigured). */
   private scheduleSetupRetry(): void {

@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { KV } from '../src/kv.ts'
+import { KV, type MaintenancePerf } from '../src/kv.ts'
 import { Store } from '../src/app/store.ts'
 import type { ViewHost } from '../src/app/views/records.ts'
 import { dimensionViews, type MaintenanceMetricDay, type MaintenanceOptimizationPath } from '../src/app/views/maintenance.ts'
@@ -565,6 +565,33 @@ describe('arch wiring through the maintenance service', () => {
     await new Maintenance(hostOf()).inspect({ autoRepair: false })
     const metrics = store.maintenance.metrics.list()[0]!.metrics
     expect(Object.keys(metrics).filter(key => key.startsWith('arch.'))).toEqual([])
+  })
+
+  it('scans the configured component roots through the service and records the round sample with stage timings', async () => {
+    const disk = virtualDisk({
+      'extra/one/package.json': json({ name: 'extra-one', main: './index.ts' }),
+      'extra/one/index.ts': 'export const extra = 1',
+    })
+    let tick = 0
+    const clock = (): Date => new Date(Date.parse(NOW) + (++tick) * 1000)
+    const maintenance = new Maintenance(hostOf({ files: disk, archComponentRoots: ['extra/one'], now: clock }))
+    await maintenance.inspect({ autoRepair: false })
+    const snapshot = store.get<{ components?: { name: string; repoClass: string }[] }>(KV.maintenance.architecture)!
+    expect(snapshot.components).toEqual([expect.objectContaining({ name: 'extra-one', repoClass: 'local_bundle' })])
+    const perf = store.get<MaintenancePerf>(KV.maintenance.perf)!
+    expect(perf.date).toBe('2026-12-23')
+    expect(perf.rounds.length).toBe(1)
+    expect(perf.stages).toMatchObject({ inspectProbesMs: expect.any(Number), archScanMs: expect.any(Number),
+      metricsMs: expect.any(Number), rsiCycleMs: expect.any(Number) })
+    expect(['inspectProbesMs', 'archScanMs', 'metricsMs', 'rsiCycleMs']).toContain(perf.slowestStage)
+    // The next round's day row reads the stored sample and reports the process / Store occupancy.
+    await maintenance.inspect({ autoRepair: false })
+    const metrics = store.maintenance.metrics.list().at(-1)!.metrics
+    expect(metrics['perf.roundSamples']).toBe(1)
+    expect(metrics['perf.roundP50Ms']).toBeGreaterThan(0)
+    expect(metrics['perf.rssMb']).toBeGreaterThan(0)
+    expect(metrics['perf.heapUsedMb']).toBeGreaterThan(0)
+    expect(metrics['perf.dbSizeMb']).toBeGreaterThan(0)
   })
 
   it('re-scans a suspect snapshot through the service and re-points the arch path', async () => {

@@ -3,9 +3,15 @@
  * and the freshness pass over pending assessments, extracted from `engine.ts` as a composition delegate of `Rsi`.
  */
 import type { ContractEnvelope, ContractMatter } from '../../core/index.ts'
-import type { MaintenanceBatchPath, MaintenanceDroppedPath, MaintenanceRsiBatchView } from '../../app/views/maintenance.ts'
-import { mergeBatchPaths, riskOfPath } from './paths.ts'
-import type { RsiCandidate, RsiHost, RsiRecord, StillLiveVerdict } from './types.ts'
+import { KV, type ArchitectureSnapshot } from '../../kv.ts'
+import type { MaintenanceBatchPath, MaintenanceDroppedPath, MaintenanceProposalView, MaintenanceRsiBatchView } from '../../app/views/maintenance.ts'
+import { weekStamp } from '../architecture.ts'
+import { DAY_MS } from '../summary.ts'
+import { archKindOf, mergeBatchPaths, riskOfPath, weekOfArch } from './paths.ts'
+import { isVerdictStatus, type RollbackSettlement, type RsiCandidate, type RsiHost, type RsiRecord, type StillLiveVerdict } from './types.ts'
+
+/** A draft never dispatched is closed after this long: a real problem is proposed again with a fresh baseline. */
+const DRAFT_EXPIRY_MS = 14 * DAY_MS
 
 /** What the reconcile projections read from and ask of their `Rsi` owner. */
 export interface RsiReconcileHost {
@@ -14,6 +20,11 @@ export interface RsiReconcileHost {
   records(): RsiRecord[]
   withdrawnBatch(batch: MaintenanceRsiBatchView, withdrawn: NonNullable<RsiRecord['withdrawn']>): MaintenanceRsiBatchView | undefined
   isStillLive(candidate: RsiCandidate, now?: Date): StillLiveVerdict
+  sameSnapshot(record: { fingerprint: string; snapshotAt?: string }, fingerprint: string, snapshotAt?: string): boolean | undefined
+  dismiss(proposalId: string, settledReason?: string): MaintenanceProposalView | undefined
+  closeSettled(record: RsiRecord, settledReason: string): RsiRecord
+  settleRollback(record: RsiRecord, settlement: RollbackSettlement): RsiRecord
+  bindTicket(proposalId: string, ticketId: string): MaintenanceProposalView | undefined
   inject(assessment: MaintenanceRsiBatchView, paths: readonly MaintenanceBatchPath[], anchor: string, proposalId: string): string | undefined
   report(matter: ContractMatter): { contract: ContractEnvelope; created: boolean }
   reviewText(assessment: MaintenanceRsiBatchView): string
@@ -89,20 +100,138 @@ export class RsiReconcile {
   }
 
   /**
+   * Idempotent rollback self-heal, run on every reconcile: a `rollback:*` proposal still in flight follows the
+   * `rsi-rollback:<parentId>` contract and the ticket it opened.
+   * - An answered contract whose verdict is `reject` or `close` settles the proposal as `dismissed` with
+   *   `contract_rejected` (the normal dismissal also withdraws the parent's conclusion);
+   * - An answered contract that opened a ticket binds that ticket to the proposal when it is not bound yet - a
+   *   bookkeeping write, never a second relay;
+   * - A bound ticket that already ended settles the proposal: `completed` closes the revert as landed
+   *   (`verified_gain` + `rollback_completed`), any other outcome closes the case as `dismissed` with
+   *   `ticket_<outcome>` and no cool-down; either way the parent's regression conclusion is withdrawn.
+   */
+  reconcileRollbacks(): string[] {
+    const settled: string[] = []
+    for (const record of this.deps.records()) {
+      if (record.status !== 'sent' && record.status !== 'accepted') continue
+      if (!record.rollbackOf && !record.fingerprint.startsWith('rollback:')) continue
+      const parentId = record.rollbackOf ?? record.proposalId.slice('rollback:'.length)
+      const contract = this.deps.rsi.store.contracts.byDedupe(`rsi-rollback:${parentId}`)
+      let ticketId = record.ticketId
+      if (contract?.status === 'answered') {
+        const verdict = contract.resolution?.verdict
+        if (verdict === 'reject' || verdict === 'close') {
+          this.deps.dismiss(record.proposalId, 'contract_rejected')
+          settled.push(record.proposalId)
+          continue
+        }
+        const opened = contract.resolution?.resultTicketId
+        if (opened && !ticketId) {
+          this.deps.bindTicket(record.proposalId, opened)
+          ticketId = opened
+          settled.push(record.proposalId)
+        }
+      }
+      if (!ticketId) continue
+      const ended = this.deps.rsi.store.tickets.get(ticketId)?.ended
+      if (!ended) continue
+      this.deps.settleRollback(record, ended.outcome === 'completed'
+        ? { kind: 'completed', endedAt: ended.at } : { kind: 'dismissed', reason: `ticket_${ended.outcome}` })
+      settled.push(record.proposalId)
+    }
+    return settled
+  }
+
+  /**
+   * Closes proposals whose linked ticket ended without completing (`dropped`, `stopped`, `revoked`, ...): no change
+   * landed, so the case closes as `dismissed` with `ticket_<outcome>` and no 14-day cool-down - a real recurrence
+   * must still be proposed. Rollback proposals are settled by `reconcileRollbacks` with the same reason plus the
+   * parent withdrawal, so they are skipped here. A completed ticket is not closed here: its landing opens the
+   * observation window `verify` reads.
+   */
+  reconcileClosedTickets(): string[] {
+    const closed: string[] = []
+    for (const record of this.deps.records()) {
+      if (record.status !== 'sent' && record.status !== 'accepted') continue
+      if (record.rollbackOf || record.fingerprint.startsWith('rollback:')) continue
+      if (!record.ticketId) continue
+      const ended = this.deps.rsi.store.tickets.get(record.ticketId)?.ended
+      if (!ended || ended.outcome === 'completed') continue
+      this.deps.closeSettled(record, `ticket_${ended.outcome}`)
+      closed.push(record.proposalId)
+    }
+    return closed
+  }
+
+  /**
+   * Settles zombie drafts by one fixed priority, without any cool-down (a real recurrence must still be proposed):
+   * 1. not live any more (`obsolete` from the shared live gate, including ended-ticket instance fingerprints), or a
+   *    weekly arch draft whose week is past and whose snapshot no longer matches -> `stale_draft`;
+   * 2. covered by an `rsi:assessment:*` proposal whose `pathFingerprints` names this draft fingerprint (active,
+   *    settled, bound to a ticket, or created later; same snapshot judged by `sameSnapshot`) ->
+   *    `superseded_by_assessment`;
+   * 3. never dispatched and older than 14 days -> `draft_expired`.
+   * A draft still live, uncovered and young stays as it is. Returns the settled proposal ids.
+   */
+  reconcileDrafts(): string[] {
+    const now = this.deps.now()
+    const currentWeek = weekStamp(now)
+    const snapshotAt = this.deps.rsi.store.get<ArchitectureSnapshot>(KV.maintenance.architecture)?.at
+    const assessments = this.deps.records().filter(record => record.fingerprint.startsWith('rsi:assessment:'))
+    const settled: string[] = []
+    for (const record of this.deps.records()) {
+      if (record.status !== 'draft') continue
+      const reason = this.draftSettleReason(record, { now, currentWeek, snapshotAt, assessments })
+      if (!reason) continue
+      this.deps.closeSettled(record, reason)
+      settled.push(record.proposalId)
+    }
+    return settled
+  }
+
+  /** The fixed-priority reason one draft is settled by, or undefined when it is still live, uncovered and young. */
+  protected draftSettleReason(record: RsiRecord, context: { now: Date; currentWeek: string; snapshotAt?: string;
+    assessments: readonly RsiRecord[] }): 'stale_draft' | 'superseded_by_assessment' | 'draft_expired' | undefined {
+    const verdict = this.deps.isStillLive({ fingerprint: record.fingerprint, suggestedPath: record.target,
+      symptom: record.hypothesis, ...record.snapshotAt ? { snapshotAt: record.snapshotAt } : {} }, context.now)
+    if (verdict.state === 'obsolete') return 'stale_draft'
+    const week = weekOfArch(record.fingerprint)
+    if (week !== undefined && week !== context.currentWeek) {
+      const candidate = `arch:optimize:${context.currentWeek}:${archKindOf(record.fingerprint) ?? ''}`
+      if (this.deps.sameSnapshot(record, candidate, context.snapshotAt) !== true) return 'stale_draft'
+    }
+    if (context.assessments.some(assessment => this.assessmentCovers(assessment, record))) return 'superseded_by_assessment'
+    if (!record.sentAt && Date.parse(record.createdAt) <= context.now.getTime() - DRAFT_EXPIRY_MS) return 'draft_expired'
+    return undefined
+  }
+
+  /** Whether one assessment proposal covers a draft: it owns the draft's fingerprint and is still the later word. */
+  protected assessmentCovers(assessment: RsiRecord, draft: RsiRecord): boolean {
+    if (assessment.proposalId === draft.proposalId) return false
+    if (assessment.pathFingerprints?.includes(draft.fingerprint) !== true) return false
+    const active = assessment.status === 'sent' || assessment.status === 'accepted' || isVerdictStatus(assessment.status)
+    const later = Date.parse(assessment.createdAt) >= Date.parse(draft.createdAt)
+    if (!active && assessment.ticketId === undefined && !later) return false
+    return this.deps.sameSnapshot(assessment, draft.fingerprint, draft.snapshotAt) !== false
+  }
+
+  /**
    * The one projection between an assessment and its linked proposal, so one case never keeps two opposite
    * conclusions. The rule, in priority order:
    *
    * 1. A person's terminal verdict on the batch (`rejected`, `dismissed`) is final: no automatic verdict overwrites
-   *    it. If the linked proposal still carries an automatic verdict (`verified_gain` / `verified_regress`), that
-   *    verdict moves into the proposal's `overruled` field and its status becomes `dismissed` - the case is closed,
-   *    while `postMetrics`, `verifiedAt`, `windowEnd` and the rest of the reading stay on the row.
+   *    it. If the linked proposal still carries an automatic verdict (`verified_gain`, `verified_regress`,
+   *    `verified_flat`, `verified_inconclusive`), that verdict moves into the proposal's `overruled` field and its
+   *    status becomes `dismissed` - the case is closed, while `postMetrics`, `verifiedAt`, `windowEnd` and the rest
+   *    of the reading stay on the row.
    * 2. A withdrawal of a regression (`proposal.withdrawn`) projects onto a `verified_regress` or `dispatched`
    *    assessment as `withdrawn` (its own fields carry the time, the rollback and the reason); evidence fields stay.
    * 3. A dismissed proposal closes the assessment when it carries no final verdict of its own: `dispatched`,
    *    `verified_regress`, and `pending_main_review` / `approved` (a legacy re-route can leave a row pending after
    *    its proposal was closed). A `verified_gain` is never rewritten - a measured improvement is not undone by
    *    closing the case - and a batch already `dismissed` is skipped, so `dismissedAt` keeps the first time.
-   * 4. A measured verdict (`verified_gain` / `verified_regress`) mirrors onto a `dispatched` assessment.
+   * 4. A terminal verdict (`verified_*`) mirrors onto a `dispatched` or `approved` assessment still in flight, with
+   *    its posterior metrics, ticket and the proposal's own `verifiedAt` (the assessment's clock as fallback).
    *
    * Everything else is left as it is (a quiet `no_action`, an automatically expired `obsolete`). Every evidence
    * field already on a row (`postMetrics`, `verifiedAt`, `ticketId`, `windowEnd`, `review`, paths) is kept; only the
@@ -129,20 +258,20 @@ export class RsiReconcile {
           ...proposal.ticketId ? { ticketId: proposal.ticketId } : {}, dismissedAt: record.dismissedAt ?? this.deps.now().toISOString() })
         continue
       }
-      // 4. A measured verdict mirrors onto an assessment still in flight.
-      if (record.status === 'dispatched') {
-        const status = proposal.status === 'verified_gain' ? 'verified_gain' as const
-          : proposal.status === 'verified_regress' ? 'verified_regress' as const : undefined
-        if (!status) continue
-        this.deps.rsi.store.maintenance.rsiBatches.save({ ...record, status, ...proposal.postMetrics ? { postMetrics: proposal.postMetrics } : {},
-          ...proposal.ticketId ? { ticketId: proposal.ticketId } : {}, verifiedAt: this.deps.now().toISOString() })
+      // 4. A terminal verdict mirrors onto an assessment still in flight.
+      const verdict = isVerdictStatus(proposal.status) ? proposal.status : undefined
+      if (verdict && (record.status === 'dispatched' || record.status === 'approved')) {
+        this.deps.rsi.store.maintenance.rsiBatches.save({ ...record, status: verdict,
+          ...proposal.postMetrics ? { postMetrics: proposal.postMetrics } : {},
+          ...proposal.ticketId ? { ticketId: proposal.ticketId } : {},
+          verifiedAt: proposal.verifiedAt ?? this.deps.now().toISOString() })
         continue
       }
       // 1. A person's terminal verdict stays; the proposal's automatic one is archived, not kept as a status.
       if (record.status !== 'rejected' && record.status !== 'dismissed') continue
-      if (proposal.status !== 'verified_gain' && proposal.status !== 'verified_regress') continue
+      if (!verdict) continue
       this.deps.rsi.store.maintenance.proposals.save({ ...proposal, status: 'dismissed',
-        overruled: { status: proposal.status, by: record.status, batchId: record.batchId,
+        overruled: { status: verdict, by: record.status, batchId: record.batchId,
           at: record.review?.at ?? record.dismissedAt ?? this.deps.now().toISOString() } })
     }
   }
@@ -212,7 +341,7 @@ export class RsiReconcile {
       if (record.status !== 'dispatched' || record.legacyAt || record.injectedTriggerId || record.ticketId) continue
       try {
         const proposal = record.proposalId ? this.deps.rsi.store.maintenance.proposals.get<RsiRecord>(record.proposalId) : undefined
-        if (proposal && (proposal.status === 'verified_gain' || proposal.status === 'verified_regress' || proposal.status === 'dismissed')) {
+        if (proposal && (isVerdictStatus(proposal.status) || proposal.status === 'dismissed')) {
           this.deps.rsi.store.maintenance.rsiBatches.save({ ...record, legacyAt: at, legacyOutcome: 'settled' })
           continue
         }

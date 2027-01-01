@@ -16,6 +16,7 @@ import { Store, SCHEMA_VERSION } from '../src/app/store.ts'
 import { REVIEW_TOOLS } from '../src/app/sessions.ts'
 import { mainTools, type MainToolsHost } from '../src/app/tools/main.ts'
 import type { MaintenanceRsiBatchView } from '../src/app/views/maintenance.ts'
+import type { RsiRecord } from '../src/maintenance/rsi.ts'
 import { contractId, internalChannel, key, ticketStage, type ChannelRef, type ContractEnvelope, type Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
@@ -400,6 +401,60 @@ it.each([
   expect(h.runtime.store.maintenance.rsiBatches.get(batchId)).toMatchObject({ status,
     review: { verdict: reviewVerdict, anchor: `contract:${contract.id}` } })
   expect(h.runtime.store.contracts.get(contract.id)!.resolution).toMatchObject({ verdict, instruction: '证据过期' })
+})
+
+/** 一条回退提案、它的父回归结论与父评估单，以及对应的 `rsi-rollback:*` 契约。 */
+async function rollbackCase(h: Host): Promise<{ parentId: string; rollbackId: string; contract: ContractEnvelope }> {
+  const store = h.runtime.store
+  const parentId = 'p-regress'
+  const rollbackId = `rollback:${parentId}`
+  store.maintenance.proposals.save({ proposalId: parentId, fingerprint: 'fp-parent', target: 'prompts/work.md', hypothesis: 'h',
+    evidence: 'e', expectedDelta: 'd', risk: 'low', status: 'verified_regress', baselineMetrics: { 'tax.workerChars': 10_000 },
+    createdAt: '2026-12-20T00:00:00.000Z', verifiedAt: '2026-12-30T00:00:00.000Z' })
+  const rollback: RsiRecord = { proposalId: rollbackId, fingerprint: 'rollback:fp-parent', target: '回退 p-regress', hypothesis: 'h',
+    evidence: 'e', expectedDelta: 'd', risk: 'high', status: 'sent', rollbackOf: parentId,
+    baselineMetrics: { 'tax.workerChars': 12_000 }, createdAt: '2026-12-30T00:00:00.000Z' }
+  store.maintenance.proposals.save(rollback)
+  store.maintenance.rsiBatches.save({ batchId: 'rsi-parent', seq: 1, at: '2026-12-20T00:00:00.000Z', status: 'verified_regress',
+    sheetIds: [], paths: [], baselineMetrics: {}, expectedDelta: 'd', risk: 'medium', proposalId: parentId })
+  const contract = store.contracts.save(envelope(`rsi-rollback:${parentId}`, { kind: 'rsi_review', summary: '回退提案' })).contract
+  return { parentId, rollbackId, contract }
+}
+
+it('settles a rollback proposal when its rsi-rollback contract is rejected, withdrawing the parent conclusion', async () => {
+  const h = await frontHost('session-front')
+  await openSession(h, 'front-hall')
+  const store = h.runtime.store
+  const { parentId, rollbackId, contract } = await rollbackCase(h)
+  const result = await h.runTool('front-hall', 'dragon_decide',
+    { contract_id: contract.id, verdict: 'reject', instruction: '不回退' }) as Record<string, unknown>
+  expect(result).toMatchObject({ settled: 'reject', rollback_proposal_id: rollbackId, rollback_status: 'dismissed' })
+  expect(store.maintenance.proposals.get(rollbackId)).toMatchObject({ status: 'dismissed', settledReason: 'contract_rejected' })
+  expect(store.maintenance.proposals.get(parentId)).toMatchObject({ status: 'verified_regress', withdrawn: { rollbackId } })
+  expect(store.maintenance.rsiBatches.get('rsi-parent')).toMatchObject({ status: 'withdrawn' })
+  expect(store.contracts.get(contract.id)).toMatchObject({ status: 'answered', resolution: { verdict: 'reject' } })
+})
+
+it('binds a rollback ticket opened from an approved rsi-rollback contract and closes the rollback once it completed', async () => {
+  const h = await frontHost('session-front')
+  await openSession(h, 'front-hall')
+  const store = h.runtime.store
+  const { parentId, rollbackId, contract } = await rollbackCase(h)
+  const result = await h.runTool('front-hall', 'dragon_decide',
+    { contract_id: contract.id, verdict: 'approve', instruction: '开单落地回退' }) as Record<string, unknown>
+  const ticketId = String(result.ticket_id)
+  expect(store.contracts.get(contract.id)!.resolution).toMatchObject({ verdict: 'approve', resultTicketId: ticketId })
+  // 补绑不重发提案文本：状态与 sentAt 不变，只写入工单号。
+  const bound = store.maintenance.proposals.get<RsiRecord>(rollbackId)!
+  expect(bound).toMatchObject({ status: 'sent', ticketId })
+  expect(bound.sentAt).toBeUndefined()
+  // 回退工单完结：回退提案结案，父回归结论与评估单撤回。
+  store.tickets.save({ ...store.tickets.get(ticketId)!, ended: { at: '2026-12-31T00:00:00.000Z', by: 'orchestrator', outcome: 'completed' } })
+  h.runtime.maintenance.rsi.reconcile()
+  expect(store.maintenance.proposals.get(rollbackId)).toMatchObject({ status: 'verified_gain', settledReason: 'rollback_completed',
+    appliedAt: '2026-12-31T00:00:00.000Z', ticketId })
+  expect(store.maintenance.proposals.get(parentId)!.withdrawn).toMatchObject({ rollbackId })
+  expect(store.maintenance.rsiBatches.get('rsi-parent')).toMatchObject({ status: 'withdrawn' })
 })
 
 it('settles hold on the ledger without running work, and refuses a second decision', async () => {

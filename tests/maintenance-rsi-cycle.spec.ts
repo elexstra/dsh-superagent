@@ -21,7 +21,7 @@ import type { MaintenanceBatchPath, MaintenanceOptimizationPath, MaintenanceProp
   MaintenanceSheetView } from '../src/app/views/maintenance.ts'
 import type { ViewHost } from '../src/app/views/records.ts'
 import type { Ticket, Trigger } from '../src/core/index.ts'
-import { contractId } from '../src/core/index.ts'
+import { contractId, contractOf } from '../src/core/index.ts'
 
 const NOW = '2026-12-19T12:00:00.000Z'
 let directory: string
@@ -92,6 +92,8 @@ const seedRows = (from: string, to: string, metrics: (date: string) => Record<st
 }
 /** The stored record as the loop keeps it, beyond the contract view `rsi.list()` returns. */
 const storedOf = (id: string): RsiRecord => store.maintenance.proposals.get<RsiRecord>(id)!
+/** The stored bytes of one proposal row, for idempotency assertions: a second pass writes nothing. */
+const rawStored = (id: string): string => String(store.db.prepare('SELECT value FROM maintenance_proposal WHERE id = ?').get(id)?.value)
 
 describe('dynamic assessment triggers (卷宗 §4.1)', () => {
   /** The persisted cadence anchor: a test decides which layer it exercises instead of inheriting one. */
@@ -1249,7 +1251,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     expect(statusOf(rsi, 'p2')).toBe('verified_gain')
   })
 
-  it('skips a count metric whose baseline window has a missing day, so a half-collected baseline cannot read as a regression', async () => {
+  it('closes as inconclusive when the baseline window has a missing day, never reading the gap as a regression', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // Collection started on 12-03, which carries the metric: the missing days below are a gap, not a late start.
     seedRows('2026-12-03', '2026-12-03', () => ({ 'errors.total': 5 }))
@@ -1260,7 +1262,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-17T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(rsi.list().filter(item => item.fingerprint.startsWith('rollback:'))).toHaveLength(0)
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
     const stored = storedOf('p1')
@@ -1268,12 +1270,14 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     expect(stored.incomparable).toMatchObject({ metrics: ['errors.total'], baseline: { start: '2026-12-04', end: '2026-12-09', days: 6 },
       post: { start: '2026-12-11', end: '2026-12-16', days: 6 } })
     expect(stored.incomparable!.reason).toContain('2026-12-04')
-    // A second verify of the same window rewrites the same marker instead of stacking a new one.
+    // The settled record keeps the same marker; a second verify rewrites nothing.
+    const rows = { record: stored, raw: rawStored('p1') }
     await rsi.verify()
-    expect(storedOf('p1').incomparable).toEqual(stored.incomparable)
+    expect(storedOf('p1').incomparable).toEqual(rows.record.incomparable)
+    expect(rawStored('p1')).toBe(rows.raw)
   })
 
-  it('skips a count metric when the baseline window includes the collection start, because that day is only half collected', async () => {
+  it('closes as inconclusive when the baseline window includes the collection start, because that day is only half collected', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // The first day ever recorded is 12-04, inside the baseline window 12-04..12-09: its row looks full but is half a day.
     seedRows('2026-12-04', '2026-12-09', () => ({ 'errors.total': 10 }))
@@ -1284,13 +1288,13 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-17T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(rsi.list().filter(item => item.fingerprint.startsWith('rollback:'))).toHaveLength(0)
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
     expect(storedOf('p1').incomparable!.reason).toContain('采集起点 2026-12-04')
   })
 
-  it('skips a gauge with no reading in the baseline window instead of reading it as 0', async () => {
+  it('closes as inconclusive when a gauge has no reading in the baseline window instead of reading it as 0', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // A day row exists in the baseline window, but it carries no reading of this gauge: a level is unknown, not 0.
     seedRows('2026-12-09', '2026-12-09', () => ({ 'tickets.completed': 1 }))
@@ -1301,7 +1305,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-12T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
     expect(storedOf('p1').incomparable).toMatchObject({ metrics: ['tax.workerChars'] })
     expect(storedOf('p1').incomparable!.reason).toContain('无读数')
@@ -1330,7 +1334,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     expect(rollback.evidence).toContain('不可比、未参与判定：followup.pool：基线窗无读数')
   })
 
-  it('skips a count metric whose first recorded day is after the baseline window, instead of falling back to the proposal baseline', async () => {
+  it('closes as inconclusive when a count metric first appears after the baseline window, instead of falling back to the proposal baseline', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // Every baseline day (12-04..12-09) has a row, but tickets.completed first appears on 12-11: the deployment was
     // not collecting it during the baseline, so the proposal's stored 777 is not a baseline either.
@@ -1342,7 +1346,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-17T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(rsi.list().filter(item => item.fingerprint.startsWith('rollback:'))).toHaveLength(0)
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
     expect(storedOf('p1').incomparable!.reason).toContain('采集尚未覆盖基线')
@@ -1367,7 +1371,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
   })
 
-  it('marks a baseline partly removed by metric retention as incomparable instead of summing the missing days as 0', async () => {
+  it('closes as inconclusive when the baseline was partly removed by metric retention, instead of summing the missing days as 0', async () => {
     // Retention (`src/app/store.ts:359-363`) deletes metric days older than 90 days from the real clock on every save
     // and `list()` returns the survivors. Move that clock so the cutoff falls inside the baseline window, then seed
     // only what retention would keep: the store the loop reads is the retained one, not a mocked one.
@@ -1389,8 +1393,8 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     await rsi.verify()
     // The surviving baseline days sum to 30 and the post window to 600: read as one continuous baseline that is a
-    // regression, but the window is truncated, so the record keeps its status instead.
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    // regression, but the window is truncated, so the case closes as inconclusive instead.
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(rsi.list().filter(item => item.fingerprint.startsWith('rollback:'))).toHaveLength(0)
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
     expect(storedOf('p1').incomparable).toMatchObject({ metrics: ['errors.total'],
@@ -1398,7 +1402,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     expect(storedOf('p1').incomparable!.reason).toContain('2026-11-28')
   })
 
-  it('skips a count metric whose post window has a missing day, so a half-read post cannot pass as an improvement', async () => {
+  it('closes as inconclusive when the post window has a missing day, so a half-read post cannot pass as an improvement', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // The baseline (12-04..12-09) is fully collected at 10 errors a day; only 12-11 of the post window was
     // collected, at 1 error. Summing the uncollected days as 0 would call 60 → 1 an improvement.
@@ -1410,15 +1414,15 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-17T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(storedOf('p1').incomparable).toMatchObject({ metrics: ['errors.total'] })
     expect(storedOf('p1').incomparable!.reason).toContain('后验窗缺指标日行')
   })
 
-  it('skips a count metric whose post window has a missing day instead of opening a rollback from the undercount', async () => {
+  it('closes as inconclusive instead of opening a rollback from a post window with a missing day', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // Higher-is-better: the baseline is 60 completions, the post window only has one collected day (1). The
-    // missing days read as 0 turn that into a regression with an alert and a rollback proposal.
+    // missing days read as 0 would turn that into a regression with an alert and a rollback proposal.
     seedRows('2026-12-03', '2026-12-09', () => ({ 'tickets.completed': 10 }))
     store.maintenance.metrics.save({ date: '2026-12-11', metrics: { 'tickets.completed': 1 } })
     landed('land-1', '2026-12-10T00:00:00.000Z')
@@ -1427,13 +1431,13 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-17T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(rsi.list().filter(item => item.fingerprint.startsWith('rollback:'))).toHaveLength(0)
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
     expect(storedOf('p1').incomparable!.reason).toContain('后验窗缺指标日行')
   })
 
-  it('skips a gauge with no reading in the post window instead of reading it as 0', async () => {
+  it('closes as inconclusive when a gauge has no reading in the post window instead of reading it as 0', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // The baseline day carries the gauge; the post day is a row without it. A lower-is-better gauge at 0 would
     // look like a huge improvement, though nothing was measured after the change.
@@ -1445,11 +1449,11 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-12T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(storedOf('p1').incomparable).toMatchObject({ metrics: ['tax.workerChars'], reason: 'tax.workerChars：后验窗无读数' })
   })
 
-  it('names the post window when it includes the collection start, so the half day is not summed as a full one', async () => {
+  it('closes as inconclusive and names the post window when it includes the collection start, so the half day is not summed as a full one', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // Collection began on 12-11, the first post-window day: that row is half a day. The baseline before the
     // landing has no rows at all, so both sides have something to say and both are named.
@@ -1460,7 +1464,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-17T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
     expect(storedOf('p1').incomparable!.reason).toContain('后验窗含采集起点 2026-12-11')
   })
 
@@ -1486,7 +1490,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     expect(rollback.evidence).toContain('不可比、未参与判定：tax.workerChars：后验窗无读数')
   })
 
-  it('keeps the status and opens nothing when every metric is incomparable over the post window', async () => {
+  it('closes a window with every metric incomparable as verified_inconclusive and opens nothing', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     // The gauge has a baseline reading but no post one, and the count's post window has uncollected days:
     // nothing was measured after the change, so neither an improvement nor a regression can be claimed.
@@ -1499,15 +1503,20 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     rsi.dispatch('p1', 'land-1')
     clock = '2026-12-17T01:00:00.000Z'
     await rsi.verify()
-    expect(statusOf(rsi, 'p1')).toBe('sent')
+    expect(statusOf(rsi, 'p1')).toBe('verified_inconclusive')
+    const closed = storedOf('p1')
+    expect(closed).toMatchObject({ appliedAt: '2026-12-10T00:00:00.000Z', windowEnd: '2026-12-12T00:00:00.000Z', verifiedAt: clock })
+    expect(closed.postMetrics).toBeUndefined()
     expect(rsi.list().filter(item => item.fingerprint.startsWith('rollback:'))).toHaveLength(0)
     expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
-    expect(storedOf('p1').incomparable).toMatchObject({ metrics: ['errors.total', 'tax.workerChars'] })
-    expect(storedOf('p1').incomparable!.reason).toContain('errors.total：后验窗缺指标日行')
-    expect(storedOf('p1').incomparable!.reason).toContain('tax.workerChars：后验窗无读数')
+    expect(closed.incomparable).toMatchObject({ metrics: ['errors.total', 'tax.workerChars'] })
+    expect(closed.incomparable!.reason).toContain('errors.total：后验窗缺指标日行')
+    expect(closed.incomparable!.reason).toContain('tax.workerChars：后验窗无读数')
+    // A settled record draws no second verdict.
+    expect(await rsi.verify()).toEqual([])
   })
 
-  it('rewrites the same post-window marker on a repeated verify instead of stacking a new one', async () => {
+  it('keeps the same post-window marker without stacking a new one on a settled record', async () => {
     let clock = '2026-12-10T00:00:00.000Z'
     seedRows('2026-12-03', '2026-12-09', () => ({ 'errors.total': 10 }))
     store.maintenance.metrics.save({ date: '2026-12-11', metrics: { 'errors.total': 1 } })
@@ -1522,7 +1531,7 @@ describe('tiered verification windows (卷宗 §4.4)', () => {
     expect(first!.reason).toContain('后验窗缺指标日行')
     await rsi.verify()
     expect(storedOf('p1').incomparable).toEqual(first)
-    expect(storedOf('p1').status).toBe('sent')
+    expect(storedOf('p1').status).toBe('verified_inconclusive')
   })
 
   it('still marks a regression when the baseline window is complete', async () => {
@@ -2460,7 +2469,7 @@ describe('reconcileDispatched, post-landing avoidance, and green-probe spike gua
     expect(await rsi.cycle()).toBeUndefined()
   })
 
-  it('does not redundantly rewrite an unchanged flat proposal on repeated verify passes', async () => {
+  it('closes a flat proposal once and draws no repeated verdict on later passes', async () => {
     landed('t-flat', '2026-12-01T00:00:00.000Z')
     seedRows('2026-11-24', '2026-11-30', () => ({ 'tax.orchestratorChars': 26_100 }))
     seedRows('2026-12-02', '2026-12-07', () => ({ 'tax.orchestratorChars': 26_050 }))
@@ -2473,7 +2482,216 @@ describe('reconcileDispatched, post-landing avoidance, and green-probe spike gua
     rsi.dispatch('p-flat', 't-flat')
     const first = await rsi.verify()
     expect(first.map(item => item.proposalId)).toEqual(['p-flat'])
+    expect(storedOf('p-flat').status).toBe('verified_flat')
     const second = await rsi.verify()
     expect(second).toEqual([])
+  })
+})
+
+/**
+ * 提案与评估单的终态收口：持平和全不可比都结案，回退契约被驳回/批准后的联动，
+ * 关联工单以非 completed 结束时自动收口，以及僵尸 draft 的确定性清理与生成端的覆盖去重。
+ */
+describe('settling proposals and assessments', () => {
+  const proposalOf = (proposalId: string, overrides: Partial<RsiRecord> = {}): RsiRecord => ({ proposalId, fingerprint: `fp-${proposalId}`,
+    target: 'prompts/work.md', hypothesis: 'h', evidence: 'e', expectedDelta: 'd', risk: 'low',
+    baselineMetrics: { 'tax.workerChars': 10_000 }, createdAt: '2026-12-10T00:00:00.000Z', status: 'draft', ...overrides })
+  const put = (proposalId: string, status: MaintenanceProposalStatus, overrides: Partial<RsiRecord> = {}): void => {
+    store.maintenance.proposals.save(proposalOf(proposalId, { status, ...overrides }))
+  }
+  const batchOf = (batchId: string, proposalId: string, overrides: Partial<MaintenanceRsiBatchView> = {}): void => {
+    store.maintenance.rsiBatches.save({ batchId, seq: 1, at: '2026-12-10T00:00:00.000Z', status: 'dispatched', sheetIds: [],
+      paths: [], baselineMetrics: {}, expectedDelta: 'd', risk: 'low', proposalId, ...overrides })
+  }
+  /** One answered `rsi-rollback:<parentId>` contract, as the front hall leaves it. */
+  const answerRollback = (parentId: string, verdict: 'reject' | 'approve', ticketId?: string): void => {
+    const saved = store.contracts.save(contractOf({ dedupeKey: `rsi-rollback:${parentId}`, kind: 'rsi_review',
+      summary: '回退提案', facts: '依据' }, '2026-12-30T00:00:00.000Z')).contract
+    store.contracts.update(saved.id, { status: 'answered', resolution: { verdict, instruction: '决定',
+      ...ticketId ? { resultTicketId: ticketId } : {} } })
+  }
+  const rawRow = (table: 'maintenance_proposal' | 'maintenance_rsi_batch', id: string): string =>
+    String(store.db.prepare(`SELECT value FROM ${table} WHERE id = ?`).get(id)?.value)
+
+  it('closes a flat observation window as verified_flat and mirrors it onto the assessment', async () => {
+    let clock = '2026-12-10T00:00:00.000Z'
+    landed('land-flat', '2026-12-10T00:00:00.000Z')
+    // A gauge inside the tolerance: the reading did not move, so the change neither improved nor regressed.
+    store.maintenance.metrics.save({ date: '2026-12-08', metrics: {} })
+    store.maintenance.metrics.save({ date: '2026-12-09', metrics: { 'tax.workerChars': 10_000 } })
+    store.maintenance.metrics.save({ date: '2026-12-11', metrics: { 'tax.workerChars': 10_000 } })
+    const { rsi, relayed } = rsiOf(() => clock)
+    rsi.add(proposalOf('p-flat', { baselineMetrics: { 'tax.workerChars': 10_000 } }))
+    rsi.dispatch('p-flat', 'land-flat')
+    batchOf('rsi-flat', 'p-flat')
+    batchOf('rsi-flat-approved', 'p-flat', { status: 'approved' })
+    clock = '2026-12-12T01:00:00.000Z'
+    const changed = await rsi.verify()
+    expect(changed.map(item => item.proposalId)).toEqual(['p-flat'])
+    expect(storedOf('p-flat')).toMatchObject({ status: 'verified_flat', appliedAt: '2026-12-10T00:00:00.000Z',
+      windowEnd: '2026-12-12T00:00:00.000Z', verifiedAt: clock, postMetrics: { 'tax.workerChars': 10_000 } })
+    expect(storedOf('p-flat').incomparable).toBeUndefined()
+    expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
+    // A settled reading draws no second verdict and rewrites nothing.
+    expect(await rsi.verify()).toEqual([])
+    rsi.reconcile()
+    expect(store.maintenance.rsiBatches.get('rsi-flat')).toMatchObject({ status: 'verified_flat',
+      postMetrics: { 'tax.workerChars': 10_000 }, verifiedAt: clock, ticketId: 'land-flat' })
+    expect(store.maintenance.rsiBatches.get('rsi-flat-approved')).toMatchObject({ status: 'verified_flat', verifiedAt: clock })
+  })
+
+  it('closes an all-incomparable reading as verified_inconclusive and mirrors it onto the assessment', async () => {
+    let clock = '2026-12-10T00:00:00.000Z'
+    landed('land-ic', '2026-12-10T00:00:00.000Z')
+    // The gauge was never recorded in the baseline window: no metric is comparable at all.
+    store.maintenance.metrics.save({ date: '2026-12-09', metrics: {} })
+    store.maintenance.metrics.save({ date: '2026-12-11', metrics: { 'tax.workerChars': 10_000 } })
+    const { rsi, relayed } = rsiOf(() => clock)
+    rsi.add(proposalOf('p-ic', { baselineMetrics: { 'tax.workerChars': 10_000 } }))
+    rsi.dispatch('p-ic', 'land-ic')
+    batchOf('rsi-ic', 'p-ic')
+    clock = '2026-12-12T01:00:00.000Z'
+    await rsi.verify()
+    expect(storedOf('p-ic')).toMatchObject({ status: 'verified_inconclusive', appliedAt: '2026-12-10T00:00:00.000Z',
+      windowEnd: '2026-12-12T00:00:00.000Z', verifiedAt: clock, incomparable: { metrics: ['tax.workerChars'] } })
+    expect(storedOf('p-ic').postMetrics).toBeUndefined()
+    expect(relayed.some(item => item.id.startsWith('rsi-regress:'))).toBe(false)
+    expect(await rsi.verify()).toEqual([])
+    rsi.reconcile()
+    expect(store.maintenance.rsiBatches.get('rsi-ic')).toMatchObject({ status: 'verified_inconclusive', verifiedAt: clock })
+    expect(store.maintenance.rsiBatches.get('rsi-ic')!).not.toHaveProperty('postMetrics')
+  })
+
+  it('self-heals a rollback proposal whose contract was answered reject, withdrawing the parent conclusion', () => {
+    const clock = '2026-12-31T14:00:00.000Z'
+    put('p-regress', 'verified_regress', { postMetrics: { 'tax.workerChars': 12_000 }, verifiedAt: '2026-12-30T00:00:00.000Z' })
+    put('rollback:p-regress', 'sent', { rollbackOf: 'p-regress', fingerprint: 'rollback:fp-p-regress' })
+    batchOf('rsi-parent', 'p-regress', { status: 'verified_regress' })
+    answerRollback('p-regress', 'reject')
+    const { rsi } = rsiOf(() => clock)
+    rsi.reconcile()
+    expect(storedOf('rollback:p-regress')).toMatchObject({ status: 'dismissed', settledReason: 'contract_rejected', dismissedAt: clock })
+    expect(storedOf('p-regress')).toMatchObject({ status: 'verified_regress',
+      withdrawn: { at: clock, rollbackId: 'rollback:p-regress' } })
+    expect(store.maintenance.rsiBatches.get('rsi-parent')).toMatchObject({ status: 'withdrawn', withdrawnAt: clock })
+    // The rollback itself cools down; the withdrawn parent class does not.
+    expect(store.get(KV.maintenance.proposalCooldown('rollback:fp-p-regress'))).toMatchObject({ reason: 'dismissed' })
+    expect(store.get(KV.maintenance.proposalCooldown('fp-p-regress'))).toBeUndefined()
+    const before = { parent: rawRow('maintenance_proposal', 'p-regress'),
+      rollback: rawRow('maintenance_proposal', 'rollback:p-regress'), batch: rawRow('maintenance_rsi_batch', 'rsi-parent') }
+    rsi.reconcile()
+    expect({ parent: rawRow('maintenance_proposal', 'p-regress'), rollback: rawRow('maintenance_proposal', 'rollback:p-regress'),
+      batch: rawRow('maintenance_rsi_batch', 'rsi-parent') }).toEqual(before)
+  })
+
+  it('binds an approved rollback ticket without relaying again, then closes the rollback once its ticket completed', () => {
+    let clock = '2026-12-31T14:00:00.000Z'
+    put('p-regress', 'verified_regress', { postMetrics: { 'tax.workerChars': 12_000 }, verifiedAt: '2026-12-30T00:00:00.000Z' })
+    put('rollback:p-regress', 'sent', { rollbackOf: 'p-regress', fingerprint: 'rollback:fp-p-regress' })
+    batchOf('rsi-parent', 'p-regress', { status: 'verified_regress' })
+    answerRollback('p-regress', 'approve', 't-rollback')
+    const { rsi, relayed } = rsiOf(() => clock)
+    rsi.reconcile()
+    expect(storedOf('rollback:p-regress')).toMatchObject({ status: 'sent', ticketId: 't-rollback' })
+    expect(storedOf('rollback:p-regress').sentAt).toBeUndefined()
+    expect(relayed).toHaveLength(0)
+    // The revert landed: its ticket completed, so the rollback is settled and the parent conclusion withdrawn.
+    landed('t-rollback', '2026-12-30T12:00:00.000Z')
+    clock = '2026-12-31T15:00:00.000Z'
+    rsi.reconcile()
+    expect(storedOf('rollback:p-regress')).toMatchObject({ status: 'verified_gain', settledReason: 'rollback_completed',
+      appliedAt: '2026-12-30T12:00:00.000Z', verifiedAt: clock, ticketId: 't-rollback' })
+    expect(storedOf('p-regress')).toMatchObject({ withdrawn: { at: clock, rollbackId: 'rollback:p-regress' } })
+    expect(store.maintenance.rsiBatches.get('rsi-parent')).toMatchObject({ status: 'withdrawn', withdrawnAt: clock })
+    const rows = { rollback: rawRow('maintenance_proposal', 'rollback:p-regress'), parent: rawRow('maintenance_proposal', 'p-regress') }
+    rsi.reconcile()
+    expect({ rollback: rawRow('maintenance_proposal', 'rollback:p-regress'),
+      parent: rawRow('maintenance_proposal', 'p-regress') }).toEqual(rows)
+  })
+
+  it('dismisses a rollback proposal without a cool-down when its ticket ended without completing', () => {
+    const clock = '2026-12-31T14:00:00.000Z'
+    put('p-regress', 'verified_regress', { verifiedAt: '2026-12-30T00:00:00.000Z' })
+    put('rollback:p-regress', 'sent', { rollbackOf: 'p-regress', fingerprint: 'rollback:fp-p-regress', ticketId: 't-rb-drop' })
+    batchOf('rsi-parent', 'p-regress', { status: 'verified_regress' })
+    store.tickets.save(ticket('t-rb-drop', { ended: { at: '2026-12-30T00:00:00.000Z', by: 'human', outcome: 'dropped' } }))
+    const { rsi } = rsiOf(() => clock)
+    rsi.reconcile()
+    expect(storedOf('rollback:p-regress')).toMatchObject({ status: 'dismissed', settledReason: 'ticket_dropped', dismissedAt: clock })
+    expect(store.get(KV.maintenance.proposalCooldown('rollback:fp-p-regress'))).toBeUndefined()
+    expect(storedOf('p-regress')).toMatchObject({ withdrawn: { rollbackId: 'rollback:p-regress' } })
+    expect(store.maintenance.rsiBatches.get('rsi-parent')).toMatchObject({ status: 'withdrawn' })
+  })
+
+  it('closes a sent proposal when its ticket ended without completing, without a cool-down, and closes its assessment', () => {
+    const clock = '2026-12-23T14:00:00.000Z'
+    put('p-drop', 'sent', { fingerprint: 'fp-drop', ticketId: 't-drop' })
+    put('p-stopped', 'accepted', { fingerprint: 'fp-stopped', ticketId: 't-stopped' })
+    batchOf('rsi-drop', 'p-drop')
+    store.tickets.save(ticket('t-drop', { ended: { at: '2026-12-22T00:00:00.000Z', by: 'orchestrator', outcome: 'dropped' } }))
+    store.tickets.save(ticket('t-stopped', { ended: { at: '2026-12-22T01:00:00.000Z', by: 'human', outcome: 'stopped' } }))
+    const { rsi } = rsiOf(() => clock)
+    rsi.reconcile()
+    expect(storedOf('p-drop')).toMatchObject({ status: 'dismissed', dismissedAt: clock, settledReason: 'ticket_dropped' })
+    expect(storedOf('p-stopped')).toMatchObject({ status: 'dismissed', dismissedAt: clock, settledReason: 'ticket_stopped' })
+    expect(store.get(KV.maintenance.proposalCooldown('fp-drop'))).toBeUndefined()
+    expect(store.get(KV.maintenance.proposalCooldown('fp-stopped'))).toBeUndefined()
+    expect(store.maintenance.rsiBatches.get('rsi-drop')).toMatchObject({ status: 'dismissed', dismissedAt: clock })
+  })
+
+  it('settles stale drafts by fixed priority and keeps a live, uncovered, young one', () => {
+    const clock = '2026-12-19T12:00:00.000Z'
+    // An instance-named stall draft whose ticket already ended: obsolete by the shared live gate.
+    store.tickets.save(ticket('t-old', { ended: { at: '2026-12-18T00:00:00.000Z', by: 'orchestrator', outcome: 'dropped' } }))
+    put('d-stale', 'draft', { fingerprint: 'probe:recurring:session:stale-ticket:t-old', createdAt: '2026-12-18T00:00:00.000Z' })
+    // A weekly arch draft left in an older ISO week: the current snapshot no longer covers it.
+    store.set(KV.maintenance.architecture, { at: '2026-12-10T00:00:00.000Z', sourceFiles: 1, sourceLines: 1, maxModuleLines: 1,
+      largeModules: 0, duplicateGroups: 0, growthStreak: 0 })
+    put('d-week', 'draft', { fingerprint: `arch:optimize:${weekStamp(new Date('2026-12-01T00:00:00.000Z'))}:module-lines`,
+      target: 'src/x.ts', createdAt: '2026-12-02T00:00:00.000Z' })
+    // Covered by a live assessment proposal: the aggregated assessment owns this fingerprint now.
+    put('d-covered', 'draft', { fingerprint: 'tools:friction', createdAt: '2026-12-18T00:00:00.000Z',
+      baselineMetrics: { 'tools.failedCalls': 20 } })
+    put('a-cover', 'sent', { fingerprint: 'rsi:assessment:rsi-cover', pathFingerprints: ['tools:friction'] })
+    // Old enough to expire, never dispatched.
+    put('d-old', 'draft', { fingerprint: 'rework:roots', createdAt: '2026-11-20T00:00:00.000Z',
+      baselineMetrics: { 'rework.returned': 2 } })
+    // Old and covered: the covering reason wins by priority.
+    put('d-old-covered', 'draft', { fingerprint: 'stage:bottleneck', createdAt: '2026-11-20T00:00:00.000Z' })
+    put('a-cover-2', 'sent', { fingerprint: 'rsi:assessment:rsi-cover-2', pathFingerprints: ['stage:bottleneck'] })
+    // Live, uncovered and young: kept.
+    put('d-keep', 'draft', { fingerprint: 'models:stability', createdAt: '2026-12-18T00:00:00.000Z',
+      baselineMetrics: { 'models.failedReports': 20 } })
+    const { rsi } = rsiOf(() => clock)
+    rsi.reconcile()
+    expect(storedOf('d-stale')).toMatchObject({ status: 'dismissed', settledReason: 'stale_draft' })
+    expect(storedOf('d-week')).toMatchObject({ status: 'dismissed', settledReason: 'stale_draft' })
+    expect(storedOf('d-covered')).toMatchObject({ status: 'dismissed', settledReason: 'superseded_by_assessment' })
+    expect(storedOf('d-old')).toMatchObject({ status: 'dismissed', settledReason: 'draft_expired' })
+    expect(storedOf('d-old-covered')).toMatchObject({ status: 'dismissed', settledReason: 'superseded_by_assessment' })
+    expect(storedOf('d-keep').status).toBe('draft')
+    // No cool-down for any draft closure: a real recurrence must still be proposed.
+    for (const fingerprint of ['probe:recurring:session:stale-ticket:t-old', 'tools:friction', 'rework:roots', 'stage:bottleneck'])
+      expect(store.get(KV.maintenance.proposalCooldown(fingerprint))).toBeUndefined()
+    const rows = ['d-stale', 'd-week', 'd-covered', 'd-old', 'd-old-covered', 'd-keep']
+      .map(id => rawRow('maintenance_proposal', id))
+    rsi.reconcile()
+    expect(['d-stale', 'd-week', 'd-covered', 'd-old', 'd-old-covered', 'd-keep'].map(id => rawRow('maintenance_proposal', id))).toEqual(rows)
+  })
+
+  it('stops generating a rule draft whose fingerprint an active assessment already covers', async () => {
+    const clock = '2026-12-19T12:00:00.000Z'
+    store.maintenance.metrics.save({ date: '2026-12-19', metrics: { 'reviews.returned': 5, 'reviews.passed': 5 } })
+    store.maintenance.rsiBatches.save({ batchId: 'rsi-live', seq: 1, at: clock, status: 'pending_main_review', sheetIds: [],
+      paths: [{ ...pathOf('review:returns', 'warn'), occurrences: 1, sheets: [] }], baselineMetrics: { 'reviews.returned': 5 },
+      expectedDelta: 'd', risk: 'high' })
+    const { rsi } = rsiOf(() => clock)
+    const drafts = () => rsi.list().filter(item => item.fingerprint === 'review:returns')
+    await rsi.evaluate()
+    expect(drafts()).toHaveLength(0)
+    // Once the assessment is no longer active, the rule may propose the problem again.
+    store.maintenance.rsiBatches.save({ ...store.maintenance.rsiBatches.get('rsi-live')!, status: 'rejected' })
+    await rsi.evaluate()
+    expect(drafts().map(item => item.status)).toEqual(['draft'])
   })
 })

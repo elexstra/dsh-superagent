@@ -1,5 +1,5 @@
 /** Maintenance page projections: the probe findings of an inspection, telemetry windows, RSI proposals, the maintenance-only ticket list, and the front hall's contract mailbox. */
-import { CONTRACT_NEXT, maintenanceTicket, type ContractEnvelope, type ContractStatus, type Ticket } from '../../core/index.ts'
+import { CONTRACT_NEXT, maintenanceTicket, type ContractEnvelope, type ContractStatus, type Ticket, type TicketOutcome } from '../../core/index.ts'
 import { METRICS, metricDirection, windowMetrics, type MetricDirection, type MetricSpec, type RsiDimension } from '../../maintenance/telemetry.ts'
 import { newestFirst, page, snapshot, type ViewHost } from './records.ts'
 import { ticketRow, type TicketListView } from './tickets.ts'
@@ -115,13 +115,14 @@ export interface MaintenanceDroppedPath {
  * The RSI assessment's state machine (架构 §2.4): a quiet window is `no_action`; a window with proposals waits in
  * `pending_main_review` for the front-hall main Session; its verdict moves it to `approved` and then `dispatched`
  * (the approved package handed to the orchestrator), or `rejected`; a pending window whose every path recovered or
- * expired exits silently as `obsolete` (no verdict, no cool-down); the observation window ends in `verified_gain` or
- * `verified_regress`; a proposal dismissed after its assessment was dispatched or written as `verified_regress` ends
- * it as `dismissed` - the case is closed, so no verdict of that proposal stands (see `Rsi.reconcile`); and a
+ * expired exits silently as `obsolete` (no verdict, no cool-down); the observation window ends in `verified_gain`,
+ * `verified_regress`, `verified_flat` (measured, inside the tolerance) or `verified_inconclusive` (nothing
+ * comparable to measure); a proposal dismissed after its assessment was dispatched or written as a verdict ends it as
+ * `dismissed` - the case is closed, so no verdict of that proposal stands (see `Rsi.reconcile`); and a
  * `verified_regress` whose rollback was closed ends as `withdrawn` - the conclusion is retracted, the reading kept.
  */
 export type MaintenanceRsiAssessmentStatus = 'no_action' | 'pending_main_review' | 'approved' | 'dispatched' | 'rejected' | 'obsolete'
-  | 'verified_gain' | 'verified_regress' | 'dismissed'
+  | 'verified_gain' | 'verified_regress' | 'verified_flat' | 'verified_inconclusive' | 'dismissed'
   /** The regression conclusion was withdrawn when its rollback was closed; the reading stays on the batch. */
   | 'withdrawn'
 /** The stall and anomaly statistics of one assessment over its source sheets. */
@@ -193,6 +194,12 @@ export interface MaintenanceRsiBatchView {
   dispatchRequestId?: string
   /** When the observation window drew its verdict. */
   verifiedAt?: string
+  /** When the landing was recorded: the observation window starts here (projected from the linked proposal). */
+  appliedAt?: string
+  /** When the observation window ends (projected from the linked proposal). */
+  windowEnd?: string
+  /** The linked ticket's terminal outcome, when it already ended (projected from the linked proposal's ticket). */
+  ticketOutcome?: TicketOutcome
   /** When the linked proposal was dismissed and this assessment followed it into `dismissed` (see `Rsi.reconcile`). */
   dismissedAt?: string
   /** When the regression conclusion was withdrawn because its rollback was closed (`status` is then `withdrawn`). */
@@ -296,7 +303,10 @@ export interface MaintenanceTelemetryView {
   /** The seven diagnostic dimensions over the same windows: the RSI tab's hotspot summary. Optional so a panel built before the projection still typechecks. */
   dimensions?: MaintenanceDimensionView[]
 }
-export type MaintenanceProposalStatus = 'draft' | 'sent' | 'accepted' | 'verified_gain' | 'verified_regress' | 'dismissed'
+export type MaintenanceProposalStatus = 'draft' | 'sent' | 'accepted' | 'verified_gain' | 'verified_regress' | 'verified_flat'
+  | 'verified_inconclusive' | 'dismissed'
+/** Every terminal verdict the observation window can draw: the positive, the regression, the flat one and the incomparable one. */
+export type MaintenanceProposalVerdict = 'verified_gain' | 'verified_regress' | 'verified_flat' | 'verified_inconclusive'
 export interface MaintenanceProposalView {
   proposalId: string
   fingerprint: string
@@ -310,10 +320,18 @@ export interface MaintenanceProposalView {
   postMetrics?: Record<string, number>
   ticketId?: string
   createdAt: string
+  /** When the landing was recorded: the observation window starts here. */
+  appliedAt?: string
+  /** When the observation window ends: the record holds its fingerprint until then. */
+  windowEnd?: string
+  /** When the observation window drew its verdict. */
+  verifiedAt?: string
+  /** The linked ticket's terminal outcome, when it already ended (`completed`, `dropped`, `stopped`, ...). */
+  ticketOutcome?: TicketOutcome
   /** Set when this proposal's rollback was closed: the regression conclusion is withdrawn, the reading kept. */
   withdrawn?: { at: string; rollbackId: string; reason: string }
   /** Set when a person's terminal verdict on the assessment overruled this proposal's automatic one (kept as history). */
-  overruled?: { status: 'verified_gain' | 'verified_regress'; by: 'rejected' | 'dismissed'; batchId: string; at: string }
+  overruled?: { status: MaintenanceProposalVerdict; by: 'rejected' | 'dismissed'; batchId: string; at: string }
 }
 /**
  * 契约状态的分组顺序：直接取状态迁移表的键序（open → awaiting_owner → answered → expired → superseded），

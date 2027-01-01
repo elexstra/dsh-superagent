@@ -18,7 +18,7 @@ import { yieldTo } from '../scheduling.ts'
 import { DAY_MS } from '../summary.ts'
 import { OBSERVATION_DAYS, PROPOSAL_DISMISS_COOLDOWN_MS } from './constants.ts'
 import { weekOfArch } from './paths.ts'
-import { proposalView, type RsiHost, type RsiIncomparable, type RsiProposalInput, type RsiRecord, type RsiWindowPair, type RsiWindowSpan } from './types.ts'
+import { isVerdictStatus, proposalView, type RollbackSettlement, type RsiHost, type RsiIncomparable, type RsiProposalInput, type RsiRecord, type RsiWindowPair, type RsiWindowSpan } from './types.ts'
 import { moveOf, spanText, verifyClassOf, windowGapOf } from './dimensions.ts'
 
 /** `YYYYMMDD-HHmm` in local time, the readable half of a sheet or assessment id. */
@@ -38,13 +38,19 @@ export class RsiLedger {
 
   protected records(): RsiRecord[] { return this.host.store.maintenance.proposals.list() as RsiRecord[] }
 
+  /** One record as the panel reads it: with the linked ticket's terminal outcome when it has already ended. */
+  protected viewOf(record: RsiRecord): MaintenanceProposalView {
+    const linked = record.ticketId === undefined ? undefined : this.host.store.tickets.get(record.ticketId)
+    return proposalView(record, linked?.ended?.outcome)
+  }
+
   /** Every proposal, newest first. */
-  list(): MaintenanceProposalView[] { return this.records().map(proposalView) }
+  list(): MaintenanceProposalView[] { return this.records().map(record => this.viewOf(record)) }
 
   /** One proposal by id, or undefined. */
   get(proposalId: string): MaintenanceProposalView | undefined {
     const record = this.host.store.maintenance.proposals.get<RsiRecord>(proposalId)
-    return record ? proposalView(record) : undefined
+    return record ? this.viewOf(record) : undefined
   }
 
   /**
@@ -56,11 +62,11 @@ export class RsiLedger {
   add(input: RsiProposalInput): MaintenanceProposalView | undefined {
     const now = this.now()
     const existing = this.records().find(record => this.holding(record, now) && this.sameProblem(record, input.fingerprint, input.snapshotAt))
-    if (existing) return proposalView(existing)
+    if (existing) return this.viewOf(existing)
     if (this.cooldownOf(input.fingerprint, input.snapshotAt, now.toISOString())) return undefined
     const record: RsiRecord = { ...input, proposalId: input.proposalId, status: input.status ?? 'draft', createdAt: input.createdAt ?? now.toISOString() }
     this.host.store.maintenance.proposals.save(record)
-    return proposalView(record)
+    return this.viewOf(record)
   }
 
   /**
@@ -71,7 +77,7 @@ export class RsiLedger {
   dispatch(proposalId: string, ticketId?: string): MaintenanceProposalView | undefined {
     const record = this.host.store.maintenance.proposals.get<RsiRecord>(proposalId)
     if (!record) return undefined
-    if (record.status === 'dismissed' || record.status === 'verified_gain' || record.status === 'verified_regress') return proposalView(record)
+    if (record.status === 'dismissed' || isVerdictStatus(record.status)) return this.viewOf(record)
     const now = this.now().toISOString()
     const linked = ticketId ?? record.ticketId
     const next: RsiRecord = { ...record, status: record.status === 'accepted' ? 'accepted' : 'sent', sentAt: record.sentAt ?? now,
@@ -79,7 +85,20 @@ export class RsiLedger {
     // One relay per proposal: the request id names it, and a retried dispatch sends nothing twice.
     if (!record.sentAt) this.host.relay(`rsi-proposal:${record.proposalId}`, this.dispatchText(next))
     this.host.store.maintenance.proposals.save(next)
-    return proposalView(next)
+    return this.viewOf(next)
+  }
+
+  /**
+   * Links a ticket to one proposal without sending it again: the ticket was opened elsewhere (a rollback contract
+   * answered by the front hall), so this is a bookkeeping write, never a relay. Idempotent: the first binding wins.
+   */
+  bindTicket(proposalId: string, ticketId: string): MaintenanceProposalView | undefined {
+    const record = this.host.store.maintenance.proposals.get<RsiRecord>(proposalId)
+    if (!record) return undefined
+    if (record.ticketId) return this.viewOf(record)
+    const next: RsiRecord = { ...record, ticketId }
+    this.host.store.maintenance.proposals.save(next)
+    return this.viewOf(next)
   }
 
   /** The message the main Session reads: the proposal, its first-hand evidence, and what to do with it. */
@@ -98,27 +117,65 @@ export class RsiLedger {
    * A record already dismissed is returned untouched: no row is rewritten and, above all, no cool-down is stretched.
    * Closing a rollback also withdraws the regression conclusion of its parent - the marker is added, the status and
    * the measured fields are kept, and the parent fingerprint gets no cool-down of its own (that would silence a whole
-   * rule class for a conclusion that was withdrawn, not re-proposed).
+   * rule class for a conclusion that was withdrawn, not re-proposed). An optional reason is recorded on the row
+   * (the machine cause, e.g. `contract_rejected`); the cool-down itself stays the same.
    */
-  dismiss(proposalId: string): MaintenanceProposalView | undefined {
+  dismiss(proposalId: string, settledReason?: string): MaintenanceProposalView | undefined {
     const record = this.host.store.maintenance.proposals.get<RsiRecord>(proposalId)
     if (!record) return undefined
-    if (record.status === 'dismissed') return proposalView(record)
-    const next = this.settleRecord(record)
+    if (record.status === 'dismissed') return this.viewOf(record)
+    const next = this.settleRecord(record, settledReason)
     this.settleRollbacks(next)
     if (record.rollbackOf !== undefined || record.fingerprint.startsWith('rollback:')) this.withdrawParent(record, next)
-    return proposalView(next)
+    return this.viewOf(next)
   }
 
   /** Marks one record dismissed and cools its fingerprint down for 14 days, unless a cool-down is already running. */
-  protected settleRecord(record: RsiRecord): RsiRecord {
+  protected settleRecord(record: RsiRecord, settledReason?: string): RsiRecord {
     // Settling is idempotent: an already dismissed record is not saved again and gets no new cool-down.
     if (record.status === 'dismissed') return record
     const now = this.now().toISOString()
-    const next: RsiRecord = { ...record, status: 'dismissed', dismissedAt: record.dismissedAt ?? now }
+    const next: RsiRecord = { ...record, status: 'dismissed', dismissedAt: record.dismissedAt ?? now,
+      ...settledReason ? { settledReason } : {} }
     this.host.store.maintenance.proposals.save(next)
     if (!this.cooldownOf(record.fingerprint, record.snapshotAt, now)) this.cool(record.fingerprint, record.snapshotAt,
       { at: now, until: new Date(Date.parse(now) + PROPOSAL_DISMISS_COOLDOWN_MS).toISOString(), reason: 'dismissed' })
+    return next
+  }
+
+  /**
+   * Closes one record as dismissed without any cool-down: the case settled itself (its ticket ended without
+   * completing, its draft went stale, its rollback ticket ended elsewhere), so the fingerprint is not silenced - a
+   * real recurrence must still be proposed. Already dismissed rows are returned untouched.
+   */
+  protected closeSettled(record: RsiRecord, settledReason: string): RsiRecord {
+    if (record.status === 'dismissed') return record
+    const now = this.now().toISOString()
+    const next: RsiRecord = { ...record, status: 'dismissed', dismissedAt: record.dismissedAt ?? now, settledReason }
+    this.host.store.maintenance.proposals.save(next)
+    return next
+  }
+
+  /**
+   * Closes a rollback proposal whose ticket completed: the revert is the change that landed, so the rollback gets a
+   * positive terminal verdict anchored at the ticket's own end and the machine reason `rollback_completed`.
+   */
+  protected completeRollback(record: RsiRecord, endedAt: string): RsiRecord {
+    const next: RsiRecord = { ...record, status: 'verified_gain', appliedAt: endedAt, verifiedAt: this.now().toISOString(),
+      settledReason: 'rollback_completed' }
+    this.host.store.maintenance.proposals.save(next)
+    return next
+  }
+
+  /**
+   * Settles one rollback proposal outside `verify` (its contract or its ticket already decided it) and withdraws the
+   * parent's regression conclusion in the same pass: `completed` closes the revert as landed, `dismissed` closes the
+   * case without a cool-down. Idempotent: the reconcile self-heal calls it on every pass.
+   */
+  protected settleRollback(record: RsiRecord, settlement: RollbackSettlement): RsiRecord {
+    const next = settlement.kind === 'completed' ? this.completeRollback(record, settlement.endedAt)
+      : this.closeSettled(record, settlement.reason)
+    this.withdrawParent(record, next)
     return next
   }
 
@@ -214,10 +271,13 @@ export class RsiLedger {
    * evidence the record keeps waiting - past the window too - and draws no verdict and opens no rollback. The window
    * is graded (卷宗 §4.4, see `windowOf`) and read as whole days after the landing, against an equal-length baseline
    * from the same projection (see `windowPair`). A metric whose window is incomplete on either side is left out
-   * (`windowGapOf`); when every metric is, the record keeps its status and gets an `incomparable` marker instead of a
-   * verdict. Any comparable metric that regressed beyond the tolerance marks `verified_regress`, raises one alert to
-   * the main Session and opens a rollback proposal; an improvement with no regression marks `verified_gain`; an
-   * unchanged result keeps the status. A rollback proposal is the loop's own conclusion, never a change to verify again.
+   * (`windowGapOf`); when every metric is, the closed window settles as `verified_inconclusive` (the `incomparable`
+   * marker stays on the row), with no alert, no rollback and no cool-down. Any comparable metric that regressed
+   * beyond the tolerance marks `verified_regress`, raises one alert to the main Session and opens a rollback
+   * proposal; an improvement with no regression marks `verified_gain`; a comparable reading inside the tolerance
+   * settles as `verified_flat`. Every verdict is terminal: a later pass reads only `sent`/`accepted` records, so a
+   * settled row is never rewritten and holds no fingerprint. A rollback proposal is the loop's own conclusion,
+   * never a change to verify again.
    */
   async verify(): Promise<MaintenanceProposalView[]> {
     const now = this.now()
@@ -269,11 +329,10 @@ export class RsiLedger {
       const comparable = names.filter(name => !gaps.some(gap => gap.name === name))
       const incomparable = gaps.length ? this.incomparableOf(pair, gaps) : undefined
       if (!comparable.length && gaps.length) {
-        // Nothing is comparable: the record keeps its status, draws no verdict and opens no rollback. Skip writing
-        // again when the exact same window and incomparable marker are already stored.
-        if (record.appliedAt === appliedAt && record.windowEnd === windowEnd
-          && JSON.stringify(record.incomparable) === JSON.stringify(incomparable)) continue
-        const next: RsiRecord = { ...record, appliedAt, windowEnd, ...incomparable ? { incomparable } : {} }
+        // Nothing is comparable: the observation window has closed, so the case is settled as inconclusive instead of
+        // holding its fingerprint forever. No alert, no rollback, no cool-down; the marker stays auditable.
+        const next: RsiRecord = { ...record, status: 'verified_inconclusive', appliedAt, windowEnd, verifiedAt: now.toISOString(),
+          ...incomparable ? { incomparable } : {} }
         this.host.store.maintenance.proposals.save(next); changed.push(next)
         continue
       }
@@ -282,11 +341,7 @@ export class RsiLedger {
       const moves = comparable.map(name => ({ name, move: moveOf(name, baseline[name]!, post[name]!) }))
       const regressed = moves.filter(item => item.move === 'regressed')
       const improved = moves.some(item => item.move === 'improved')
-      const status: MaintenanceProposalStatus = regressed.length ? 'verified_regress' : improved ? 'verified_gain' : record.status
-      // A flat reading over the exact same closed window already recorded needs no repeated rewrite.
-      if (status === record.status && record.appliedAt === appliedAt && record.windowEnd === windowEnd && record.verifiedAt
-        && JSON.stringify(record.postMetrics) === JSON.stringify(post)
-        && JSON.stringify(record.incomparable) === JSON.stringify(incomparable)) continue
+      const status: MaintenanceProposalStatus = regressed.length ? 'verified_regress' : improved ? 'verified_gain' : 'verified_flat'
       if (status === 'verified_regress') {
         // The rollback proposal is opened first, so the alert that follows is the last word on the regression.
         this.rollback(record, { baseline, post, baselineSpan: pair.baselineSpan, postSpan: pair.postSpan, incomparable })
@@ -301,7 +356,7 @@ export class RsiLedger {
       else delete next.incomparable
       this.host.store.maintenance.proposals.save(next); changed.push(next)
     }
-    return changed.map(proposalView)
+    return changed.map(record => this.viewOf(record))
   }
 
   /**

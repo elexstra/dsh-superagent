@@ -12,8 +12,8 @@ import { HOLD_ZOMBIE_RECURRENCE, INSPECTION_DURATION_REGRESSION, INSPECTION_SLOW
 import { yieldTo } from '../scheduling.ts'
 import { mean, median, share, SEVERITY_RANK } from '../summary.ts'
 import { RSI_BATCH_SIZE } from './constants.ts'
-import { classOfFingerprint, pathAliases, riskOfPath, type FingerprintClass } from './paths.ts'
-import { archivedSheet, type RsiCandidate, type RsiContext, type RsiHost, type RsiTrigger, type StillLiveVerdict } from './types.ts'
+import { classKeyOf, classOfFingerprint, pathAliases, riskOfPath, type FingerprintClass } from './paths.ts'
+import { archivedSheet, type RsiCandidate, type RsiContext, type RsiHost, type RsiRuleOutput, type RsiTrigger, type StillLiveVerdict } from './types.ts'
 import { RSI_RULES } from './rules.ts'
 import { RsiCycle } from './cycle.ts'
 import { stamp } from './ledger.ts'
@@ -46,6 +46,11 @@ export class Rsi extends RsiCycle {
     this.reconcileState = new RsiReconcile({ rsi: host, now: () => this.now(), records: () => this.records(),
       withdrawnBatch: (batch, withdrawn) => this.withdrawnBatch(batch, withdrawn),
       isStillLive: (candidate, now) => this.liveness.isStillLive(candidate, now),
+      sameSnapshot: (record, fingerprint, snapshotAt) => this.sameSnapshot(record, fingerprint, snapshotAt),
+      dismiss: (proposalId, settledReason) => this.dismiss(proposalId, settledReason),
+      closeSettled: (record, settledReason) => this.closeSettled(record, settledReason),
+      settleRollback: (record, settlement) => this.settleRollback(record, settlement),
+      bindTicket: (proposalId, ticketId) => this.bindTicket(proposalId, ticketId),
       inject: (assessment, paths, anchor, proposalId) => this.inject(assessment, paths, anchor, proposalId),
       report: matter => this.report(matter), reviewText: assessment => this.reviewText(assessment) })
     this.schedule = new RsiSchedule({ rsi: host, cycleState: () => this.cycleState(), completed: () => this.completed() })
@@ -104,20 +109,55 @@ export class Rsi extends RsiCycle {
   protected async generate(tickets?: readonly Ticket[]): Promise<void> {
     const context = this.context(tickets)
     const stamp = context.now.toISOString()
+    const covered = this.coveredPaths()
     for (const rule of RSI_RULES) {
-      for (const output of rule.run(context)) this.add({ ...output, proposalId: `${output.fingerprint}@${stamp}` })
+      for (const output of rule.run(context)) {
+        if (this.covered(covered, output)) continue
+        this.add({ ...output, proposalId: `${output.fingerprint}@${stamp}` })
+      }
       await yieldTo()
     }
   }
 
   /**
+   * The paths an active assessment already owns: the paths of pending, approved and dispatched assessments plus the
+   * fingerprint list of sent/accepted assessment proposals. A rule output matching one of them is the same problem
+   * already being worked, so `generate` skips it instead of piling another orphan draft on top of the assessment.
+   */
+  protected coveredPaths(): { fingerprint: string; snapshotAt?: string }[] {
+    const covered: { fingerprint: string; snapshotAt?: string }[] = []
+    for (const batch of this.host.store.maintenance.rsiBatches.list()) {
+      if (batch.status !== 'pending_main_review' && batch.status !== 'approved' && batch.status !== 'dispatched') continue
+      for (const path of batch.paths) covered.push({ fingerprint: path.fingerprint, ...path.snapshotAt ? { snapshotAt: path.snapshotAt } : {} })
+    }
+    for (const record of this.records()) {
+      if (record.fingerprint.startsWith('rsi:assessment:') && (record.status === 'sent' || record.status === 'accepted'))
+        for (const fingerprint of record.pathFingerprints ?? []) covered.push({ fingerprint })
+    }
+    return covered
+  }
+
+  /** Whether a rule output names the same problem as one covered path: same class or fingerprint, same snapshot. */
+  protected covered(covered: readonly { fingerprint: string; snapshotAt?: string }[], output: RsiRuleOutput): boolean {
+    const key = classKeyOf(output.fingerprint)
+    return covered.some(path => (path.fingerprint === output.fingerprint || classKeyOf(path.fingerprint) === key)
+      && this.sameSnapshot(path, output.fingerprint, output.snapshotAt) !== false)
+  }
+
+  /**
    * One maintenance pass over the assessment ledger, in a fixed order: settle dispatched triggers that Eval already
-   * ignored or routed (`reconcileDispatched`), legacy re-handling (`reconcileLegacy`), projection between each
-   * assessment and its linked proposal (`reconcileMirror`), then freshness of pending assessments (`reconcileStale`).
+   * ignored or routed (`reconcileDispatched`), legacy re-handling (`reconcileLegacy`), rollback proposals whose
+   * contract or ticket decided them (`reconcileRollbacks`), proposals whose ticket ended without completing
+   * (`reconcileClosedTickets`), zombie drafts (`reconcileDrafts`), projection between each assessment and its linked
+   * proposal (`reconcileMirror`), then freshness of pending assessments (`reconcileStale`). The mirror runs before
+   * the freshness pass so an assessment closed in this round is never left open by it.
    */
   reconcile(): void {
     this.reconcileDispatched()
     this.reconcileState.reconcileLegacy()
+    this.reconcileState.reconcileRollbacks()
+    this.reconcileState.reconcileClosedTickets()
+    this.reconcileState.reconcileDrafts()
     this.reconcileState.reconcileMirror()
     this.reconcileStale()
   }

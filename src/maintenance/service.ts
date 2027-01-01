@@ -618,10 +618,15 @@ export class Maintenance {
       rsiBatches: store.maintenance.rsiBatches.list(10).map(batch => this.batchView(batch)) }, offset, limit, this.now().getTime())
   }
 
-  /** A batch as the page shows it: with the ticket its proposal landed in and the posterior metrics once verified. */
+  /** A batch as the page shows it: with the ticket its proposal landed in, the observation window and the posterior metrics once verified. */
   private batchView(batch: MaintenanceRsiBatchView): MaintenanceRsiBatchView {
     const proposal = batch.proposalId ? this.host.store.maintenance.proposals.get(batch.proposalId) : undefined
-    return { ...batch, ...proposal?.ticketId ? { ticketId: proposal.ticketId } : {}, ...proposal?.postMetrics ? { postMetrics: proposal.postMetrics } : {} }
+    const ticketId = proposal?.ticketId ?? batch.ticketId
+    const ticket = ticketId ? this.host.store.tickets.get(ticketId) : undefined
+    return { ...batch, ...proposal?.ticketId ? { ticketId: proposal.ticketId } : {}, ...proposal?.postMetrics ? { postMetrics: proposal.postMetrics } : {},
+      ...proposal?.appliedAt ? { appliedAt: proposal.appliedAt } : {}, ...proposal?.windowEnd ? { windowEnd: proposal.windowEnd } : {},
+      ...proposal?.verifiedAt ? { verifiedAt: proposal.verifiedAt } : {},
+      ...ticket?.ended?.outcome ? { ticketOutcome: ticket.ended.outcome } : {} }
   }
 
   /**
@@ -674,7 +679,10 @@ export class Maintenance {
   }
 
   /** Dismisses one proposal and cools its fingerprint down; undefined when no proposal has that id. */
-  dismiss(proposalId: string): MaintenanceProposalView | undefined { return this.rsi.dismiss(proposalId) }
+  dismiss(proposalId: string, settledReason?: string): MaintenanceProposalView | undefined { return this.rsi.dismiss(proposalId, settledReason) }
+
+  /** Links a ticket to one proposal without sending it again; undefined when no proposal has that id. */
+  bindTicket(proposalId: string, ticketId: string): MaintenanceProposalView | undefined { return this.rsi.bindTicket(proposalId, ticketId) }
 
   /**
    * Writes a ticket the pipeline opened from an RSI Trigger back onto its assessment and proposal (卷宗 §2.4.3 的回写锚点).

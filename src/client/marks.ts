@@ -29,6 +29,9 @@ export function assessmentMark(t: T, assessment: Pick<MaintenanceRsiBatch, 'stat
     case 'obsolete': return { label: t('maintenanceBatchStatus.obsolete'), tone: 'neutral', dot: 'idle', icon: 'clock' }
     case 'verified_gain': return { label: t('maintenanceBatchStatus.verified_gain'), tone: 'success', dot: 'done', icon: 'review' }
     case 'verified_regress': return { label: t('maintenanceBatchStatus.verified_regress'), tone: 'danger', dot: 'error', icon: 'alert' }
+    // 持平与不可比都是中性结案：一个测到了也没变，一个没有可比读数；都不是成功或退化。
+    case 'verified_flat': return { label: t('maintenanceBatchStatus.verified_flat'), tone: 'neutral', dot: 'done', icon: 'review' }
+    case 'verified_inconclusive': return { label: t('maintenanceBatchStatus.verified_inconclusive'), tone: 'neutral', dot: 'idle', icon: 'clock' }
     // 结案不是退化：提案被 dismissed 后，已写下的 verified_regress 不再成立（见 Rsi.reconcile）。
     case 'dismissed': return { label: t('maintenanceBatchStatus.dismissed'), tone: 'neutral', dot: 'idle', icon: 'dismiss' }
     // 撤回也不是退化：回退单结案后，退化结论被撤回，读数仍留在评估单上（见 Rsi.withdrawParent）。

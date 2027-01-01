@@ -145,13 +145,16 @@ describe('architecture subtraction candidates', () => {
       deadExports: field === 'deadExports' ? ARCH_DEAD_EXPORTS : 0, orphanFiles: field === 'orphanFiles' ? ARCH_ORPHAN_FILES : 0 })
 
   it('proposes dead exports with a file:symbol sample, savings and the owning component class', () => {
-    const rule = snapshot({ deadExports: ARCH_DEAD_EXPORTS + 1, components: [owner('own_public')],
-      deadExportSamples: [{ file: 'src/dead.ts', symbol: 'unusedHelper' }] })
+    const rule = snapshot({ deadExports: ARCH_DEAD_EXPORTS + 3, // global panorama includes third-party
+      actionableDeadExports: ARCH_DEAD_EXPORTS + 1, components: [owner('own_public')],
+      actionableDeadExportSamples: [{ file: 'src/dead.ts', symbol: 'unusedHelper' }] })
     const [path] = runRule('arch.optimize', context({ architecture: rule, days: [] }))
     expect(path).toMatchObject({ fingerprint: expect.stringContaining(':dead-exports'), axis: 'anti_bloat', proposalKind: 'code_prune',
       targetComponent: 'kernel-src', repoClass: 'own_public', target: 'src/dead.ts',
       savings: { kind: 'count', metric: 'arch.deadExports', from: ARCH_DEAD_EXPORTS + 1, to: 0, amount: ARCH_DEAD_EXPORTS + 1 } })
     expect(path!.evidence).toContain('src/dead.ts:unusedHelper')
+    expect(path!.evidence).toContain('可修改组件 actionable')
+    expect(path!.evidence).toContain('全局观测=8')
     expect(path!.priorityScore).toBeGreaterThan(0)
   })
 
@@ -161,11 +164,27 @@ describe('architecture subtraction candidates', () => {
     expect(runRule('arch.optimize', context({ architecture: rule }))).toEqual([])
   })
 
+  it('falls back on old snapshots but never targets third_party_readonly samples without actionable evidence', () => {
+    // Old snapshot: no actionable fields, global sample points at third-party path.
+    const old = snapshot({ deadExports: ARCH_DEAD_EXPORTS + 3,
+      deadExportSamples: [{ file: 'vendor/dsh-free-search/lib/activity.js', symbol: 'withSession' }],
+      components: [owner('third_party_readonly'), { ...owner('own_public'), deadExports: 0 }] })
+    // No confirmed modifiable sample => no candidate with external target.
+    expect(runRule('arch.optimize', context({ architecture: old }))).toEqual([])
+
+    const oldOrphan = snapshot({ orphanFiles: ARCH_ORPHAN_FILES + 2,
+      orphanFileSamples: ['vendor/dsh-free-search/lib/orphan.js'],
+      components: [owner('third_party_readonly', 'orphanFiles'), { ...owner('own_public', 'orphanFiles'), orphanFiles: 0 }] })
+    expect(runRule('arch.optimize', context({ architecture: oldOrphan }))).toEqual([])
+  })
+
   it('proposes orphan files, unused bundles and net growth on their own lines', () => {
-    const orphan = runRule('arch.optimize', context({ architecture: snapshot({ orphanFiles: ARCH_ORPHAN_FILES,
-      components: [owner('own_public', 'orphanFiles')], orphanFileSamples: ['src/lonely.ts'] }) }))
+    const orphan = runRule('arch.optimize', context({ architecture: snapshot({ orphanFiles: ARCH_ORPHAN_FILES + 2,
+      actionableOrphanFiles: ARCH_ORPHAN_FILES,
+      components: [owner('own_public', 'orphanFiles')], actionableOrphanFileSamples: ['src/lonely.ts'] }) }))
     expect(orphan[0]).toMatchObject({ fingerprint: expect.stringContaining(':orphan-files'), target: 'src/lonely.ts',
       savings: { kind: 'count', metric: 'arch.orphanFiles', from: ARCH_ORPHAN_FILES, to: 0, amount: ARCH_ORPHAN_FILES } })
+    expect(orphan[0]!.evidence).toContain('可修改组件 actionable')
     const unused = runRule('arch.optimize', context({ architecture: snapshot({ unusedBundles: ARCH_UNUSED_BUNDLES + 1,
       unusedBundleSamples: ['@local/old-bundle'] }) }))
     expect(unused[0]).toMatchObject({ fingerprint: expect.stringContaining(':unused-bundles'), proposalKind: 'plugin_slim',
@@ -236,7 +255,16 @@ describe('the new rules and their gates', () => {
     expect(tools).toMatchObject({ axis: 'anti_bloat', proposalKind: 'code_prune', savings: { kind: 'count',
       metric: 'surface.zeroCallTools', from: 2, to: 0 } })
     expect(tools.evidence).toContain('cold-tool-b、cold-tool-a')
+    expect(tools.evidence).toContain('可能漏计 MCP 或离线 session 调用')
     expect(runRule('surface.cold', context({ days: [day('2026-12-23', { 'surface.zeroCallTools': SURFACE_ZERO_CALL_MIN - 1 })] }))).toEqual([])
+  })
+
+  it('skips cold-surface proposals when coverage is insufficient (first baseline, <1 day events)', () => {
+    const surface: MaintenanceSurface = { at: NOW, windowDays: 30, tools: 4, skills: 2,
+      zeroCallTools: ['cold-tool-b', 'cold-tool-a'], zeroCallSkills: ['cold-skill'], coverageInsufficient: true,
+      coverageNote: '覆盖不足：surfaceCalls 首次建立且本轮折叠事件覆盖 < 1 天' }
+    const ctx = context({ surface, days: [day('2026-12-23', { 'surface.zeroCallTools': 2, 'surface.zeroCallSkills': 1 })] })
+    expect(runRule('surface.cold', ctx)).toEqual([])
   })
 
   it('proposes the intake funnel only below its landing line', () => {

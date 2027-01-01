@@ -288,7 +288,7 @@ describe('dimension telemetry (卷宗 §4.3)', () => {
     expect((await dailyMetrics(store, new Date(NOW))).metrics['rework.reopened']).toBe(1)
   })
 
-  it('dimension 3: reads the swarm board KV for nudges, retries, write-domain conflicts and output ratio', async () => {
+  it('dimension 3: reads swarm board KV; swarm.reclaims is per-day delta (cursor baseline, no historical backlog)', async () => {
     store.set(KV.swarm.events('t1'), [
       swarmEvent('e1', 1, '2026-12-19T09:00:00.000Z', { kind: 'seat', seatId: 's1', model: 'm', role: 'builder', workspace: { kind: 'subdir', path: 'x' }, tools: [], state: 'busy' }),
       swarmEvent('e2', 2, '2026-12-19T09:01:00.000Z', { kind: 'seat', seatId: 's2', model: 'm', role: 'verifier', workspace: { kind: 'subdir', path: 'x' }, tools: [], state: 'busy' }),
@@ -297,12 +297,22 @@ describe('dimension telemetry (卷宗 §4.3)', () => {
       swarmEvent('e5', 5, '2026-12-19T09:04:00.000Z', { kind: 'task', taskId: 'k1', on: 'e3', state: 'done', who: 's1' }),
     ])
     store.set(KV.swarm.scheduler('t1'), { ...initialSchedulerState(), nudges: { k1: { rev: 'e5', at: 1 } }, retries: { k2: 2 } })
+    // First observation: baseline only, historical cumulative not counted as today's delta.
     expect((await dailyMetrics(store, new Date(NOW))).metrics).toMatchObject({
       'swarm.nudges': 1,
-      'swarm.reclaims': 2,
+      'swarm.reclaims': 0,
       'swarm.writeConflicts': 1, // src/a.ts overlaps src/a.ts/b.ts by path segment
       'swarm.outputRatio': 0.5, // one done task over two seats
     })
+    // Same day, retries grew: delta = 5 - 2 = 3.
+    store.set(KV.swarm.scheduler('t1'), { ...initialSchedulerState(), nudges: { k1: { rev: 'e5', at: 1 } }, retries: { k2: 5 } })
+    expect((await dailyMetrics(store, new Date(NOW))).metrics['swarm.reclaims']).toBe(3)
+    // New day: baseline carries forward from last seen totals (5), current is 7 => delta 2.
+    store.set(KV.swarm.scheduler('t1'), { ...initialSchedulerState(), nudges: {}, retries: { k2: 7 } })
+    expect((await dailyMetrics(store, new Date(Date.parse(NOW) + 86_400_000))).metrics['swarm.reclaims']).toBe(2)
+    // Counter reset (smaller than baseline): defend to 0 and rebase.
+    store.set(KV.swarm.scheduler('t1'), { ...initialSchedulerState(), nudges: {}, retries: { k2: 1 } })
+    expect((await dailyMetrics(store, new Date(Date.parse(NOW) + 86_400_000))).metrics['swarm.reclaims']).toBe(0)
   })
 
   it('dimension 3: all-worktree seats make write-domain overlap non-blocking, so writeConflicts is not counted; mixed/subdir still counted', async () => {
@@ -431,6 +441,10 @@ describe('session event normalization', () => {
     expect(maintenanceEventOf({ type: 'tool/result', time: at, data: { message: { source: { callId: 'c3' }, isError: true, content: [] },
       error: { name: 'ToolError', code: 'INVALID_ARGUMENTS', reason: 'resource is required' } } }, calls))
       .toEqual({ at: NOW, kind: 'tool-result', failure: 'INVALID_ARGUMENTS ToolError resource is required' })
+    // An MCP-named tool result is captured like any other tool result (coverage boundary is session-scan, not name matching).
+    expect(maintenanceEventOf({ type: 'tool/call', time: at, data: { callId: 'mcp1', name: 'mcp__github__search_code' } }, calls)).toBeUndefined()
+    expect(maintenanceEventOf({ type: 'tool/result', time: at, data: { message: { source: { callId: 'mcp1' } } } }, calls))
+      .toEqual({ at: NOW, kind: 'tool-result', tool: 'mcp__github__search_code' })
     // A finished compaction is one context compaction; its start/summary parts are not counted as more.
     expect(maintenanceEventOf({ type: 'compaction/end', time: at, data: {} }, calls)).toEqual({ at: NOW, kind: 'compaction' })
     expect(maintenanceEventOf({ type: 'compaction/start', time: at, data: {} }, calls)).toBeUndefined()

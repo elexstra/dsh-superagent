@@ -584,7 +584,8 @@ describe('arch wiring through the maintenance service', () => {
     const maintenance = new Maintenance(hostOf({ files: disk, archComponentRoots: ['extra/one'], now: clock }))
     await maintenance.inspect({ autoRepair: false })
     const snapshot = store.get<{ components?: { name: string; repoClass: string }[] }>(KV.maintenance.architecture)!
-    expect(snapshot.components).toEqual([expect.objectContaining({ name: 'extra-one', repoClass: 'local_bundle' })])
+    // componentRoot 默认归类为 third_party_readonly（中性观测根）；catalog 可覆盖为可修改类。
+    expect(snapshot.components).toEqual([expect.objectContaining({ name: 'extra-one', repoClass: 'third_party_readonly' })])
     const perf = store.get<MaintenancePerf>(KV.maintenance.perf)!
     expect(perf.date).toBe('2026-12-23')
     expect(perf.rounds.length).toBe(1)
@@ -766,7 +767,7 @@ describe('components, dead exports and orphan files', () => {
       '@local/bundle-b': 'local_bundle',
       'field-plugin': 'upstream_pr_eligible',
       'own-public-lib': 'own_public',
-      'extra-one': 'local_bundle',
+      'extra-one': 'third_party_readonly',
     })
     expect(scan!.files).toBe(6)
     expect(scan!.components.map(component => component.files)).toEqual([1, 1, 1, 1, 1, 1])
@@ -870,6 +871,46 @@ describe('components, dead exports and orphan files', () => {
     const tick = order.indexOf('tick')
     expect(tick).toBeGreaterThan(0)
     expect(tick).toBeLessThan(order.length - 1)
+  })
+
+  it('keeps third_party_readonly componentRoot samples out of actionable/global dead-export and orphan samples', async () => {
+    const disk = virtualDisk({
+      'extra/vendor/package.json': json({ name: 'vendor-lib', main: './index.ts' }),
+      'extra/vendor/index.ts': 'export const entry = 1',
+      'extra/vendor/orphan.ts': 'export const orphanVendor = 1',
+      'repo/package.json': json({ name: 'own', main: './src/index.ts' }),
+      'repo/src/index.ts': 'export const entry = 1',
+      'repo/src/orphan.ts': 'export const deadOwn = 1',
+    })
+    const scan = await scanArchitecture({ sourceDir: 'repo/src', componentRoots: ['extra/vendor'] }, disk)
+    expect(scan).toBeDefined()
+    const classes = Object.fromEntries(scan!.components.map(component => [component.name, component.repoClass]))
+    expect(classes['vendor-lib']).toBe('third_party_readonly')
+    expect(classes['own']).toBe('own_public')
+    // Global counts keep panorama (both components).
+    expect(scan!.deadExports).toBe(2)
+    expect(scan!.orphanFiles).toBe(2)
+    // Actionable counts/samples only from modifiable components.
+    expect(scan!.actionableDeadExports).toBe(1)
+    expect(scan!.actionableOrphanFiles).toBe(1)
+    expect(scan!.actionableDeadExportSamples).toEqual([{ file: 'repo/src/orphan.ts', symbol: 'deadOwn' }])
+    expect(scan!.actionableOrphanFileSamples).toEqual(['repo/src/orphan.ts'])
+    // Global samples are also modifiable-only (never point at third-party read-only).
+    expect(scan!.deadExportSamples).toEqual([{ file: 'repo/src/orphan.ts', symbol: 'deadOwn' }])
+    expect(scan!.orphanFileSamples).toEqual(['repo/src/orphan.ts'])
+  })
+
+  it('can reclassify a componentRoot via catalog and then include it in actionable samples', async () => {
+    const disk = virtualDisk({
+      'extra/vendor/package.json': json({ name: 'vendor-lib', main: './index.ts' }),
+      'extra/vendor/index.ts': 'export const entry = 1',
+      'extra/vendor/orphan.ts': 'export const orphanVendor = 1',
+      'catalog.json': json({ components: { 'vendor-lib': { repoClass: 'local_bundle' } } }),
+    })
+    const scan = await scanArchitecture({ componentRoots: ['extra/vendor'], catalogPath: 'catalog.json' }, disk)
+    expect(scan!.components[0]).toMatchObject({ name: 'vendor-lib', repoClass: 'local_bundle' })
+    expect(scan!.actionableOrphanFiles).toBe(1)
+    expect(scan!.actionableOrphanFileSamples).toEqual(['extra/vendor/orphan.ts'])
   })
 })
 

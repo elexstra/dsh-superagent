@@ -114,9 +114,9 @@ export const METRICS = {
   'rework.reopened': { kind: 'count', direction: 'lower', dimension: 2 },
   'rework.unverifiedReady': { kind: 'count', direction: 'lower', dimension: 2 },
   'rework.reviewAuthored': { kind: 'count', direction: 'lower', dimension: 2 },
-  // 维3 蜂群协作效能：续跑提醒与回收次数是当前水平（gauge），写域冲突按天计，产出比越高越好。
+  // 维3 蜂群协作效能：续跑提醒是当前水平（gauge）；回收次数是当天增量（count，按 scheduler retries 游标差分）；写域冲突按天计，产出比越高越好。
   'swarm.nudges': { kind: 'gauge', direction: 'lower', dimension: 3 },
-  'swarm.reclaims': { kind: 'gauge', direction: 'lower', dimension: 3 },
+  'swarm.reclaims': { kind: 'count', direction: 'lower', dimension: 3 },
   'swarm.writeConflicts': { kind: 'count', direction: 'lower', dimension: 3 },
   'swarm.outputRatio': { kind: 'gauge', dimension: 3 },
   // 维4 工具摩擦与守卫误拦：按失败类聚合，越少越好。
@@ -551,6 +551,10 @@ function perfMetrics(store: Pick<Store, 'get'>, now: Date, perf: PerfSources | u
  * (heaviest registration line first, at most `SURFACE_TOP` of each) and the measured totals are stored in
  * `KV.maintenance.surface` for the maintenance page and the RSI targets. Undefined when the measurement names no
  * injected tool or skill (an older caller): the keys stay absent instead of reading 0.
+ *
+ * Coverage boundary: events come from live sessions only (cursor-incremental, capped per round). On first baseline
+ * establishment with <1 day event coverage, zero-call metrics are withheld (coverageInsufficient) to avoid false
+ * strong evidence; MCP tool-result events are captured by normalization but may be missed by scan coverage.
  */
 function surfaceReading(store: Pick<Store, 'get' | 'set'>, measured: Record<PrefixRole, PrefixMeasure>,
   events: readonly MaintenanceEvent[], now: Date): Record<string, number> | undefined {
@@ -562,6 +566,7 @@ function surfaceReading(store: Pick<Store, 'get' | 'set'>, measured: Record<Pref
   }
   if (!toolOrder.length && !skillOrder.length) return undefined
   const stored = store.get<SurfaceCalls>(KV.maintenance.surfaceCalls)
+  const firstBaseline = stored === undefined || (Object.keys(stored.tools ?? {}).length === 0 && Object.keys(stored.skills ?? {}).length === 0)
   const calls: SurfaceCalls = { tools: { ...stored?.tools ?? {} }, skills: { ...stored?.skills ?? {} } }
   let changed = stored === undefined
   const touch = (table: Record<string, string>, name: string, at: string): void => {
@@ -583,11 +588,31 @@ function surfaceReading(store: Pick<Store, 'get' | 'set'>, measured: Record<Pref
   })
   const coldTools = cold(toolOrder, calls.tools)
   const coldSkills = cold(skillOrder, calls.skills)
+  // Coverage boundary: live sessions only, cursor-incremental, MAINTENANCE_EVENT_CAP=500 per round.
+  let eventSpanMs = 0
+  let eventMin = Number.POSITIVE_INFINITY
+  let eventMax = Number.NEGATIVE_INFINITY
+  for (const event of events) {
+    const t = Date.parse(event.at)
+    if (!Number.isFinite(t)) continue
+    if (t < eventMin) eventMin = t
+    if (t > eventMax) eventMax = t
+  }
+  if (Number.isFinite(eventMin) && Number.isFinite(eventMax)) eventSpanMs = Math.max(0, eventMax - eventMin)
+  const eventCoverageLtDay = events.length === 0 || eventSpanMs < DAY_MS
+  const coverageInsufficient = firstBaseline && eventCoverageLtDay
+  const coverageNote = coverageInsufficient
+    ? `覆盖不足：surfaceCalls 首次建立且本轮折叠事件覆盖 < 1 天（events=${events.length}, spanMs=${Math.round(eventSpanMs)}）；仅扫描 live sessions、cursor 增量、每轮 cap 500，可能漏计 MCP 或离线 session 调用`
+    : `覆盖边界：仅扫描 live sessions、cursor 增量、每轮 cap 500，可能漏计 MCP 或离线 session 调用；surfaceCalls 为持久 last-call 表（跨轮累积）`
   store.set(KV.maintenance.surface, { at: now.toISOString(), windowDays: SURFACE_ZERO_CALL_DAYS, tools: toolOrder.length,
-    skills: skillOrder.length, zeroCallTools: coldTools.slice(0, SURFACE_TOP), zeroCallSkills: coldSkills.slice(0, SURFACE_TOP) })
+    skills: skillOrder.length, zeroCallTools: coldTools.slice(0, SURFACE_TOP), zeroCallSkills: coldSkills.slice(0, SURFACE_TOP),
+    coverageInsufficient, coverageNote })
   const metrics: Record<string, number> = {}
-  if (coldTools.length) metrics['surface.zeroCallTools'] = coldTools.length
-  if (coldSkills.length) metrics['surface.zeroCallSkills'] = coldSkills.length
+  // Baseline insufficient (first establishment + <1 day event coverage): do not emit strong zero-call evidence.
+  if (!coverageInsufficient) {
+    if (coldTools.length) metrics['surface.zeroCallTools'] = coldTools.length
+    if (coldSkills.length) metrics['surface.zeroCallSkills'] = coldSkills.length
+  }
   return metrics
 }
 
@@ -949,8 +974,9 @@ export async function dailyMetrics(store: TelemetryStore, now = new Date(), opti
   // so patch the same-day row with the round's own reading when it exists.
   const archScanMs = options.perf?.stages?.archScanMs
   if (archScanMs !== undefined && archScanMs > 0) metrics['perf.archScanMs'] = Math.round(archScanMs)
-  // 蜂群看板：任务事件流与调度器状态都已在 KV 里，这里只读不写。
-  let nudges = 0, reclaims = 0, conflicts = 0, doneTasks = 0, seats = 0
+  // 蜂群看板：任务事件流与调度器状态都已在 KV 里，这里只读不写（回收游标除外）。
+  let nudges = 0, conflicts = 0, doneTasks = 0, seats = 0
+  const reclaimTotals: Record<string, number> = {}
   for (const name of store.keys(KV.swarm.events.prefix)) {
     if (name.endsWith(':scheduler')) continue
     const events = store.get<SwarmEvent[]>(name) ?? []
@@ -975,10 +1001,42 @@ export async function dailyMetrics(store: TelemetryStore, now = new Date(), opti
     const scheduler = store.get<SchedulerState>(KV.swarm.scheduler(name.slice(KV.swarm.events.prefix.length)))
     if (!scheduler) continue
     nudges += Object.keys(scheduler.nudges).length
-    reclaims += Object.values(scheduler.retries).reduce((sum, value) => sum + value, 0)
+    const schedulerId = name.slice(KV.swarm.events.prefix.length)
+    reclaimTotals[schedulerId] = Object.values(scheduler.retries).reduce((sum, value) => sum + value, 0)
   }
   level('swarm.nudges', nudges)
-  level('swarm.reclaims', reclaims)
+  // swarm.reclaims: per-day delta from per-scheduler cumulative retry totals (baseline cursor in KV).
+  // First observation records baseline only (no historical backlog counted as today's delta). Resets defend to 0.
+  const reclaimCursor = store.get(KV.maintenance.swarmReclaimCursor)
+  let reclaims = 0
+  if (reclaimCursor === undefined) {
+    store.set(KV.maintenance.swarmReclaimCursor, { date, baselines: { ...reclaimTotals }, totals: { ...reclaimTotals } })
+  } else if (date < reclaimCursor.date) {
+    // Historical recompute: do not touch the cursor; delta cannot be derived reliably.
+  } else {
+    const baselines = reclaimCursor.date === date ? { ...reclaimCursor.baselines } : { ...reclaimCursor.totals }
+    let baselineChanged = reclaimCursor.date !== date
+    for (const [schedulerId, total] of Object.entries(reclaimTotals)) {
+      if (baselines[schedulerId] === undefined) {
+        // First time seeing this scheduler: record baseline only, no historical delta.
+        baselines[schedulerId] = total
+        baselineChanged = true
+        continue
+      }
+      if (total < baselines[schedulerId]) {
+        // Counter reset: defend delta as 0 and rebase.
+        baselines[schedulerId] = total
+        baselineChanged = true
+        continue
+      }
+      reclaims += total - baselines[schedulerId]
+    }
+    if (baselineChanged || reclaimCursor.date !== date || JSON.stringify(reclaimCursor.totals) !== JSON.stringify(reclaimTotals)) {
+      store.set(KV.maintenance.swarmReclaimCursor, { date, baselines, totals: { ...reclaimTotals } })
+    }
+  }
+  // Measured per-day delta (0 is a real reading: no reclaims today). Write explicitly so newest() sees it.
+  metrics['swarm.reclaims'] = reclaims
   count('swarm.writeConflicts', conflicts)
   level('swarm.outputRatio', seats ? doneTasks / seats : 0)
   foldEvents(metrics, options.events ?? [])

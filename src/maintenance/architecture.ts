@@ -438,7 +438,9 @@ async function discoverComponents(dirs: ArchScanDirs, files: ArchFileAccess): Pr
     if (excluded(dirs.excludePatterns, aliases, [root, real])) continue
     if (seen.has(normPath(real))) continue
     seed(real)
-    components.push({ name, repoClass: classOf(aliases, 'local_bundle'), root: real, base: real })
+    // A component root is a neutral observation root by default (read-only). The catalog may reclassify it as
+    // own_public / local_bundle / upstream_pr_eligible when it is actually a modifiable component.
+    components.push({ name, repoClass: classOf(aliases, 'third_party_readonly'), root: real, base: real })
   }
   return { components, mounted, profile }
 }
@@ -469,12 +471,19 @@ export interface ArchScan {
   truncated?: boolean
   /** Every component the scan measured, heaviest first; the snapshot keeps `ARCH_COMPONENT_TOP` of them. */
   components: ArchitectureComponent[]
-  /** Named exports no other source file of the same component mentions. */
+  /** Named exports no other source file of the same component mentions (all components, observation panorama). */
   deadExports: number
+  /** Samples from modifiable components only (never pointing at third-party read-only components). */
   deadExportSamples: { file: string; symbol: string }[]
-  /** Source files no entry, import or config of the component references. */
+  /** Source files no entry, import or config of the component references (all components, observation panorama). */
   orphanFiles: number
+  /** Samples from modifiable components only (never pointing at third-party read-only components). */
   orphanFileSamples: string[]
+  /** Actionable (modifiable-component) subtraction readings used by RSI proposals. */
+  actionableDeadExports: number
+  actionableDeadExportSamples: { file: string; symbol: string }[]
+  actionableOrphanFiles: number
+  actionableOrphanFileSamples: string[]
   /** Archived bundles the installed profile does not mount (present only when the archive directory is configured). */
   unusedBundles?: number
   unusedBundleSamples?: string[]
@@ -835,12 +844,21 @@ export async function scanArchitecture(dirs: ArchScanDirs, files: ArchFileAccess
   const deadExportSamples: ArchScan['deadExportSamples'] = []
   const orphanFileSamples: string[] = []
   const oversizedFileSamples: string[] = []
+  const actionableDeadExportSamples: ArchScan['deadExportSamples'] = []
+  const actionableOrphanFileSamples: string[] = []
   for (const scan of ranked) {
-    for (const item of scan.deadSamples) if (deadExportSamples.length < ARCH_SAMPLE_LIMIT) deadExportSamples.push(item)
-    for (const item of scan.orphanSamples) if (orphanFileSamples.length < ARCH_SAMPLE_LIMIT) orphanFileSamples.push(item)
+    const actionable = scan.repoClass !== 'third_party_readonly'
+    // Global samples stay modifiable-only so an observation panorama never points at third-party read-only code.
+    if (actionable) {
+      for (const item of scan.deadSamples) if (deadExportSamples.length < ARCH_SAMPLE_LIMIT) deadExportSamples.push(item)
+      for (const item of scan.orphanSamples) if (orphanFileSamples.length < ARCH_SAMPLE_LIMIT) orphanFileSamples.push(item)
+      for (const item of scan.deadSamples) if (actionableDeadExportSamples.length < ARCH_SAMPLE_LIMIT) actionableDeadExportSamples.push(item)
+      for (const item of scan.orphanSamples) if (actionableOrphanFileSamples.length < ARCH_SAMPLE_LIMIT) actionableOrphanFileSamples.push(item)
+    }
     for (const item of scan.oversizedFileSamples) if (oversizedFileSamples.length < ARCH_SAMPLE_LIMIT) oversizedFileSamples.push(item)
   }
   const oversizedFiles = scans.reduce((sum, scan) => sum + scan.oversizedFiles, 0)
+  const actionableScans = scans.filter(scan => scan.repoClass !== 'third_party_readonly')
   let unusedBundles: number | undefined
   let unusedBundleSamples: string[] | undefined
   if (dirs.bundleArchiveDir !== undefined && dirs.bundleArchiveDir !== '' && discovery.profile) {
@@ -860,6 +878,8 @@ export async function scanArchitecture(dirs: ArchScanDirs, files: ArchFileAccess
     ...scans.some(scan => scan.truncated) || budget.starved ? { truncated: true } : {},
     components, deadExports: scans.reduce((sum, scan) => sum + scan.deadExports, 0), deadExportSamples,
     orphanFiles: scans.reduce((sum, scan) => sum + scan.orphanFiles, 0), orphanFileSamples,
+    actionableDeadExports: actionableScans.reduce((sum, scan) => sum + scan.deadExports, 0), actionableDeadExportSamples,
+    actionableOrphanFiles: actionableScans.reduce((sum, scan) => sum + scan.orphanFiles, 0), actionableOrphanFileSamples,
     ...unusedBundles === undefined ? {} : { unusedBundles },
     ...unusedBundleSamples === undefined ? {} : { unusedBundleSamples },
     ...oversizedFiles ? { oversizedFiles, ...oversizedFileSamples.length ? { oversizedFileSamples } : {} } : {},
@@ -1009,6 +1029,10 @@ async function scanAndStore(store: Pick<Store, 'get' | 'set'>, sources: ArchSour
     components: scan.components.slice(0, ARCH_COMPONENT_TOP), componentsTotal: scan.components.length,
     deadExports: scan.deadExports, ...scan.deadExportSamples.length ? { deadExportSamples: scan.deadExportSamples } : {},
     orphanFiles: scan.orphanFiles, ...scan.orphanFileSamples.length ? { orphanFileSamples: scan.orphanFileSamples } : {},
+    actionableDeadExports: scan.actionableDeadExports,
+    ...scan.actionableDeadExportSamples.length ? { actionableDeadExportSamples: scan.actionableDeadExportSamples } : {},
+    actionableOrphanFiles: scan.actionableOrphanFiles,
+    ...scan.actionableOrphanFileSamples.length ? { actionableOrphanFileSamples: scan.actionableOrphanFileSamples } : {},
     ...scan.unusedBundles === undefined ? {} : { unusedBundles: scan.unusedBundles },
     ...scan.unusedBundleSamples === undefined ? {} : { unusedBundleSamples: scan.unusedBundleSamples },
     ...scan.oversizedFiles ? { oversizedFiles: scan.oversizedFiles } : {},

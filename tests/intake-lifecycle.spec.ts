@@ -5,7 +5,7 @@
  * ticket's own review record, a non-completed ticket closes as dismissed without a cool-down, and the assessment
  * follows its proposal to a terminal state instead of staying dispatched.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -160,6 +160,33 @@ describe('the observation window and static closure replace the pointer skip', (
     expect(store.maintenance.rsiBatches.get('rsi-ext-20261219-1200-3')).toMatchObject({ status: 'dismissed' })
     // No 14-day cool-down is written for a case that merely ended: a real recurrence must still be proposed.
     expect(store.keys(KV.maintenance.proposalCooldown('intake:acme/tool#drop'))).toEqual([])
+  })
+
+  it('writes the machine-readable target sheet atomically to the configured path, or under stateDir by default', () => {
+    const target = join(directory, 'nested', 'targets.json')
+    store.maintenance.metrics.save(day('2026-12-19', { 'arch.deadExports': 9, 'swarm.reclaims': 12, 'intake.submitted': 20,
+      'intake.landed': 2 }))
+    const rsi = new Rsi({ store, relay: () => {}, now: () => at(NOW), exportTargetsPath: target })
+    expect(rsi.exportTargets()).toBe(target)
+    const sheet = JSON.parse(readFileSync(target, 'utf8')) as { generatedAt: string
+      axes: { axis: string; health: string; redLines: { metric: string }[] }[]
+      targets: { axis: string; targetComponent: string; metric: string; currentValue: number; threshold: number; symptom: string; desiredAction: string }[] }
+    expect(sheet.generatedAt).toBe(NOW)
+    expect(sheet.axes.map(axis => axis.axis)).toEqual(['anti_bloat', 'perf_cost', 'flow_waste', 'external_conversion'])
+    expect(sheet.axes.find(axis => axis.axis === 'anti_bloat')).toMatchObject({ health: 'warn' })
+    expect(sheet.axes.find(axis => axis.axis === 'external_conversion')).toMatchObject({ health: 'red' })
+    expect(sheet.axes.find(axis => axis.axis === 'perf_cost')).toMatchObject({ health: 'ok', redLines: [] })
+    expect(sheet.targets.length).toBeLessThanOrEqual(5)
+    expect(sheet.targets[0]).toMatchObject({ axis: 'external_conversion', metric: 'intake.landed', currentValue: 2, threshold: 10,
+      desiredAction: 'improve_intake_conversion' })
+    expect(sheet.targets.some(item => item.metric === 'arch.deadExports' && item.desiredAction === 'prune_dead_code'
+      && item.targetComponent.length > 0)).toBe(true)
+    expect(sheet.targets.some(item => item.metric === 'swarm.reclaims' && item.desiredAction === 'reduce_swarm_reclaims')).toBe(true)
+    // Without a configured path the sheet lands under the state directory; a temp file is renamed away.
+    const defaulted = new Rsi({ store, relay: () => {}, now: () => at(NOW), stateDir: directory })
+    expect(defaulted.exportTargets()).toBe(join(directory, 'rsi-bottleneck-targets.json'))
+    expect(existsSync(join(directory, 'rsi-bottleneck-targets.json'))).toBe(true)
+    expect(existsSync(`${join(directory, 'rsi-bottleneck-targets.json')}.${process.pid}.tmp`)).toBe(false)
   })
 
   it('counts the intake funnel of the day in the telemetry row', async () => {

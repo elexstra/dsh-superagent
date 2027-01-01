@@ -90,6 +90,57 @@ describe('maintenance round distribution and stage attribution', () => {
     expect(store.get<{ rounds: number[] }>(KV.maintenance.perf)!.rounds.length).toBe(PERF_ROUND_SAMPLES_MAX)
   })
 
+  it('keeps the last archScanMs on non-scan rounds but attributes slowestStage from this round only', async () => {
+    recordRoundPerf(store, at(NOW), { durationMs: 120, stages: { inspectProbesMs: 40, archScanMs: 55, metricsMs: 20, rsiCycleMs: 5 } })
+    // A later round measured no arch scan; it must not erase the last scan reading or let it win slowestStage.
+    recordRoundPerf(store, at(NOW), { durationMs: 200, stages: { inspectProbesMs: 10, metricsMs: 30, rsiCycleMs: 150 } })
+    const kept = store.get<MaintenancePerf>(KV.maintenance.perf)!
+    expect(kept.stages).toEqual({ inspectProbesMs: 10, metricsMs: 30, rsiCycleMs: 150, archScanMs: 55 })
+    expect(kept.slowestStage).toBe('rsiCycleMs')
+    const row = await dailyMetrics(store, at(NOW), { tickets: [] })
+    expect(row.metrics['perf.archScanMs']).toBe(55)
+    expect(row.metrics['perf.inspectProbesMs']).toBe(10)
+    expect(row.metrics['perf.metricsMs']).toBe(30)
+    expect(row.metrics['perf.rsiCycleMs']).toBe(150)
+  })
+
+  it('does not carry archScanMs across a new day', async () => {
+    recordRoundPerf(store, at(NOW), { durationMs: 120, stages: { inspectProbesMs: 40, archScanMs: 55, metricsMs: 20, rsiCycleMs: 5 } })
+    recordRoundPerf(store, plusDays(1), { durationMs: 200, stages: { inspectProbesMs: 10, metricsMs: 30, rsiCycleMs: 150 } })
+    const next = store.get<MaintenancePerf>(KV.maintenance.perf)!
+    expect(next.date).toBe('2026-12-24')
+    expect(next.stages).toEqual({ inspectProbesMs: 10, metricsMs: 30, rsiCycleMs: 150 })
+    expect(next.slowestStage).toBe('rsiCycleMs')
+  })
+
+  it('reports archScanMs on the scan round when the arch scan runs during recordMetrics', async () => {
+    const stages: { archScanMs?: number } = {}
+    const files = {
+      read: async (path: string) => path.endsWith('a.ts') ? 'export const a = 1\n' : undefined,
+      list: async () => ['v/src/a.ts'],
+      size: async () => 20,
+    }
+    const row = await recordMetrics(store, at(NOW), {
+      arch: { sourceDir: 'v/src', files, lagSamples: [], now: at(NOW), onScanMs: (ms: number) => { stages.archScanMs = ms } },
+      perf: { stages },
+    })
+    expect(stages.archScanMs).toBeTypeOf('number')
+    expect(stages.archScanMs).toBeGreaterThanOrEqual(0)
+    // Same convention as perfMetrics: a positive reading is written; a sub-ms zero is omitted.
+    const rounded = Math.round(stages.archScanMs!)
+    if (rounded > 0) expect(row.metrics['perf.archScanMs']).toBe(rounded)
+    else expect(row.metrics['perf.archScanMs']).toBeUndefined()
+  })
+
+  it('keeps archScanMs visible on a non-scan round when a live stages object is passed', async () => {
+    store.set(KV.maintenance.perf, { date: '2026-12-23', rounds: [100], stages: { inspectProbesMs: 10, archScanMs: 55, metricsMs: 20, rsiCycleMs: 5 } })
+    // Non-scan round: no arch scan, but the service passes the live stages ref (without archScanMs).
+    const stages = { inspectProbesMs: 12, metricsMs: 25, rsiCycleMs: 8 }
+    const row = await recordMetrics(store, at(NOW), { perf: { stages } })
+    expect(row.metrics['perf.archScanMs']).toBe(55)
+    expect(row.metrics['perf.inspectProbesMs']).toBe(12)
+  })
+
   it('names the slowest stage, keeping the fixed stage order on a tie', () => {
     expect(slowestStageOf({ inspectProbesMs: 10, archScanMs: 50, metricsMs: 20, rsiCycleMs: 5 })).toBe('archScanMs')
     expect(slowestStageOf({ inspectProbesMs: 50, rsiCycleMs: 50 })).toBe('inspectProbesMs')

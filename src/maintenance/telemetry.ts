@@ -486,8 +486,15 @@ export function recordRoundPerf(store: Pick<Store, 'get' | 'set'>, at: Date, rou
     if (value !== undefined && Number.isFinite(value)) stages[key] = Math.max(0, Math.round(value))
   }
   const measured = Object.keys(stages).length > 0
-  const kept = measured ? stages : base?.stages
+  // The slowest stage is attributed from this round's own measurements only. A carried-over arch-scan reading (below)
+  // must not pollute it on rounds that did not scan.
   const slowestStage = measured ? slowestStageOf(stages) : base?.slowestStage
+  // Architecture scans are weekly; non-scan rounds keep the last known arch-scan duration so the reading does not
+  // disappear from the day's row/KV until a new day starts.
+  if (measured && stages.archScanMs === undefined && base?.stages?.archScanMs !== undefined) {
+    stages.archScanMs = base.stages.archScanMs
+  }
+  const kept = measured ? stages : base?.stages
   store.set(KV.maintenance.perf, { date, rounds, ...kept === undefined ? {} : { stages: kept },
     ...slowestStage === undefined ? {} : { slowestStage } })
 }
@@ -516,7 +523,11 @@ function perfMetrics(store: Pick<Store, 'get'>, now: Date, perf: PerfSources | u
   }
   const stages = perf?.stages ?? record?.stages
   if (stages) for (const key of STAGE_KEYS) {
-    const value = stages[key]
+    let value = stages[key]
+    // A live stages object is passed by reference before some timings are known (and archScanMs is only set when a
+    // scan runs). Fall back to the day's stored reading for missing keys so a not-yet-measured / not-run-this-round
+    // stage does not disappear from the row.
+    if (value === undefined && perf?.stages && record?.stages) value = record.stages[key]
     if (value !== undefined) level(`perf.${key}` as MetricName, Math.round(value))
   }
   if (perf) {
@@ -934,6 +945,10 @@ export async function dailyMetrics(store: TelemetryStore, now = new Date(), opti
   // --- 七维（卷宗 §4.3）：从同一份 Store 快照与看板 KV 汇总，零额外模型调用 ---
   // 维7 架构健康：文件扫描按周快照（同一快照 7 天内不重扫），线程表与耗时是实时读数；无来源时不写任何 arch 键。
   if (options.arch) Object.assign(metrics, await architectureMetrics(store, { ...options.arch, now: options.arch.now ?? now }))
+  // The arch scan reports archScanMs into the live stages object during the scan above; perfMetrics ran before that,
+  // so patch the same-day row with the round's own reading when it exists.
+  const archScanMs = options.perf?.stages?.archScanMs
+  if (archScanMs !== undefined && archScanMs > 0) metrics['perf.archScanMs'] = Math.round(archScanMs)
   // 蜂群看板：任务事件流与调度器状态都已在 KV 里，这里只读不写。
   let nudges = 0, reclaims = 0, conflicts = 0, doneTasks = 0, seats = 0
   for (const name of store.keys(KV.swarm.events.prefix)) {

@@ -313,6 +313,13 @@ export const REVIEW_TOOLS = new Set([...REVIEW_JUDGE_TOOLS, ...REVIEW_DISPATCH_T
  */
 export const MAIN_SESSION_TOOLS = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'glob', 'grep', 'web_search', 'job_output', 'job_list', 'job_kill']
 /**
+ * Timeline's planning tools. The profile's global Timeline bundle registers them; this plugin only admits them to the
+ * roles that own a plan. Review sessions are the foremen of their ticket's write area and maintenance sessions are the
+ * only worker for a maintenance ticket, so both plan with Timeline. A subagent is a delegated executor: Timeline masks
+ * these tools for it itself (`origin: 'subagent'`), so no executor allow list names them.
+ */
+export const TIMELINE_TOOLS = ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply']
+/**
  * The reading side of a review Session's surface, in the order it is allowed: a review reads its ticket's deliverables and
  * reports (read, read_image, glob, grep), runs its verification commands (bash/pwsh) and collects what it left running in the
  * background (the job tools — a review whose `run_in_background` starts a job has to be able to read it back), loads review

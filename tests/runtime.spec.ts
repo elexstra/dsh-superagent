@@ -1,5 +1,5 @@
 import { bundledSkills } from '../src/app/skill-files.ts'
-import { MAIN_SESSION_TOOLS, REVIEW_SESSION_TOOLS, SESSION_SCOPED_TOOLS } from '../src/app/sessions.ts'
+import { MAIN_SESSION_TOOLS, REVIEW_SESSION_TOOLS, SESSION_SCOPED_TOOLS, TIMELINE_TOOLS } from '../src/app/sessions.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -211,7 +211,7 @@ beforeEach(async () => {
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'glob', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
-        'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+        'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit', ...TIMELINE_TOOLS]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, new SessionTools(sessionTools, globalTools, () => agents.get(sessionId)))
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -2008,6 +2008,14 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(allowOf(sessionId).filter(name => name.startsWith('orchestrator_'))).toEqual(worker)
 })
 
+it('gives a maintenance Session Timeline planning tools while the ordinary executors stay without them', async () => {
+  const filed = await runTool(runtime.masterId, 'orchestrator_maintenance',
+    { error_code: 'timeline_probe', error_detail: 'probe the maintenance tool surface', occurrences: 3 }) as { ticket_id: string }
+  await runtime.idle()
+  const allow = (restricts.get(`worker-${filed.ticket_id}`) as { allow: string[] }[])[0]!.allow
+  for (const name of TIMELINE_TOOLS) expect(allow, name).toContain(name)
+})
+
 it('names a review Session what its preset inherits and nothing from its own scope, and caps the shell it inherits', async () => {
   const { ticket } = await acceptedTicket()
   const review = `review-${ticket.id}`
@@ -2020,6 +2028,8 @@ it('names a review Session what its preset inherits and nothing from its own sco
   // The job tools a review collects a background command with come the same way: a review that runs `run_in_background`
   // can read the job back instead of ending the turn with the command still running.
   for (const name of ['job_output', 'job_list', 'job_kill']) expect(allow, name).toContain(name)
+  // Review owns the ticket's write area, so it plans that work in Timeline; the profile registers the tools globally.
+  for (const name of TIMELINE_TOOLS) expect(allow, name).toContain(name)
   // A name only the Session's own scope holds stays out: `restrict` refuses the whole list over one such name.
   expect(session.ctx.tools.get('subagent', session)).toBeDefined()
   expect(allow).not.toContain('subagent')

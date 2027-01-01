@@ -25,6 +25,7 @@ import {
   REVIEW_WAIT,
   SESSION_SCOPED_TOOLS,
   SWARM_SESSION_TOOLS,
+  TIMELINE_TOOLS,
   WORK_TOOLS,
   describeError,
   noWait,
@@ -215,10 +216,12 @@ export function reviewTicketOf(self: SessionsToolingHost, agent: Agent): Ticket 
  * used at all: it also holds the tools this Session registered in its own scope (`orchestrator_read`), which `restrict`
  * refuses to name — one such name in the list would throw for the whole list.
  * `tools` is empty for a subagent: the orchestrator tools are admitted to role Sessions only, so its allow list names none.
+ * `extras` names inherited tools outside WORK_TOOLS that this Session may also use (a maintenance Session's Timeline plan).
  */
-export function workOnly(self: SessionsToolingHost, agent: Agent, ticketId: string, tools: readonly string[] = []): (() => void)[] {
+export function workOnly(self: SessionsToolingHost, agent: Agent, ticketId: string, tools: readonly string[] = [],
+  extras: readonly string[] = []): (() => void)[] {
   const store = self.host.store
-  const allow = [...WORK_TOOLS.filter(name => inherited(agent, name)), ...tools]
+  const allow = [...WORK_TOOLS.filter(name => inherited(agent, name)), ...extras.filter(name => inherited(agent, name)), ...tools]
   return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
     const current = store.tickets.get(ticketId)
     return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
@@ -260,6 +263,8 @@ export async function decorateSession(self: SessionsToolingHost, agent: Agent): 
     //   一条前台命令挂不住本轮。
     // - web_search：dsh-web-guidance 的门阀要求每轮先调一次 web_search 才放行 read/pwsh/glob/grep；少了它
     //   review 会被锁在门外（2026-11-15 的「pwsh 与 read 全部被拒」就是这条）。
+    // - timeline_*：review 是写区域的工头，时间线任务树是它的计划面；工具由 profile 的全局时间线 bundle 注册，
+    //   inherited 命中。子代理（origin: subagent）由时间线插件自己 deny，不进这份 allow。
     // 裁掉的是：speaking preset 的人格/世界书/卡片组件（那是主会话的面，不是 review 的）。
     // `REVIEW_TOOLS` 现在注册在插件上下文，`restrict` 点得到它们，所以这几句 allow 既是「留下哪几个」也是「其余全裁掉」：
     // review 拿得到 verdict/review_history 靠的就是这里逐一点名（2026-12-11）。
@@ -272,7 +277,7 @@ export async function decorateSession(self: SessionsToolingHost, agent: Agent): 
     // 所以 `inherited` 命中、名字写进 allow 才有效。反过来，注册在 agent 自己 scope 的工具才点不动——
     // `restrict` 碰到它们抛 `unknown global tool`，整个 allow 连坐失败，所以这份名单一个 own 名字都不写。
     const own = [...REVIEW_TOOLS]
-    const allow = [...own, ...REVIEW_SESSION_TOOLS, ...SWARM_SESSION_TOOLS]
+    const allow = [...own, ...REVIEW_SESSION_TOOLS, ...SWARM_SESSION_TOOLS, ...TIMELINE_TOOLS]
       .filter(name => own.includes(name) || inherited(agent, name))
     binding.disposers.push(agent.ctx.tools.restrict({ allow }),
       agent.ctx.tools.guard(execution => noWait(execution, () => false, REVIEW_WAIT)))
@@ -366,8 +371,10 @@ export async function decorateSession(self: SessionsToolingHost, agent: Agent): 
       wakeSeat: (seatId, requestId, text) => wakeSeat(self, seatId, requestId, text) })) approvals(tool)
   } else {
     // An Executor Session keeps the profile's work tools it has, which DSH requires to be known, and the orchestrator
-    // tools it registered; its own tools are not masked.
-    binding.disposers.push(...workOnly(self, agent, ticket!.id, binding.tools))
+    // tools it registered; its own tools are not masked. A maintenance ticket has no review layer, so its Session is the
+    // foreman of its own plan and gets Timeline's planning tools; ordinary executors and subagents do not.
+    binding.disposers.push(...workOnly(self, agent, ticket!.id, binding.tools,
+      ticket!.maintenance ? TIMELINE_TOOLS : []))
   }
 }
 

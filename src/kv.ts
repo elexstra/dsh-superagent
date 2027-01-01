@@ -151,6 +151,12 @@ export interface ArchitectureSnapshot {
   unreadableFiles?: number
   /** A cap (the shared scan budget or a per-root one) cut this scan short: the totals are a lower bound. */
   truncated?: boolean
+  /**
+   * The source-configuration fingerprint the scan ran with (the configured roots, exclusions, catalog and archive
+   * directory, normalized and sorted): a snapshot written under another configuration is stale even inside the week,
+   * so a changed configuration rescans once. Absent on snapshots written before the field existed (also stale).
+   */
+  sources?: string
   /** The heaviest components by source lines, at most `ARCH_COMPONENT_TOP` of them. */
   components?: ArchitectureComponent[]
   /** How many components the scan measured in total, the ranking above being only its top. */

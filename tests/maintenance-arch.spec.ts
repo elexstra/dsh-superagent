@@ -902,3 +902,47 @@ describe('subtraction metrics and the delta against the previous snapshot', () =
     expect(clean['arch.deadExports']).toBeUndefined()
   })
 })
+
+describe('snapshot source fingerprint', () => {
+  it('reuses the snapshot under the same configuration, rescans when it changes and treats an old snapshot as stale', async () => {
+    const files = tree({ 'v/src/a.ts': moduleOf(10), 'extra/one/index.ts': moduleOf(20), 'extra/two/index.ts': moduleOf(30) })
+    await architectureMetrics(store, { sourceDir: 'v/src', files, lagSamples: [], now: at(NOW) })
+    const saved = store.get<{ at: string; sources?: string }>(KV.maintenance.architecture)!
+    expect(saved.sources).toBeTypeOf('string')
+    expect(saved.sources).toContain('v/src')
+    // The same configuration inside the week: the snapshot is reused and nothing is read.
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', files, lagSamples: [], now: plusDays(1) })
+    expect(files.reads).toEqual([])
+    expect(store.get<{ at: string }>(KV.maintenance.architecture)!.at).toBe(saved.at)
+    // A new component root changes the fingerprint: one scan and the new fingerprint is stored.
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], files, lagSamples: [], now: plusDays(2) })
+    const rooted = store.get<{ at: string; sources?: string }>(KV.maintenance.architecture)!
+    expect(rooted.at).toBe(plusDays(2).toISOString())
+    expect(rooted.sources).not.toBe(saved.sources)
+    expect(files.reads).toContain('extra/one/index.ts')
+    // A catalog path (or an exclusion or the archive directory) changes it too; list order does not.
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], catalogPath: 'catalog.json', files,
+      lagSamples: [], now: plusDays(3) })
+    const catalogued = store.get<{ at: string; sources?: string }>(KV.maintenance.architecture)!
+    expect(catalogued.at).toBe(plusDays(3).toISOString())
+    expect(catalogued.sources).toContain('catalog.json')
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], catalogPath: 'catalog.json',
+      excludePatterns: ['x', 'y'], files, lagSamples: [], now: plusDays(3) })
+    // The new exclusion list is a new configuration: one scan. The same list in another order is the same fingerprint.
+    expect(files.reads.length).toBeGreaterThan(0)
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], catalogPath: 'catalog.json',
+      excludePatterns: ['y', 'x'], files, lagSamples: [], now: plusDays(3) })
+    expect(store.get<{ at: string }>(KV.maintenance.architecture)!.at).toBe(plusDays(3).toISOString())
+    expect(files.reads).toEqual([])
+    // A snapshot stored before the field existed carries no fingerprint: it rescans once and gains one.
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: NOW, maxModuleLines: 400 }))
+    const legacy = tree({ 'v/src/a.ts': moduleOf(120) })
+    const rescanned = await architectureMetrics(store, { sourceDir: 'v/src', files: legacy, lagSamples: [], now: at(NOW) })
+    expect(rescanned['arch.maxModuleLines']).toBe(120)
+    expect(store.get<{ sources?: string }>(KV.maintenance.architecture)!.sources).toBeTypeOf('string')
+  })
+})

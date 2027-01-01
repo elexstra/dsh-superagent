@@ -893,6 +893,18 @@ const scannable = (sources: ArchSources): boolean => sources.sourceDir !== undef
   || (sources.componentRoots?.length ?? 0) > 0
 
 /**
+ * The deterministic configuration fingerprint of one scan's sources: the roots, the exclusions, the catalog path and
+ * the archive directory, empty values normalized and the lists deduplicated and sorted. No clock and no environment
+ * enters it, so the same configuration always yields the same string and a changed configuration a different one.
+ */
+function sourcesFingerprint(sources: ArchSources): string {
+  const list = (values: readonly string[] | undefined): string[] => [...new Set((values ?? []).filter(value => value !== ''))].sort()
+  return JSON.stringify({ sourceDir: sources.sourceDir ?? '', pluginDir: sources.pluginDir ?? '',
+    componentRoots: list(sources.componentRoots), excludePatterns: list(sources.excludePatterns),
+    catalogPath: sources.catalogPath ?? '', bundleArchiveDir: sources.bundleArchiveDir ?? '' })
+}
+
+/**
  * The day's architecture metrics: rescans at most once a week (a snapshot younger than `ARCH_SNAPSHOT_TTL_MS` is
  * reused as is), keeps the weekly totals and the growth streak in KV, and adds the live readings (round time, event
  * loop delay, idle polling) from the sources it was given. Keys with no source or a zero reading stay absent.
@@ -908,8 +920,10 @@ export async function architectureMetrics(store: Pick<Store, 'get' | 'set'>, sou
   let snapshot = store.get<ArchitectureSnapshot>(KV.maintenance.architecture)
   if (scannable(sources)) {
     const age = snapshot ? ageOf(snapshot.at) : Number.NaN
+    // 配置指纹：当前来源配置与快照写入时不同（旧快照没有该字段）即视为过期，同一配置在周内仍复用快照。
+    const configured = sourcesFingerprint(sources)
     // 坏掉的 at（Date.parse 为 NaN）与过期快照一样重扫：NaN >= TTL 是 false，不能让它被永久复用。
-    const stale = !snapshot || !Number.isFinite(age) || age >= ARCH_SNAPSHOT_TTL_MS
+    const stale = !snapshot || !Number.isFinite(age) || age >= ARCH_SNAPSHOT_TTL_MS || snapshot.sources !== configured
     // 扫描失败只丢 arch 键，不让当天的整行遥测跟着失败（逐文件的 I/O 错误已在 scanRoot 里容错并计入 unreadable）。
     if (stale) snapshot = await scanAndStore(store, sources, now) ?? snapshot
   }
@@ -966,7 +980,8 @@ async function scanAndStore(store: Pick<Store, 'get' | 'set'>, sources: ArchSour
   const growthStreak = scan.truncated ? previous?.growthStreak ?? 0
     : previous && scan.lines > previous.sourceLines && scan.files >= previous.sourceFiles ? previous.growthStreak + 1 : 0
   const netLineDelta = previous && !scan.truncated ? scan.lines - previous.sourceLines : undefined
-  const snapshot: ArchitectureSnapshot = { at: now.toISOString(), sourceFiles: scan.files, sourceLines: scan.lines, maxModuleLines: scan.maxModuleLines,
+  const snapshot: ArchitectureSnapshot = { at: now.toISOString(), sources: sourcesFingerprint(sources),
+    sourceFiles: scan.files, sourceLines: scan.lines, maxModuleLines: scan.maxModuleLines,
     ...scan.largestModule === undefined ? {} : { largestModule: scan.largestModule }, largeModules: scan.largeModules,
     duplicateGroups: scan.duplicateGroups, ...scan.duplicateSample === undefined ? {} : { duplicateSample: scan.duplicateSample },
     ...scan.unreadable ? { unreadableFiles: scan.unreadable } : {}, growthStreak,

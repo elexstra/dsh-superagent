@@ -655,7 +655,8 @@ describe('components, dead exports and orphan files', () => {
       'repo/tsconfig.json': json({ include: ['src'], files: ['src/declared.ts'] }),
       // A mount point of the composition config is an entry: excluded from both readings.
       'repo/cordis.patch.yml': 'plugins:\n  - ./src/mounted.ts\n',
-      'repo/src/index.ts': ["import { helper } from './helper.js'", "import { featureValue } from './feature'",
+      // `require` rather than an `import ... from` literal: the docs spec scans every test for relative `from` paths.
+      'repo/src/index.ts': ["const { helper } = require('./helper.js')", "const { featureValue } = require('./feature')",
         'export const entry = helper() + featureValue'].join('\n'),
       'repo/src/helper.ts': ['export function helper() { return 1 }', 'export function unusedHelper() { return 2 }'].join('\n'),
       'repo/src/orphan.ts': 'export const lonely = 1',
@@ -664,7 +665,7 @@ describe('components, dead exports and orphan files', () => {
       'repo/src/tested.ts': ['export const usedByTest = 4', 'export const neverUsed = 5'].join('\n'),
       'repo/src/feature/index.ts': 'export function featureValue() { return 6 }',
       // A test file's own exports are not judged dead, and a name it imports is used.
-      'repo/src/sample.spec.ts': ["import { usedByTest } from './tested.js'", 'export const specHelper = usedByTest'].join('\n'),
+      'repo/src/sample.spec.ts': ["const { usedByTest } = require('./tested.js')", 'export const specHelper = usedByTest'].join('\n'),
       'repo/src/tests/inner.spec.ts': 'export const innerDead = 7',
       // A declaration file is never scanned, so its exports cannot be counted dead.
       'repo/src/types.d.ts': 'export const ghost = 8',

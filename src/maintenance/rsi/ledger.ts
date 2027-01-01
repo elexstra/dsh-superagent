@@ -44,8 +44,11 @@ export class RsiLedger {
     return proposalView(record, linked?.ended?.outcome)
   }
 
-  /** Every proposal, newest first. */
-  list(): MaintenanceProposalView[] { return this.records().map(record => this.viewOf(record)) }
+  /** Every proposal, highest net-yield priority first, then newest first: the focus is the top one to three. */
+  list(): MaintenanceProposalView[] {
+    return this.records().map(record => this.viewOf(record))
+      .sort((left, right) => (right.priorityScore ?? 0) - (left.priorityScore ?? 0) || right.createdAt.localeCompare(left.createdAt))
+  }
 
   /** One proposal by id, or undefined. */
   get(proposalId: string): MaintenanceProposalView | undefined {

@@ -257,7 +257,9 @@ export class RsiCycle extends RsiLedger {
       hypothesis: `${assessment.sheetIds.length} 张已存档巡检单里识别出 ${paths.length} 条可落地优化路径（${anchor}），打包成一张 RSI 任务包。`,
       evidence: paths.map(path => `[${path.severity}${path.risk ? `/${path.risk}` : ''}] ${path.fingerprint} 命中 ${path.occurrences}/${assessment.sheetIds.length}：${path.evidence}`).join('\n'),
       expectedDelta: assessment.expectedDelta, risk: assessment.risk ?? 'low', status: 'sent', baselineMetrics: assessment.baselineMetrics,
-      createdAt: at, sentAt: at, ...pathFingerprints.length ? { pathFingerprints } : {},
+      createdAt: at, sentAt: at, ...pathFingerprints.length ? { pathFingerprints } : {}, source: 'rsi',
+      ...paths.some(path => path.priorityScore !== undefined)
+        ? { priorityScore: Math.max(...paths.map(path => path.priorityScore ?? 0)) } : {},
       ...injectedTriggerId ? { injectedTriggerId } : {}, ...assessment.external ? { pointer: 'ticket' as const } : {} }
     this.host.store.maintenance.proposals.save(proposal)
     this.host.store.maintenance.rsiBatches.save({ ...assessment, status: 'dispatched', proposalId, dispatchedAt: at,

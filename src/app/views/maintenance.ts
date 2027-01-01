@@ -1,5 +1,6 @@
 /** Maintenance page projections: the probe findings of an inspection, telemetry windows, RSI proposals, the maintenance-only ticket list, and the front hall's contract mailbox. */
 import { CONTRACT_NEXT, maintenanceTicket, type ContractEnvelope, type ContractStatus, type Ticket, type TicketOutcome } from '../../core/index.ts'
+import type { ArchitectureRepoClass } from '../../kv.ts'
 import { METRICS, metricDirection, windowMetrics, type MetricDirection, type MetricSpec, type RsiDimension } from '../../maintenance/telemetry.ts'
 import { newestFirst, page, snapshot, type ViewHost } from './records.ts'
 import { ticketRow, type TicketListView } from './tickets.ts'
@@ -91,6 +92,26 @@ export interface MaintenanceSheetView {
   rsiBatchId?: string | null
   errors: string[]
 }
+/**
+ * The four stable evaluation axes (卷宗模块 3): code and plugin anti-bloat, runtime performance and cost, flow
+ * throughput and waste, and the conversion of external evolution. Every rule and proposal belongs to exactly one.
+ */
+export type MaintenanceAxis = 'anti_bloat' | 'perf_cost' | 'flow_waste' | 'external_conversion'
+/** What kind of change one proposal asks for. */
+export type MaintenanceProposalKind = 'perf_optimize' | 'code_prune' | 'plugin_slim' | 'flow_fix'
+/** The unit of a quantified reduction target. */
+export type MaintenanceSavingKind = 'lines' | 'ms' | 'chars' | 'count' | 'mb'
+/** One quantified reduction target: the reading a change moves and the hard numbers before and after it. */
+export interface MaintenanceSavings {
+  kind: MaintenanceSavingKind
+  /** The telemetry or snapshot reading it moves (a `METRICS` key when there is one). */
+  metric?: string
+  /** The reading now and the target after the change. */
+  from: number
+  to: number
+  /** How much the change is expected to save (the non-negative reduction `from - to`). */
+  amount: number
+}
 /** One path as a batch merged it: how many sheets hit it, which ones, the baseline its rule read, and how it is trending. */
 export interface MaintenanceBatchPath extends MaintenanceOptimizationPath {
   occurrences: number
@@ -103,6 +124,18 @@ export interface MaintenanceBatchPath extends MaintenanceOptimizationPath {
   risk?: 'low' | 'medium' | 'high'
   /** The weekly architecture snapshot a path was drawn from, when it has one: its cool-down is scoped by it. */
   snapshotAt?: string
+  /** The stable evaluation axis the path belongs to (卷宗模块 3). */
+  axis?: MaintenanceAxis
+  /** What kind of change the path asks for. */
+  proposalKind?: MaintenanceProposalKind
+  /** The component the change would land in: the kernel name or a scanned component's name. */
+  targetComponent?: string
+  /** How that component may be changed (`own_public` / `local_bundle` / `upstream_pr_eligible` / `third_party_readonly`). */
+  repoClass?: ArchitectureRepoClass
+  /** The quantified reduction target, when the path can state one. */
+  savings?: MaintenanceSavings
+  /** Deterministic net-yield priority: severity x over-line x component weight x saving yield. */
+  priorityScore?: number
 }
 /** One path an assessment left out, and why: the audit trail that keeps a missing path explainable. */
 export interface MaintenanceDroppedPath {
@@ -332,6 +365,24 @@ export interface MaintenanceProposalView {
   withdrawn?: { at: string; rollbackId: string; reason: string }
   /** Set when a person's terminal verdict on the assessment overruled this proposal's automatic one (kept as history). */
   overruled?: { status: MaintenanceProposalVerdict; by: 'rejected' | 'dismissed'; batchId: string; at: string }
+  /** The stable evaluation axis the proposal belongs to (卷宗模块 3). */
+  axis?: MaintenanceAxis
+  /** What kind of change the proposal asks for. */
+  proposalKind?: MaintenanceProposalKind
+  /** The component the change lands in: the kernel name or a scanned component's name. */
+  targetComponent?: string
+  /** How that component may be changed (`own_public` / `local_bundle` / `upstream_pr_eligible` / `third_party_readonly`). */
+  repoClass?: ArchitectureRepoClass
+  /** The quantified reduction target, when the proposal can state one. */
+  savings?: MaintenanceSavings
+  /** Deterministic net-yield priority: severity x over-line x component weight x saving yield. */
+  priorityScore?: number
+  /** Where the record came from: a rule id, `intake` for the external bridge, or another source id. */
+  source?: string
+  /** What the change can remove (static pruning / cleanup), when it is a subtraction proposal. */
+  cleanup?: string
+  /** The savings the proposal declares: the observable metric key and the expected amount (external intake uses it too). */
+  expectedSavings?: { metric?: string; kind?: MaintenanceSavingKind; current?: number; target?: number; amount?: number }
 }
 /**
  * 契约状态的分组顺序：直接取状态迁移表的键序（open → awaiting_owner → answered → expired → superseded），

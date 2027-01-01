@@ -4,20 +4,23 @@
  */
 import { followupPool } from '../../core/index.ts'
 import { LIMITS } from '../../limits.ts'
+import type { ArchitectureComponent, ArchitectureRepoClass, ArchitectureSnapshot } from '../../kv.ts'
 import type { PrefixRole } from '../../app/tax.ts'
-import type { MaintenanceProbeFinding } from '../../app/views/maintenance.ts'
+import type { MaintenanceAxis, MaintenanceProbeFinding, MaintenanceProposalKind, MaintenanceSavings } from '../../app/views/maintenance.ts'
 import { weekStamp } from '../architecture.ts'
 import { windowMetrics } from '../telemetry.ts'
 import { share } from '../summary.ts'
-import { ARCH_DUPLICATE_GROUPS, ARCH_DUPLICATE_MIN_LINES, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS,
-  ARCH_IDLE_THREAD_WINDOW_MS, ARCH_LARGE_MODULES, ARCH_LARGE_MODULE_LINES, ARCH_MAX_MODULE_LINES, ARCH_MAX_PATHS, ARCH_ROUND_MS,
-  CONTEXT_ASSIGNMENTS_MEDIAN, CONTEXT_COMPACTIONS, FOLLOWUP_BACKLOG, MODEL_ERROR_SHARE, REVIEW_RETURN_RATE, RSI_MIN_SAMPLES,
-  RSI_RECURRENCE_WINDOW_MS, STAGE_CLOSE_LAG_MIN, STAGE_WORK_P90_MIN, SWARM_NUDGE_HOTSPOT, SWARM_OUTPUT_RATIO, TAX_PRESSURE,
+import { ARCH_DEAD_EXPORTS, ARCH_DUPLICATE_GROUPS, ARCH_DUPLICATE_MIN_LINES, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK,
+  ARCH_IDLE_POLLED_THREADS, ARCH_IDLE_THREAD_WINDOW_MS, ARCH_LARGE_MODULES, ARCH_LARGE_MODULE_LINES, ARCH_MAX_MODULE_LINES,
+  ARCH_MAX_PATHS, ARCH_NET_LINE_GROWTH, ARCH_ORPHAN_FILES, ARCH_UNUSED_BUNDLES, CONTEXT_ASSIGNMENTS_MEDIAN, CONTEXT_COMPACTIONS,
+  FOLLOWUP_BACKLOG, INTAKE_LANDING_RATE, MODEL_ERROR_SHARE, PERF_DB_MB, PERF_HEAP_MB, PERF_RELOAD_MS, PERF_ROUND_MIN_SAMPLES,
+  PERF_ROUND_P90_MS, PERF_RSS_MB, REVIEW_RETURN_RATE, RSI_MIN_SAMPLES, RSI_RECURRENCE_WINDOW_MS, STAGE_CLOSE_LAG_MIN,
+  STAGE_WORK_P90_MIN, SURFACE_ZERO_CALL_MIN, SWARM_NUDGE_HOTSPOT, SWARM_OUTPUT_RATIO, SWARM_RECLAIMS_HOTSPOT, TAX_PRESSURE,
   TOOL_FAILURE_SHARE } from '../thresholds.ts'
 import { OUTBOX_FAILURES, UNAVAILABLE_RATE } from './constants.ts'
 import { archLine, archSnapshotStale, currentArchValues } from './dimensions.ts'
-import { classOfFingerprint, riskOfPath } from './paths.ts'
-import type { RsiContext, RsiRule } from './types.ts'
+import { classOfFingerprint, KERNEL_COMPONENT, modifiableComponent, priorityScoreOf, prMandateOf, riskOfPath } from './paths.ts'
+import type { RsiContext, RsiRule, RsiRuleMeta, RsiRuleOutput } from './types.ts'
 
 /** The span the rate rules judge on: longer than the panel's 7-day window, so one bad day is not a rate. */
 const RULE_WINDOW_DAYS = 30
@@ -182,12 +185,14 @@ const reworkRoots: RsiRule = { id: 'rework.roots', run(context) {
     baselineMetrics: { 'rework.returned': returned, 'reviews.passed': passed, 'rework.reopened': reopened } }]
 } }
 
-/** 维3：写域冲突、续跑提醒热点或产出比过低，任一成立就先调拆单粒度与写域隔离。 */
+/** 维3：写域冲突、续跑提醒热点或产出比过低，任一成立就先调拆单粒度与写域隔离。回收越线时由 swarm.reclaims 立项，这里让开。 */
 const swarmEfficiency: RsiRule = { id: 'swarm.efficiency', run(context) {
   const conflicts = total(context, 'swarm.writeConflicts'), nudges = newest(context, 'swarm.nudges'), ratio = newest(context, 'swarm.outputRatio')
+  // 回收已经越线时由 swarm.reclaims 单独立项：同批续跑提醒不再重复开一张同因提案。
+  const nudgesHot = nudges.value >= SWARM_NUDGE_HOTSPOT && newest(context, 'swarm.reclaims').value < SWARM_RECLAIMS_HOTSPOT
   const thin = ratio.value > 0 && ratio.value < SWARM_OUTPUT_RATIO
-  if (!conflicts && nudges.value < SWARM_NUDGE_HOTSPOT && !thin) return []
-  const why = [conflicts ? `写域重叠冲突 ${conflicts} 次` : '', nudges.value >= SWARM_NUDGE_HOTSPOT ? `续跑提醒 ${nudges.value} 次` : '',
+  if (!conflicts && !nudgesHot && !thin) return []
+  const why = [conflicts ? `写域重叠冲突 ${conflicts} 次` : '', nudgesHot ? `续跑提醒 ${nudges.value} 次` : '',
     thin ? `产出比 ${share(ratio.value)} 低于 ${share(SWARM_OUTPUT_RATIO)}` : ''].filter(Boolean).join('、')
   return [{ fingerprint: 'board:efficiency', target: '蜂群拆单粒度与写域隔离（src/swarm/scheduler.ts、src/swarm/board.ts 的 writePaths）',
     hypothesis: `${why}：席位在互相踩写域或反复被推同一张卡；先调拆单粒度与写域模板，再看席位配比。`,
@@ -254,6 +259,17 @@ interface ArchCandidate {
   evidence: string
   expectedDelta: string
   baseline: Record<string, number>
+  axis?: MaintenanceAxis
+  proposalKind?: MaintenanceProposalKind
+  targetComponent?: string
+  repoClass?: ArchitectureRepoClass
+  savings?: MaintenanceSavings
+  overLine?: number
+}
+
+/** The component carrying the most of one subtraction reading (dead exports / orphan files): the sample's owner. */
+function heaviestComponent(snapshot: ArchitectureSnapshot, field: 'deadExports' | 'orphanFiles'): ArchitectureComponent | undefined {
+  return [...snapshot.components ?? []].sort((left, right) => right[field] - left[field] || left.name.localeCompare(right.name))[0]
 }
 
 /**
@@ -272,7 +288,7 @@ const archOptimize: RsiRule = { id: 'arch.optimize', run(context) {
   const largeModules = values['arch.largeModules'] ?? snapshot.largeModules
   const duplicates = values['arch.duplicateGroups'] ?? snapshot.duplicateGroups
   const growth = values['arch.growthStreak'] ?? snapshot.growthStreak
-  const lag = values['arch.eventLoopLagP90Ms'], round = values['arch.maintenanceRoundMs'], idle = values['arch.idlePolledThreads']
+  const lag = values['arch.eventLoopLagP90Ms'], idle = values['arch.idlePolledThreads']
   const modulePath = snapshot.largestModule ?? 'src/maintenance/rsi.ts'
   const candidates: ArchCandidate[] = []
   if (moduleLines >= archLine('module-lines')) candidates.push({ kind: 'module-lines', weight: moduleLines / ARCH_MAX_MODULE_LINES, target: modulePath,
@@ -298,12 +314,59 @@ const archOptimize: RsiRule = { id: 'arch.optimize', run(context) {
     target: 'src/maintenance/scheduling.ts',
     symptom: `事件循环延迟 P90 ${lag}ms（线 ${ARCH_EVENT_LOOP_LAG_P90_MS}ms）：维护轮与请求在同一循环上互相卡，长循环要先让出。`,
     evidence: `近 ${RULE_WINDOW_DAYS} 日 arch.eventLoopLagP90Ms=${lag}（setImmediate 偏差的 P90），阈值 ${ARCH_EVENT_LOOP_LAG_P90_MS}`,
-    expectedDelta: `事件循环延迟 P90 ${lag}ms → ≤${ARCH_EVENT_LOOP_LAG_P90_MS}ms`, baseline: { 'arch.eventLoopLagP90Ms': lag } })
-  if (round !== undefined && round >= archLine('round-time')) candidates.push({ kind: 'round-time', weight: round / ARCH_ROUND_MS,
-    target: 'src/maintenance/service.ts',
-    symptom: `维护轮耗时 ${round}ms（线 ${ARCH_ROUND_MS}ms）：一轮体检占住循环太久，先减轮内阻塞再谈频率。`,
-    evidence: `近 ${RULE_WINDOW_DAYS} 日 arch.maintenanceRoundMs=${round}，阈值 ${ARCH_ROUND_MS}`,
-    expectedDelta: `维护轮耗时 ${round}ms → ≤${ARCH_ROUND_MS}ms`, baseline: { 'arch.maintenanceRoundMs': round } })
+    expectedDelta: `事件循环延迟 P90 ${lag}ms → ≤${ARCH_EVENT_LOOP_LAG_P90_MS}ms`, baseline: { 'arch.eventLoopLagP90Ms': lag },
+    axis: 'perf_cost', proposalKind: 'perf_optimize', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
+    savings: { kind: 'ms', metric: 'arch.eventLoopLagP90Ms', from: lag, to: ARCH_EVENT_LOOP_LAG_P90_MS,
+      amount: Math.max(0, lag - ARCH_EVENT_LOOP_LAG_P90_MS) }, overLine: lag / ARCH_EVENT_LOOP_LAG_P90_MS })
+  // 单点 arch.maintenanceRoundMs 不再立项（一次毛刺会误报）：维护轮耗时由 perf.roundP90Ms 在足够样本时由
+  // perf.overhead 规则判定，这里只保留其它架构维度。
+  // 减法与反熵增候选（卷宗模块 1）：死导出、孤儿文件、闲置包与净行数差都取自同一份快照，样例直指 file:symbol / 文件 / 包名。
+  const dead = snapshot.deadExports ?? 0
+  const deadOwner = heaviestComponent(snapshot, 'deadExports')
+  if (dead >= archLine('dead-exports') && modifiableComponent(deadOwner?.repoClass)) {
+    const sample = snapshot.deadExportSamples?.[0]
+    const lead = snapshot.deadExportSamples?.slice(0, 3).map(item => `${item.file}:${item.symbol}`).join('、') ?? '无样例'
+    candidates.push({ kind: 'dead-exports', weight: dead / ARCH_DEAD_EXPORTS, target: sample?.file ?? modulePath,
+      symptom: `${dead} 个具名导出在组件内没有任何其他源码引用（线 ${ARCH_DEAD_EXPORTS}）：死导出只增不减，先删最重的几处（如 ${sample ? `${sample.file}:${sample.symbol}` : '快照样例'}）。`,
+      evidence: `架构快照 ${snapshot.at}（${week}）：arch.deadExports=${dead}（阈值 ${ARCH_DEAD_EXPORTS}），样例 ${lead}`,
+      expectedDelta: `死导出 ${dead} → 0（先删样例点名的导出）`, baseline: { 'arch.deadExports': dead },
+      axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: deadOwner?.name ?? KERNEL_COMPONENT,
+      repoClass: deadOwner?.repoClass ?? 'own_public',
+      savings: { kind: 'count', metric: 'arch.deadExports', from: dead, to: 0, amount: dead }, overLine: dead / ARCH_DEAD_EXPORTS })
+  }
+  const orphans = snapshot.orphanFiles ?? 0
+  const orphanOwner = heaviestComponent(snapshot, 'orphanFiles')
+  if (orphans >= archLine('orphan-files') && modifiableComponent(orphanOwner?.repoClass)) {
+    const sample = snapshot.orphanFileSamples?.[0]
+    const lead = snapshot.orphanFileSamples?.slice(0, 3).join('、') ?? '无样例'
+    candidates.push({ kind: 'orphan-files', weight: orphans / ARCH_ORPHAN_FILES, target: sample ?? modulePath,
+      symptom: `${orphans} 个源码文件既不是入口、也没有被同组件任何文件引用（线 ${ARCH_ORPHAN_FILES}）：孤儿文件只增不减，先清样例点名的文件。`,
+      evidence: `架构快照 ${snapshot.at}（${week}）：arch.orphanFiles=${orphans}（阈值 ${ARCH_ORPHAN_FILES}），样例 ${lead}`,
+      expectedDelta: `孤儿文件 ${orphans} → 0（先清样例点名的文件）`, baseline: { 'arch.orphanFiles': orphans },
+      axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: orphanOwner?.name ?? KERNEL_COMPONENT,
+      repoClass: orphanOwner?.repoClass ?? 'own_public',
+      savings: { kind: 'count', metric: 'arch.orphanFiles', from: orphans, to: 0, amount: orphans }, overLine: orphans / ARCH_ORPHAN_FILES })
+  }
+  const unused = snapshot.unusedBundles ?? 0
+  if (unused >= archLine('unused-bundles')) {
+    const samples = snapshot.unusedBundleSamples ?? []
+    candidates.push({ kind: 'unused-bundles', weight: unused / ARCH_UNUSED_BUNDLES,
+      target: samples[0] ?? '配置的组件存档目录（bundleArchiveDir）',
+      symptom: `${unused} 个已存档的组件包没有被当前 profile 挂载（线 ${ARCH_UNUSED_BUNDLES}）：先盘点再决定是否移出存档，不自动删除任何文件。`,
+      evidence: `架构快照 ${snapshot.at}（${week}）：arch.unusedBundles=${unused}（阈值 ${ARCH_UNUSED_BUNDLES}），Top ${samples.slice(0, 5).join('、') || '无名称'}`,
+      expectedDelta: `闲置包 ${unused} → 0（移出存档或删除清单由人复核）`, baseline: { 'arch.unusedBundles': unused },
+      axis: 'anti_bloat', proposalKind: 'plugin_slim', targetComponent: samples[0] ?? KERNEL_COMPONENT, repoClass: 'local_bundle',
+      savings: { kind: 'count', metric: 'arch.unusedBundles', from: unused, to: 0, amount: unused }, overLine: unused / ARCH_UNUSED_BUNDLES })
+  }
+  const delta = snapshot.netLineDelta ?? 0
+  if (delta >= archLine('net-growth')) {
+    candidates.push({ kind: 'net-growth', weight: delta / ARCH_NET_LINE_GROWTH, target: modulePath,
+      symptom: `相对上一份快照净增 ${delta} 行（线 ${ARCH_NET_LINE_GROWTH} 行）：只加不删的演进持续变贵，先做一轮净删减。`,
+      evidence: `架构快照 ${snapshot.at}（${week}）：arch.netLineDelta=+${delta}（阈值 ${ARCH_NET_LINE_GROWTH}），当前 ${snapshot.sourceFiles} 文件 / ${snapshot.sourceLines} 行`,
+      expectedDelta: `净行数差 +${delta} → ≤0（净删减 ≥${delta} 行）`, baseline: { 'arch.netLineDelta': delta },
+      axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
+      savings: { kind: 'lines', metric: 'arch.netLineDelta', from: delta, to: 0, amount: delta }, overLine: delta / ARCH_NET_LINE_GROWTH })
+  }
   if (idle !== undefined && idle >= archLine('idle-polling')) candidates.push({ kind: 'idle-polling', weight: idle / ARCH_IDLE_POLLED_THREADS,
     target: 'src/sources/poll.ts',
     symptom: `${idle} 个线程仍被订阅却 7 天没有新触发（线 ${ARCH_IDLE_POLLED_THREADS}）：轮询在为空线程付钱。`,
@@ -319,10 +382,175 @@ const archOptimize: RsiRule = { id: 'arch.optimize', run(context) {
     const fingerprint = `arch:optimize:${week}:${candidate.kind}`
     const risk = riskOfPath({ fingerprint, symptom: candidate.symptom, suggestedPath: candidate.target })
     return { fingerprint, target: candidate.target, hypothesis: candidate.symptom, evidence: candidate.evidence,
-      expectedDelta: candidate.expectedDelta, risk, baselineMetrics: candidate.baseline, snapshotAt: snapshot.at }
+      expectedDelta: candidate.expectedDelta, risk, baselineMetrics: candidate.baseline, snapshotAt: snapshot.at,
+      ...candidate.axis === undefined ? {} : { axis: candidate.axis },
+      ...candidate.proposalKind === undefined ? {} : { proposalKind: candidate.proposalKind },
+      ...candidate.targetComponent === undefined ? {} : { targetComponent: candidate.targetComponent },
+      ...candidate.repoClass === undefined ? {} : { repoClass: candidate.repoClass },
+      ...candidate.savings === undefined ? {} : { savings: candidate.savings },
+      ...candidate.overLine === undefined ? {} : { overLine: candidate.overLine } }
   })
 } }
 
+/** Where each slow stage of a maintenance round is fixed, for the perf rule's attribution. */
+const STAGE_TARGET: Record<string, string> = {
+  inspectProbesMs: 'src/maintenance/inspector.ts 的探针与 src/maintenance/service.ts 的探针阶段',
+  archScanMs: 'src/maintenance/architecture.ts 的扫描预算与批大小',
+  metricsMs: 'src/maintenance/telemetry.ts 的 recordMetrics 与 src/app/store.ts 的汇总查询',
+  rsiCycleMs: 'src/maintenance/rsi/engine.ts 与 cycle.ts 的评估与合并',
+}
+
+/**
+ * 维7 运行时性能（perf_cost）：维护轮耗时不看单点末值，只看当日足够样本的 P90（少于
+ * `PERF_ROUND_MIN_SAMPLES` 个样本不判，杜绝一轮毛刺误报），并按最近一轮的分阶段耗时指出最慢阶段；
+ * 进程/存储占用与热重载耗时各自越线时单独立项。
+ */
+const perfOverhead: RsiRule = { id: 'perf.overhead', run(context) {
+  const out: RsiRuleOutput[] = []
+  const p90 = newest(context, 'perf.roundP90Ms'), samples = newest(context, 'perf.roundSamples')
+  if (samples.value >= PERF_ROUND_MIN_SAMPLES && p90.value >= PERF_ROUND_P90_MS) {
+    const stages = context.perf?.stages
+    const stage = context.perf?.slowestStage
+    const slowest = stage === undefined ? undefined : stages?.[stage]
+    const where = stage === undefined ? '最慢阶段未记录' : `最慢阶段 ${stage} ${Math.round(slowest ?? 0)}ms`
+    const target = stage === undefined ? 'src/maintenance/service.ts 的维护轮' : STAGE_TARGET[stage] ?? KERNEL_COMPONENT
+    out.push({ fingerprint: 'perf:round-p90', target,
+      hypothesis: `当日 ${samples.value} 轮慢通道维护轮耗时 P90 ${p90.value}ms（线 ${PERF_ROUND_P90_MS}ms）：先压 ${where}，再谈降低巡检频率。`,
+      evidence: `近 ${RULE_WINDOW_DAYS} 日 perf.roundP90Ms=${p90.value}（样本 ${samples.value} ≥ ${PERF_ROUND_MIN_SAMPLES}，取自 ${p90.day}；阈值 ${PERF_ROUND_P90_MS}ms）`
+        + (stages === undefined ? '' : `；分阶段 ${Object.entries(stages).map(([name, ms]) => `${name}=${Math.round(ms)}ms`).join('、')}`),
+      expectedDelta: `维护轮 P90 ${p90.value}ms → ≤${PERF_ROUND_P90_MS}ms（${where}）`,
+      risk: 'low', baselineMetrics: { 'perf.roundP90Ms': p90.value, 'perf.roundSamples': samples.value },
+      axis: 'perf_cost', proposalKind: 'perf_optimize', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
+      savings: { kind: 'ms', metric: 'perf.roundP90Ms', from: p90.value, to: PERF_ROUND_P90_MS, amount: Math.max(0, p90.value - PERF_ROUND_P90_MS) },
+      overLine: p90.value / PERF_ROUND_P90_MS })
+  }
+  const occupancy: { name: string; metric: string; line: number; kind: MaintenanceSavings['kind']; target: string }[] = [
+    { name: 'rss', metric: 'perf.rssMb', line: PERF_RSS_MB, kind: 'mb', target: 'src/maintenance/telemetry.ts 与进程常驻对象（缓存、会话表）' },
+    { name: 'heap', metric: 'perf.heapUsedMb', line: PERF_HEAP_MB, kind: 'mb', target: 'src/maintenance/telemetry.ts 与进程内缓存' },
+    { name: 'db', metric: 'perf.dbSizeMb', line: PERF_DB_MB, kind: 'mb', target: 'src/app/store.ts 的保留上限与清理' },
+    { name: 'reload', metric: 'perf.reloadMs', line: PERF_RELOAD_MS, kind: 'ms', target: 'src/app/runtime.ts 的初始化与 src/app/sessions.ts 的恢复' },
+  ]
+  for (const item of occupancy) {
+    const reading = newest(context, item.metric)
+    if (!reading.value || reading.value < item.line) continue
+    out.push({ fingerprint: `perf:${item.name}`, target: item.target,
+      hypothesis: `${item.metric}=${reading.value}（线 ${item.line}，取自 ${reading.day}）：占用的资源只涨不降，先查常驻对象与保留上限。`,
+      evidence: `近 ${RULE_WINDOW_DAYS} 日 ${item.metric}=${reading.value}（阈值 ${item.line}，取自 ${reading.day}）`,
+      expectedDelta: `${item.metric} ${reading.value} → ≤${item.line}`, risk: 'low', baselineMetrics: { [item.metric]: reading.value },
+      axis: 'perf_cost', proposalKind: 'perf_optimize', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
+      savings: { kind: item.kind, metric: item.metric, from: reading.value, to: item.line, amount: Math.max(0, reading.value - item.line) },
+      overLine: reading.value / item.line })
+  }
+  return out
+} }
+
+/** 维3 蜂群异常回收门禁：回收重试越线时单独立项（同批续跑提醒由 swarm.efficiency 让开，不重复开单）。 */
+const swarmReclaims: RsiRule = { id: 'swarm.reclaims', run(context) {
+  const reclaims = newest(context, 'swarm.reclaims')
+  if (reclaims.value < SWARM_RECLAIMS_HOTSPOT) return []
+  return [{ fingerprint: 'swarm:reclaims',
+    target: '蜂群调度器的重试回收（src/swarm/scheduler.ts 的 retries、src/executor/dsh.ts 的唤醒与恢复）',
+    hypothesis: `看板调度器累计回收重试 ${reclaims.value} 次（线 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}）：席位被反复回收重派，先查中断与重启的根因再谈派发策略。`,
+    evidence: `近 ${RULE_WINDOW_DAYS} 日 swarm.reclaims=${reclaims.value}（阈值 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}）`,
+    expectedDelta: `swarm.reclaims ${reclaims.value} → ≤${SWARM_RECLAIMS_HOTSPOT - 1}`, risk: 'low',
+    baselineMetrics: { 'swarm.reclaims': reclaims.value }, axis: 'flow_waste', proposalKind: 'flow_fix',
+    targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
+    savings: { kind: 'count', metric: 'swarm.reclaims', from: reclaims.value, to: 0, amount: reclaims.value },
+    overLine: reclaims.value / SWARM_RECLAIMS_HOTSPOT }]
+} }
+
+/** 静态上下文冷面（anti_bloat）：已注入提示词却近窗口零调用的工具 / 技能，用 KV 里的 Top 名称点名最该裁的。 */
+const surfaceCold: RsiRule = { id: 'surface.cold', run(context) {
+  const tools = newest(context, 'surface.zeroCallTools'), skills = newest(context, 'surface.zeroCallSkills')
+  const top = (names: readonly string[] | undefined): string => names?.length ? names.join('、') : '（Top 名称见 KV，本轮未记录）'
+  const out: RsiRuleOutput[] = []
+  if (tools.value >= SURFACE_ZERO_CALL_MIN) out.push({ fingerprint: 'surface:cold-tools',
+    target: '工具注册与说明（src/app/tools 的字段 describe 与各角色的注入工具面）',
+    hypothesis: `已注入提示词的工具里有 ${tools.value} 个近窗口一次都没被调用（最重的：${top(context.surface?.zeroCallTools)}）：删掉或按需暴露能直接降每轮固定税。`,
+    evidence: `近 ${RULE_WINDOW_DAYS} 日 surface.zeroCallTools=${tools.value}（取自 ${tools.day}），零调用窗口 ${context.surface?.windowDays ?? '见 KV'} 天，Top：${top(context.surface?.zeroCallTools)}`,
+    expectedDelta: `surface.zeroCallTools ${tools.value} → 0（先裁最重的几个）`, risk: 'low',
+    baselineMetrics: { 'surface.zeroCallTools': tools.value }, axis: 'anti_bloat', proposalKind: 'code_prune',
+    targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
+    savings: { kind: 'count', metric: 'surface.zeroCallTools', from: tools.value, to: 0, amount: tools.value },
+    overLine: tools.value / SURFACE_ZERO_CALL_MIN })
+  if (skills.value >= SURFACE_ZERO_CALL_MIN) out.push({ fingerprint: 'surface:cold-skills',
+    target: '内置技能注册行（src/app/skill-files.ts 的 bundledSkills 与 SKILL_PREFIX）',
+    hypothesis: `已注入提示词的技能里有 ${skills.value} 个近窗口一次都没被调用（最重的：${top(context.surface?.zeroCallSkills)}）：按需加载或删掉冷技能能省注册行与误触发。`,
+    evidence: `近 ${RULE_WINDOW_DAYS} 日 surface.zeroCallSkills=${skills.value}（取自 ${skills.day}），零调用窗口 ${context.surface?.windowDays ?? '见 KV'} 天，Top：${top(context.surface?.zeroCallSkills)}`,
+    expectedDelta: `surface.zeroCallSkills ${skills.value} → 0（先裁最重的几个）`, risk: 'low',
+    baselineMetrics: { 'surface.zeroCallSkills': skills.value }, axis: 'anti_bloat', proposalKind: 'code_prune',
+    targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
+    savings: { kind: 'count', metric: 'surface.zeroCallSkills', from: skills.value, to: 0, amount: skills.value },
+    overLine: skills.value / SURFACE_ZERO_CALL_MIN })
+  return out
+} }
+
+/** 外源进化转化（external_conversion）：外部进件投得多、落地得少时立项查卡在哪一段。 */
+const intakeYield: RsiRule = { id: 'intake.yield', run(context) {
+  const submitted = total(context, 'intake.submitted'), landed = total(context, 'intake.landed')
+  if (submitted < RSI_MIN_SAMPLES) return []
+  const rate = landed / submitted
+  if (rate >= INTAKE_LANDING_RATE) return []
+  return [{ fingerprint: 'intake:conversion',
+    target: '外部进件桥与落地管道（src/maintenance/proposal.ts、src/maintenance/service.ts 的 submitProposal 与 bindAssessmentTicket）',
+    hypothesis: `近 ${RULE_WINDOW_DAYS} 日外部进件 ${submitted} 条只落地 ${landed} 条（${share(rate)}）：进件热闹但转化低，先查卡在哪一段。`,
+    evidence: `近 ${RULE_WINDOW_DAYS} 日 intake.submitted=${submitted}、intake.landed=${landed}（转化率 ${share(rate)}，线 ${share(INTAKE_LANDING_RATE)}）`,
+    expectedDelta: `intake.landed/intake.submitted 转化率升到 ${share(INTAKE_LANDING_RATE)} 以上`, risk: 'low',
+    baselineMetrics: { 'intake.submitted': submitted, 'intake.landed': landed }, axis: 'external_conversion',
+    proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public', overLine: INTAKE_LANDING_RATE / Math.max(rate, 0.01) }]
+} }
+
+/**
+ * The metadata every rule stamps on its proposals (卷宗模块 3): each rule belongs to exactly one of the four stable
+ * axes. `stamp` fills these defaults, lets a rule override any of them per proposal (a component-level target, a perf
+ * axis for one candidate inside the arch rule), drops proposals against `third_party_readonly` components, computes
+ * the deterministic priority score from severity, over-line ratio, component weight and saving yield, and appends the
+ * explicit PR mandate to pure optimization / pruning proposals on allowed classes.
+ */
+export const RULE_META: Record<string, RsiRuleMeta> = {
+  'tax.pressure': { axis: 'perf_cost', proposalKind: 'perf_optimize', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'review.returns': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'probe.recurring': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'followup.backlog': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'eval.unavailable': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'outbox.failures': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'stage.bottleneck': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'rework.roots': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'swarm.efficiency': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'tools.friction': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'context.economy': { axis: 'perf_cost', proposalKind: 'perf_optimize', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'models.stability': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'arch.optimize': { axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'perf.overhead': { axis: 'perf_cost', proposalKind: 'perf_optimize', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'swarm.reclaims': { axis: 'flow_waste', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'surface.cold': { axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+  'intake.yield': { axis: 'external_conversion', proposalKind: 'flow_fix', targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' },
+}
+
+function stamp(rule: RsiRule): RsiRule {
+  return { id: rule.id, run: context => {
+    const meta = RULE_META[rule.id] ?? { axis: 'flow_waste' as const, proposalKind: 'flow_fix' as const,
+      targetComponent: KERNEL_COMPONENT, repoClass: 'own_public' as const }
+    return rule.run(context).flatMap(output => {
+      const { overLine, ...fields } = output
+      const repoClass = fields.repoClass ?? meta.repoClass
+      // Third-party components are profiled only: a change proposal against them is never produced.
+      if (!modifiableComponent(repoClass)) return []
+      const proposalKind = fields.proposalKind ?? meta.proposalKind
+      const axis = fields.axis ?? meta.axis
+      const mandate = prMandateOf(repoClass, proposalKind)
+      const scored: RsiRuleOutput = { ...fields, axis, proposalKind,
+        targetComponent: fields.targetComponent ?? meta.targetComponent, repoClass,
+        priorityScore: priorityScoreOf({ severity: fields.fingerprint.startsWith('probe:recurring') ? 'mismatch' : 'warn',
+          ...overLine === undefined ? {} : { overLine }, repoClass, ...fields.savings === undefined ? {} : { savings: fields.savings } }),
+        source: fields.source ?? rule.id,
+        ...mandate === undefined ? {} : { hypothesis: `${fields.hypothesis}${fields.hypothesis.endsWith('。') ? '' : '。'}${mandate}` } }
+      return [scored]
+    })
+  } }
+}
+
 /** Every rule, in the order their proposals are generated. Each one fires only on its own evidence floor. */
 export const RSI_RULES: readonly RsiRule[] = [taxPressure, reviewReturns, probeRecurring, followupBacklog, evalUnavailable, outboxFailures,
-  stageBottleneck, reworkRoots, swarmEfficiency, toolFriction, contextEconomy, modelStability, archOptimize]
+  stageBottleneck, reworkRoots, swarmEfficiency, toolFriction, contextEconomy, modelStability, archOptimize, perfOverhead,
+  swarmReclaims, surfaceCold, intakeYield].map(stamp)

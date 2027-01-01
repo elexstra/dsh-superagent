@@ -3,10 +3,11 @@
  * (RsiRecord, RsiProposalInput, the verification window pair) and what the panel sees (proposalView, archivedSheet).
  */
 import type { Ticket, TicketOutcome, Trigger } from '../../core/index.ts'
-import type { ArchitectureSnapshot } from '../../kv.ts'
+import type { ArchitectureRepoClass, ArchitectureSnapshot, MaintenancePerf, MaintenanceSurface } from '../../kv.ts'
 import type { Store } from '../../app/store.ts'
-import type { MaintenanceInspectionView, MaintenanceMetricDay, MaintenanceOptimizationPath, MaintenanceProposalStatus,
-  MaintenanceProposalVerdict, MaintenanceProposalView, MaintenanceSheetView } from '../../app/views/maintenance.ts'
+import type { MaintenanceAxis, MaintenanceInspectionView, MaintenanceMetricDay, MaintenanceOptimizationPath,
+  MaintenanceProposalKind, MaintenanceProposalStatus, MaintenanceProposalVerdict, MaintenanceProposalView,
+  MaintenanceSavings, MaintenanceSheetView } from '../../app/views/maintenance.ts'
 
 /** One side of a verification window, as the verdict and its messages print it: the ISO days and the whole-day count. */
 export interface RsiWindowSpan { start: string; end: string; days: number }
@@ -160,9 +161,24 @@ export interface RsiContext {
   outbox: { key: string; attempts: number; error: string }[]
   /** The weekly architecture snapshot, when one was stored: the arch rule's only source of module level detail. */
   architecture?: ArchitectureSnapshot
+  /** The day's slow-round samples and the latest round's stage timings (`KV.maintenance.perf`), for the perf rule. */
+  perf?: MaintenancePerf
+  /** The zero-call injected tool and skill names (`KV.maintenance.surface`), for the cold-surface rule. */
+  surface?: MaintenanceSurface
 }
-/** What one rule produced: the proposal fields it knows, before the loop stamps the id, status and time. */
-export type RsiRuleOutput = Omit<MaintenanceProposalView, 'proposalId' | 'status' | 'createdAt'> & { snapshotAt?: string }
+/**
+ * What one rule produced: the proposal fields it knows, before the loop stamps the id, status and time. `overLine` is
+ * the draft's own over-line ratio (reading / line, clamped by the priority formula at scoring time) and is not stored
+ * on the record.
+ */
+export type RsiRuleOutput = Omit<MaintenanceProposalView, 'proposalId' | 'status' | 'createdAt'> & { snapshotAt?: string; overLine?: number }
+/** The metadata one rule stamps on every proposal it produces: its axis, change kind, component and class. */
+export interface RsiRuleMeta { axis: MaintenanceAxis
+  proposalKind: MaintenanceProposalKind
+  targetComponent: string
+  repoClass: ArchitectureRepoClass }
+/** A savings declaration a rule may state; kept beside the view type so rule code does not import it twice. */
+export type RsiSavings = MaintenanceSavings
 /** One deterministic heuristic: it reads the context and returns proposals only when its evidence is enough. */
 export interface RsiRule { readonly id: string; run(context: RsiContext): RsiRuleOutput[] }
 

@@ -158,3 +158,20 @@ export const SURFACE_TOP = 8
  * 被打断/重启的重来），线取高一个量级（10）。只有阈值定义在这里，规则不在这里。
  */
 export const SWARM_RECLAIMS_HOTSPOT = 10
+/** 维7 减法与反熵增的提案线（arch.optimize 的候选）：死导出、孤儿文件、闲置未挂载包与净膨胀行数。 */
+export const ARCH_DEAD_EXPORTS = 5
+export const ARCH_ORPHAN_FILES = 3
+export const ARCH_UNUSED_BUNDLES = 1
+/** 相对上一份快照的净增行数到这条线就立项看「只加不删」。 */
+export const ARCH_NET_LINE_GROWTH = 1_000
+/** 维7 运行时性能的提案线（perf.overhead 规则）：RSS / 堆 / SQLite 体积（MB）与热重载耗时（ms）。 */
+export const PERF_RSS_MB = 1024
+export const PERF_HEAP_MB = 512
+export const PERF_DB_MB = 256
+export const PERF_RELOAD_MS = 5_000
+/** 冷面静态税的提案线：近窗口内零调用的已注入工具 / 技能数量到这条线就点名列 Top 名称。 */
+export const SURFACE_ZERO_CALL_MIN = 1
+/** 外源进件转化（external_conversion 主轴）：投递到落地的最低转化率线。 */
+export const INTAKE_LANDING_RATE = 0.5
+/** 四主轴排序：每轮评估优先聚焦的最痛路径数（评估单仍最多带 RSI_MAX_PATHS 条，兼容旧口径）。 */
+export const RSI_FOCUS_PATHS = 3

@@ -2,10 +2,61 @@
  * Path and fingerprint tools: the names a finding may carry, the cause class it belongs to, the landing a row
  * names, and the weekly arch stamp. Pure functions only - no Store, no clock.
  */
-import type { ArchitectureSnapshot } from '../../kv.ts'
-import type { MaintenanceBatchPath, MaintenanceOptimizationPath } from '../../app/views/maintenance.ts'
+import type { ArchitectureRepoClass, ArchitectureSnapshot } from '../../kv.ts'
+import type { MaintenanceAxis, MaintenanceBatchPath, MaintenanceOptimizationPath, MaintenanceProposalKind, MaintenanceSavings } from '../../app/views/maintenance.ts'
 import { ARCH_LARGE_MODULE_LINES, ARCH_LARGE_MODULES, ARCH_MAX_MODULE_LINES } from '../thresholds.ts'
 import { SEVERITY_RANK } from '../summary.ts'
+
+/** The kernel component's neutral name: every source file of the deployment belongs to it. */
+export const KERNEL_COMPONENT = 'dsh-superagent-general'
+/**
+ * The component weight of the priority score: code we own outright is worth the most, a local bundle next, an
+ * upstream component we may contribute to a little less, and third-party code we only profile carries the least
+ * (it never becomes a change proposal anyway).
+ */
+const COMPONENT_WEIGHT: Record<ArchitectureRepoClass, number> = { own_public: 1.5, upstream_pr_eligible: 1.3, local_bundle: 1.2,
+  third_party_readonly: 0.5 }
+/** The severity weight: an active mismatch outranks a warning. */
+const SEVERITY_WEIGHT = { warn: 1, mismatch: 3 } as const
+/** How much a quantified saving adds to the score: the saving's share of the reading it moves, in [0, 1]. */
+export function savingYield(savings: MaintenanceSavings | undefined): number {
+  if (!savings) return 0
+  const share = savings.from > 0 ? savings.amount / savings.from : savings.amount > 0 ? 1 : 0
+  return Math.min(1, Math.max(0, share))
+}
+/**
+ * The deterministic net-yield priority score (卷宗模块 3): `severity x (1 + overLine) x componentWeight x (1 + savingYield)`,
+ * rounded to two decimals. `overLine` is how many times the reading is over its line (clamped to [1, 4]); the saving
+ * yield is the quantified reduction's share of the reading it moves. Pure and stable: the same inputs always give the
+ * same number, and a proposal with no reading over its line and no quantified saving still scores by severity and
+ * component class alone.
+ */
+export function priorityScoreOf(input: { severity: 'warn' | 'mismatch'; overLine?: number; repoClass?: ArchitectureRepoClass;
+  savings?: MaintenanceSavings }): number {
+  const severity = SEVERITY_WEIGHT[input.severity]
+  const overLine = Math.min(4, Math.max(1, Number.isFinite(input.overLine) ? input.overLine! : 1))
+  const weight = COMPONENT_WEIGHT[input.repoClass ?? 'own_public'] ?? 1
+  return Math.round(severity * (1 + overLine) * weight * (1 + savingYield(input.savings)) * 100) / 100
+}
+/** Whether a component of this class may be changed by a proposal: third-party code is only profiled, never proposed against. */
+export const modifiableComponent = (repoClass: ArchitectureRepoClass | undefined): boolean =>
+  repoClass === undefined || repoClass !== 'third_party_readonly'
+/**
+ * The PR mandate line for an allowed class (卷宗模块 3): a pure performance-optimisation or code-pruning proposal on
+ * our own public repository may be landed as a performance / code-pruning pull request (automatic PR + gate merge);
+ * on an upstream component it follows upstream etiquette with before/after measurements and the net line count.
+ * Undefined for a class that may not be changed or a change that is not a pure optimisation.
+ */
+export function prMandateOf(repoClass: ArchitectureRepoClass | undefined, kind: MaintenanceProposalKind | undefined): string | undefined {
+  if (repoClass === undefined || !modifiableComponent(repoClass)) return undefined
+  if (kind !== 'perf_optimize' && kind !== 'code_prune' && kind !== 'plugin_slim') return undefined
+  const label = kind === 'perf_optimize' ? '性能优化' : kind === 'code_prune' ? '代码精简' : '插件减负'
+  return repoClass === 'own_public'
+    ? `允许以「${label}」名义发起 PR：自有公开仓走自动 PR，过闸自动合并。`
+    : repoClass === 'upstream_pr_eligible' ? `允许以「${label}」名义向上游发起 PR：按上游协作礼仪附改前/改后实测基准与净删行数对照。` : undefined
+}
+/** The four stable evaluation axes, in display order (卷宗模块 3). */
+export const AXES: readonly MaintenanceAxis[] = ['anti_bloat', 'perf_cost', 'flow_waste', 'external_conversion']
 
 /** 三档风险（卷宗 §2.4.2，2026-12-20）：中低风险不再惊动前厅，直接进调度层的 Trigger/评估管道。 */
 export type RsiRisk = 'low' | 'medium' | 'high'

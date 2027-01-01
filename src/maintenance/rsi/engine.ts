@@ -107,9 +107,11 @@ export class Rsi extends RsiCycle {
   /** Reads the rules' whole context once: telemetry days, inspection history, tickets and failing replies. */
   protected context(tickets?: readonly Ticket[]): RsiContext {
     const { store } = this.host
+    const perf = store.get(KV.maintenance.perf)
+    const surface = store.get(KV.maintenance.surface)
     return { now: this.now(), days: store.maintenance.metrics.list(), inspections: store.maintenance.inspections.list(),
       tickets: tickets ?? store.tickets.list(), outbox: store.read.replyEffects().filter(effect => effect.attempts > 0),
-      architecture: store.get(KV.maintenance.architecture) }
+      architecture: store.get(KV.maintenance.architecture), ...perf === undefined ? {} : { perf }, ...surface === undefined ? {} : { surface } }
   }
 
   /** Runs every rule and stores what it proposes; `add` keeps a fingerprint from being proposed twice. */
@@ -305,7 +307,8 @@ export class Rsi extends RsiCycle {
       if (pathAliases(path.fingerprint).some(fingerprint => this.cooldownOf(fingerprint, path.snapshotAt, at) !== undefined)) return false
       // The evidence floor: a one-off warn is noise; a mismatch, a recurrence, or a rule that already gated passes.
       return path.severity === 'mismatch' || path.occurrences >= RSI_EVIDENCE_MIN_OCCURRENCES || fromRule.has(path.fingerprint)
-    }).sort((left, right) => SEVERITY_RANK[right.severity] - SEVERITY_RANK[left.severity]
+    }).sort((left, right) => (right.priorityScore ?? 0) - (left.priorityScore ?? 0)
+      || SEVERITY_RANK[right.severity] - SEVERITY_RANK[left.severity]
       || right.occurrences - left.occurrences || left.fingerprint.localeCompare(right.fingerprint)).slice(0, RSI_MAX_PATHS)
     await yieldTo()
     const stats = this.statsOf(batchSheets)
@@ -396,7 +399,8 @@ export class Rsi extends RsiCycle {
   protected pathsOf(sheets: readonly MaintenanceSheetView[]): { paths: Map<string, MaintenanceBatchPath>; fromRule: Set<string> } {
     const paths = new Map<string, MaintenanceBatchPath>()
     const fromRule = new Set<string>()
-    const merge = (path: MaintenanceOptimizationPath & { snapshotAt?: string }, sheetId?: string, baseline?: Record<string, number>): void => {
+    const merge = (path: MaintenanceOptimizationPath & Partial<Pick<MaintenanceBatchPath, 'snapshotAt' | 'axis' | 'proposalKind'
+      | 'targetComponent' | 'repoClass' | 'savings' | 'priorityScore'>>, sheetId?: string, baseline?: Record<string, number>): void => {
       const existing = paths.get(path.fingerprint)
       if (!existing) {
         paths.set(path.fingerprint, { ...path, occurrences: 1, sheets: sheetId ? [sheetId] : [],
@@ -405,6 +409,12 @@ export class Rsi extends RsiCycle {
       }
       existing.occurrences += 1
       if (path.snapshotAt) existing.snapshotAt = path.snapshotAt
+      if (path.axis !== undefined) existing.axis = path.axis
+      if (path.proposalKind !== undefined) existing.proposalKind = path.proposalKind
+      if (path.targetComponent !== undefined) existing.targetComponent = path.targetComponent
+      if (path.repoClass !== undefined) existing.repoClass = path.repoClass
+      if (path.savings !== undefined) existing.savings = path.savings
+      if (path.priorityScore !== undefined) existing.priorityScore = Math.max(existing.priorityScore ?? 0, path.priorityScore)
       if (sheetId && !existing.sheets.includes(sheetId)) existing.sheets.push(sheetId)
       if (SEVERITY_RANK[path.severity] > SEVERITY_RANK[existing.severity]) existing.severity = path.severity
       if (!existing.evidence.includes(path.evidence)) existing.evidence = `${existing.evidence}；${path.evidence}`
@@ -431,7 +441,11 @@ export class Rsi extends RsiCycle {
       fromRule.add(output.fingerprint)
       merge({ fingerprint: output.fingerprint, area: rule.id.split('.')[0]!, symptom: output.hypothesis, evidence: output.evidence,
         suggestedPath: output.target, severity: output.fingerprint.startsWith('probe:recurring') ? 'mismatch' : 'warn',
-        ...output.snapshotAt ? { snapshotAt: output.snapshotAt } : {} }, undefined, output.baselineMetrics)
+        ...output.snapshotAt ? { snapshotAt: output.snapshotAt } : {},
+        ...output.axis === undefined ? {} : { axis: output.axis }, ...output.proposalKind === undefined ? {} : { proposalKind: output.proposalKind },
+        ...output.targetComponent === undefined ? {} : { targetComponent: output.targetComponent },
+        ...output.repoClass === undefined ? {} : { repoClass: output.repoClass }, ...output.savings === undefined ? {} : { savings: output.savings },
+        ...output.priorityScore === undefined ? {} : { priorityScore: output.priorityScore } }, undefined, output.baselineMetrics)
     }
     // The two cycle-only judgements live here and only here: a sheet keeps their raw observations (durationMs, the
     // reload counters in telemetry) instead of judging them a second time with its own thresholds.

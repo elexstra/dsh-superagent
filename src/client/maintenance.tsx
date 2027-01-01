@@ -567,6 +567,13 @@ const closureText = (t: T, closure: NonNullable<MaintenanceProposal['closure']>)
   [t(`maintenanceClosureBasis.${closure.basis}`), closure.note,
     ...closure.prunedLines === undefined ? [] : [t('maintenanceClosurePruned', { lines: closure.prunedLines })]].join(' · ')
 
+/** 清理契约的展示文本：兼容旧字符串与 Phase 2 对象。 */
+const cleanupText = (cleanup: NonNullable<MaintenanceProposal['cleanup']>): string => {
+  if (typeof cleanup === 'string') return cleanup
+  const targets = cleanup.removeTargets.length ? cleanup.removeTargets.join(', ') : '[]'
+  return [`replaces=${cleanup.replaces}`, `removeTargets=${targets}`, ...cleanup.rationale ? [`rationale=${cleanup.rationale}`] : []].join(' · ')
+}
+
 function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; reload: () => Promise<void> }) {
   const { t, call } = usePanel()
   const dispatch = useAction(() => call('POST maintenance/proposals/:id/dispatch', { id: proposal.proposalId }), { reload })
@@ -591,7 +598,7 @@ function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; rel
       <span className="dt-mono">{savingText(t, proposal.savings)}</span>] as [string, ReactNode]],
     ...proposal.source === undefined ? [] : [[t('maintenanceSource'),
       <span className="dt-mono">{proposal.source}</span>] as [string, ReactNode]],
-    ...proposal.cleanup === undefined ? [] : [[t('maintenanceCleanup'), proposal.cleanup] as [string, ReactNode]],
+    ...proposal.cleanup === undefined ? [] : [[t('maintenanceCleanup'), cleanupText(proposal.cleanup)] as [string, ReactNode]],
     ...proposal.closure === undefined ? [] : [[t('maintenanceClosure'), closureText(t, proposal.closure)] as [string, ReactNode]],
     ...proposal.settledReason === undefined ? [] : [[t('maintenanceSettledReason'),
       <span className="dt-mono">{proposal.settledReason}</span>] as [string, ReactNode]],

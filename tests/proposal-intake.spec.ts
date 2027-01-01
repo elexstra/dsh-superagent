@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { Maintenance, type MaintenanceHost } from '../src/maintenance/service.ts'
-import { INTAKE_SPOOL_DIR, proposalTrigger, proposalTriggerId, type AtomicProposal } from '../src/maintenance/proposal.ts'
+import { INTAKE_SPOOL_DIR, ProposalSubmissionSchema, proposalTrigger, proposalTriggerId, type AtomicProposal } from '../src/maintenance/proposal.ts'
 import type { RsiRecord } from '../src/maintenance/rsi.ts'
 import type { ViewHost } from '../src/app/views/records.ts'
 import type { ReceiveResult, Trigger } from '../src/core/index.ts'
@@ -256,5 +256,104 @@ describe('loopback intake spool', () => {
     expect(receiptOf('bad-json.json').status).toBe(400)
     expect(receiptOf('bad-shape.json').status).toBe(400)
     expect(existsSync(stale)).toBe(false)
+  })
+
+  it('accepts a Phase 2 new-format proposal through spool (prune_or_simplify + cleanup + expectedSavings)', () => {
+    const received: Trigger[] = []
+    const service = serviceOf({ receive: trigger => { received.push(trigger); return 'stored' } })
+    const proposal = baseProposal({
+      atomId: 'acme/tool#dead-export-prune',
+      fingerprint: 'acme/tool#dead-export-prune',
+      actionKind: 'prune_or_simplify',
+      targetAxis: 'anti_bloat',
+      targetComponent: 'dsh-superagent-general',
+      cleanup: { replaces: 'src/maintenance/unused.ts', removeTargets: ['src/maintenance/unused.ts'], rationale: '零引用死代码' },
+      expectedSavings: { metric: '净删行数', targetDelta: -20, verifyCmd: 'pnpm typecheck' },
+    })
+    enqueue('phase2.json', { proposal, origin: { script: 'test' } })
+    expect(service.drainIntakeSpool()).toBe(1)
+    expect(receiptOf('phase2.json')).toMatchObject({ status: 200, body: { accepted: true, route: 'direct' } })
+    expect(received).toHaveLength(1)
+    expect(received[0]!.meta).toMatchObject({ action_kind: 'prune_or_simplify', target_axis: 'anti_bloat', target_component: 'dsh-superagent-general' })
+  })
+})
+
+describe('Phase 2 proposal contract (schema alignment with workspace proposal-shapes.js)', () => {
+  const parse = (proposal: unknown) => ProposalSubmissionSchema.safeParse({ proposal })
+  const ok = (proposal: unknown) => expect(parse(proposal).success).toBe(true)
+  const bad = (proposal: unknown, path0?: string) => {
+    const r = parse(proposal)
+    expect(r.success).toBe(false)
+    if (!r.success && path0) expect(r.error.issues.some(i => i.path.some(seg => String(seg) === path0))).toBe(true)
+  }
+
+  const phase2Base = () => ({
+    ...baseProposal(),
+    actionKind: 'atomic_code_merge' as const,
+    targetAxis: 'perf_cost' as const,
+    targetComponent: 'dsh-superagent-general',
+    cleanup: { replaces: 'none', removeTargets: [] as string[], rationale: '纯新增，不替换旧路径；无新增常驻依赖' },
+    expectedSavings: { metric: 'P90 维护轮耗时', targetDelta: '-10%', verifyCmd: 'pnpm vitest run tests/proposal-intake.spec.ts' },
+  })
+
+  it('keeps old-format proposals valid (backward compat, no new fields)', () => {
+    ok(baseProposal())
+    ok(baseProposal({ actionKind: 'hot_load_plugin' }))
+    ok(baseProposal({ actionKind: 'hot_swap_plugin' }))
+    ok(baseProposal({ actionKind: 'atomic_code_merge', risk: 'medium' }))
+  })
+
+  it('accepts prune_or_simplify as actionKind in new format', () => {
+    ok({
+      ...baseProposal({ atomId: 'acme/tool#dead-prune', fingerprint: 'acme/tool#dead-prune' }),
+      actionKind: 'prune_or_simplify',
+      targetAxis: 'anti_bloat',
+      targetComponent: 'dsh-free-search',
+      cleanup: { replaces: 'src/old-index.ts', removeTargets: ['src/old-index.ts'], rationale: '旧入口已无调用' },
+      expectedSavings: { metric: '净删行数', targetDelta: 120, verifyCmd: 'pnpm typecheck' },
+    })
+  })
+
+  it('treats any new field as new-format and requires cleanup + expectedSavings', () => {
+    bad({ ...baseProposal(), targetAxis: 'anti_bloat' }, 'cleanup')
+    bad({ ...baseProposal(), targetComponent: 'dsh-superagent-general' }, 'cleanup')
+    bad({ ...phase2Base(), cleanup: undefined }, 'cleanup')
+    bad({ ...phase2Base(), expectedSavings: undefined }, 'expectedSavings')
+  })
+
+  it('rejects prune_or_simplify / hot_swap_plugin when replaces is none or removeTargets is empty', () => {
+    bad({
+      ...phase2Base(),
+      actionKind: 'prune_or_simplify',
+      atomId: 'acme/tool#x', fingerprint: 'acme/tool#x',
+      cleanup: { replaces: 'none', removeTargets: [], rationale: 'x' },
+    }, 'replaces')
+    bad({
+      ...phase2Base(),
+      actionKind: 'hot_swap_plugin',
+      atomId: 'acme/tool#y', fingerprint: 'acme/tool#y',
+      cleanup: { replaces: 'src/old.ts', removeTargets: [] },
+    }, 'removeTargets')
+  })
+
+  it('allows atomic_code_merge/hot_load_plugin pure-add only with replaces:none + rationale + empty removeTargets', () => {
+    ok(phase2Base())
+    bad({ ...phase2Base(), cleanup: { replaces: 'none', removeTargets: [] } }, 'rationale')
+    bad({ ...phase2Base(), cleanup: { replaces: 'none', removeTargets: ['a.ts'], rationale: 'x' } }, 'removeTargets')
+    ok({ ...phase2Base(), cleanup: { replaces: 'src/old.ts', removeTargets: ['src/old.ts'] } })
+    bad({ ...phase2Base(), cleanup: { replaces: 'src/old.ts', removeTargets: [] } }, 'removeTargets')
+  })
+
+  it('validates targetAxis enum and targetComponent non-empty', () => {
+    bad({ ...phase2Base(), targetAxis: 'unknown_axis' }, 'targetAxis')
+    bad({ ...phase2Base(), targetComponent: '   ' }, 'targetComponent')
+  })
+
+  it('validates expectedSavings shape (metric, targetDelta string|number, verifyCmd)', () => {
+    bad({ ...phase2Base(), expectedSavings: { metric: '', targetDelta: 1, verifyCmd: 'x' } }, 'expectedSavings')
+    bad({ ...phase2Base(), expectedSavings: { metric: 'm', targetDelta: '  ', verifyCmd: 'x' } }, 'expectedSavings')
+    bad({ ...phase2Base(), expectedSavings: { metric: 'm', targetDelta: 1, verifyCmd: '' } }, 'expectedSavings')
+    bad({ ...phase2Base(), expectedSavings: { metric: 'm', targetDelta: {}, verifyCmd: 'x' } }, 'expectedSavings')
+    ok({ ...phase2Base(), expectedSavings: { metric: '净删行数', targetDelta: 12, verifyCmd: 'pnpm typecheck' } })
   })
 })

@@ -448,9 +448,6 @@ export interface Verification { state: 'pending' | 'passed' | 'rejected'; at: st
  */
 export const HOLD_KINDS = ['waiting_workers', 'waiting_tickets', 'waiting_schedule', 'waiting_external'] as const
 export type HoldKind = typeof HOLD_KINDS[number]
-/** The default recheck period for a `waiting_external` hold, and the cap exponential backoff grows to. */
-export const HOLD_EXTERNAL_RECHECK_MS = 2 * 3_600_000
-export const HOLD_EXTERNAL_RECHECK_MAX_MS = 24 * 3_600_000
 /** One slice of a scheduled hold check: Node.js `setTimeout` stores the delay as a 32-bit signed int, so a wait longer than 2^31-1 ms (~24.8 days) fires at once; splitting at 6 h keeps every arm far under the cap. */
 export const HOLD_RECHECK_TIMER_SLICE_MS = 6 * 3_600_000
 /** Silence after which a blocked ticket with no hold and no attention is resubmitted to the orchestrator once. */
@@ -920,9 +917,6 @@ export const legacyFollowups = (ticket: Pick<Ticket, 'verification'>): boolean =
 /** The verdict that settled `text` on `ticket`, if any. */
 export const verdictOf = (ticket: Pick<Ticket, 'followupVerdicts'>, text: string): FollowupVerdict | undefined =>
   (ticket.followupVerdicts ?? []).find(verdict => verdict.items.some(item => item.trim() === text.trim()))
-/** Whether `text` sits in the pool, which is what a ticket may be opened for: confirmed, and not already taken. */
-export const inPool = (ticket: Ticket, tickets: readonly Ticket[], text: string): boolean =>
-  unclaimedFollowups(ticket, tickets).includes(text.trim())
 /**
  * The tickets that took up `ticket`'s follow-ups, as the ticket list holds them: its own follow-up ticket, and the tickets
  * that linked it with others (`origin.links`). The other direction of `origin.followupOf` and `origin.links`, read from the

@@ -169,7 +169,9 @@ export interface MaintenanceSavings {
   amount: number
 }
 /** The saving an external intake proposal declares: the observable metric key (a `METRICS` key) and hard numbers. */
-export interface MaintenanceExpectedSavings { metric?: string; kind?: MaintenanceSavingKind; current?: number; target?: number; amount?: number }
+export interface MaintenanceExpectedSavings { metric?: string; kind?: MaintenanceSavingKind; current?: number; target?: number; amount?: number; targetDelta?: string | number; verifyCmd?: string }
+/** Phase 2 cleanup contract (new-format proposals); old proposals may carry a plain string. */
+export type MaintenanceCleanup = string | { replaces: string; removeTargets: string[]; rationale?: string }
 /** One path as a batch merged it: how many sheets hit it, which ones, the baseline its rule read, and how it is trending. */
 export interface MaintenanceBatchPath extends MaintenanceOptimizationPath {
   occurrences: number
@@ -306,14 +308,14 @@ export interface MaintenanceRsiBatchView {
   external?: { atomId: string; fingerprint: string; origin?: { file?: string; script?: string }
     plan: { steps: string[]; verify: string; backup: string; rollback: string }
     /** Optional metadata the intake proposal declared: target component, cleanup, class and expected savings. */
-    targetComponent?: string; cleanup?: string; repoClass?: ArchitectureRepoClass; expectedSavings?: MaintenanceExpectedSavings }
+    targetComponent?: string; cleanup?: MaintenanceCleanup; repoClass?: ArchitectureRepoClass; expectedSavings?: MaintenanceExpectedSavings }
   /** The stable evaluation axis of the case (卷宗模块 3): set on external intake cases and rule-derived assessments. */
   axis?: MaintenanceAxis
   proposalKind?: MaintenanceProposalKind
   targetComponent?: string
   repoClass?: ArchitectureRepoClass
   expectedSavings?: MaintenanceExpectedSavings
-  cleanup?: string
+  cleanup?: MaintenanceCleanup
   priorityScore?: number
   /** Where the case came from: `intake` for the external bridge, `rsi` for a rule window. */
   source?: string
@@ -452,7 +454,7 @@ export interface MaintenanceProposalView {
   /** The external atom id of an intake proposal: the funnel dedupes one submission by it across its ledger rows. */
   atomId?: string
   /** What the change can remove (static pruning / cleanup), when it is a subtraction proposal. */
-  cleanup?: string
+  cleanup?: MaintenanceCleanup
   /** The savings the proposal declares: the observable metric key and the expected amount (external intake uses it too). */
   expectedSavings?: MaintenanceExpectedSavings
   /** Machine reason when a case settled automatically or closed through its landing ticket. */

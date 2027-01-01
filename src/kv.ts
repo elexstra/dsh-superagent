@@ -110,9 +110,29 @@ export interface MaintenanceRsiCycle { lastMergedAt?: string; lastBatchSeq: numb
  */
 export interface MaintenanceSpike { at: string; keys: string[] }
 /**
+ * How a scanned component may be changed: a public repository of our own, a locally mounted bundle, an upstream
+ * component we may contribute a pull request to, or third-party code we only read (never propose a change to).
+ */
+export type ArchitectureRepoClass = 'own_public' | 'local_bundle' | 'upstream_pr_eligible' | 'third_party_readonly'
+/**
+ * One component's static health: its class (see `ArchitectureRepoClass`), size, and the two subtraction readings of
+ * its own code (named exports nothing else mentions, source files nothing else imports).
+ */
+export interface ArchitectureComponent {
+  name: string
+  repoClass: ArchitectureRepoClass
+  files: number
+  lines: number
+  maxModuleLines: number
+  deadExports: number
+  orphanFiles: number
+}
+/**
  * The weekly architecture snapshot (see `src/maintenance/architecture.ts`): one bounded scan of the deployment's own
- * source and installed plugins, kept so a week of daily rows read the same numbers instead of rescanning. The growth
- * streak is how many consecutive weekly scans only grew; the sample names real files for a proposal's target.
+ * source, the components the installed profile mounts and any configured component roots, kept so a week of daily
+ * rows read the same numbers instead of rescanning. The growth streak is how many consecutive weekly scans only grew;
+ * the samples name real files for a proposal's target. Every field added after the first shape is optional, so an old
+ * stored snapshot still reads.
  */
 export interface ArchitectureSnapshot {
   /** When the scan ran: the weekly gate and the snapshot's freshness are read from it. */
@@ -129,6 +149,23 @@ export interface ArchitectureSnapshot {
   growthStreak: number
   /** Files an I/O error kept from being read: the totals are a lower bound when it is set. */
   unreadableFiles?: number
+  /** A cap (the shared scan budget or a per-root one) cut this scan short: the totals are a lower bound. */
+  truncated?: boolean
+  /** The heaviest components by source lines, at most `ARCH_COMPONENT_TOP` of them. */
+  components?: ArchitectureComponent[]
+  /** How many components the scan measured in total, the ranking above being only its top. */
+  componentsTotal?: number
+  /** Named exports no other source file of the same component mentions, tests/entries/declarations excluded. */
+  deadExports?: number
+  deadExportSamples?: { file: string; symbol: string }[]
+  /** Source files a component's entries and configs do not point at and no other file imports. */
+  orphanFiles?: number
+  orphanFileSamples?: string[]
+  /** Subdirectories of the configured bundle archive that the installed profile does not mount (never deleted). */
+  unusedBundles?: number
+  unusedBundleSamples?: string[]
+  /** Lines this full scan added to (positive) or removed from (negative) the previous snapshot's sourceLines. */
+  netLineDelta?: number
 }
 
 /** One attention contract a front-hall turn settled; its non-human assistant reply Trigger is bound at turn/end. */

@@ -121,3 +121,17 @@ export const ARCH_SCAN_MAX_FILE_BYTES = 512 * 1024
 export const ARCH_SCAN_MAX_TOTAL_BYTES = 8 * 1024 * 1024
 /** 一轮 arch.optimize 最多带出的路径数：只啃最重的一到两处。 */
 export const ARCH_MAX_PATHS = 2
+/**
+ * 组件画像榜单（快照 `components[]`）最多保留的组件数：按源码行数降序取前这么多。
+ * 整次扫描覆盖的组件总数另记 `componentsTotal`，所以榜单之外仍有几件一眼可见。
+ */
+export const ARCH_COMPONENT_TOP = 12
+/** 每份样例清单（死导出 `file:symbol`、孤儿文件、闲置包名）最多留多少条：只给定位线索，不是全量账本。 */
+export const ARCH_SAMPLE_LIMIT = 8
+/**
+ * 一次体检所有组件共享的硬总预算：总共最多读这么多源码文件、这么多字节。
+ * 单根上限（`ARCH_SCAN_MAX_FILES` / `ARCH_SCAN_MAX_TOTAL_BYTES`）继续各自生效，两者取小者；
+ * 组件再多也不会让一次扫描越过这里，越过就截断并在快照上记 `truncated`。
+ */
+export const ARCH_SCAN_BUDGET_FILES = 6_000
+export const ARCH_SCAN_BUDGET_BYTES = 32 * 1024 * 1024

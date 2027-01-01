@@ -57,9 +57,19 @@ describe('configuration schema', () => {
     // Limits are volatile references that the loader updates in place and callers read when used.
     expect({ ...read, promptMaxChars: read.promptMaxChars.get(), admissionContextMaxPages: read.admissionContextMaxPages.get(),
       admissionContextTimeoutMs: read.admissionContextTimeoutMs.get() })
-      .toEqual({ stateDir: join(dir, 'state'), promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000, githubProxy: '' })
+      .toEqual({ stateDir: join(dir, 'state'), promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000, githubProxy: '',
+        archComponentRoots: [], archExcludePatterns: [], archCatalogPath: '', archBundleArchiveDir: '', rsiTargetsExportPath: '' })
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
+  })
+  it('carries the neutral architecture and targets settings through the machine, defaulting each one', () => {
+    const configured = machineOf(Config(minimal({ archComponentRoots: ['roots/one', 'roots/two'], archExcludePatterns: ['skip-*'],
+      archCatalogPath: 'catalog.json', archBundleArchiveDir: 'archive', rsiTargetsExportPath: 'targets.json' })))
+    expect(configured).toMatchObject({ archComponentRoots: ['roots/one', 'roots/two'], archExcludePatterns: ['skip-*'],
+      archCatalogPath: 'catalog.json', archBundleArchiveDir: 'archive', rsiTargetsExportPath: 'targets.json' })
+    // An array setting rejects a bare string instead of silently wrapping it.
+    expect(() => Config(minimal({ archComponentRoots: 'roots/one' }))).toThrow()
+    expect(() => Config(minimal({ archExcludePatterns: [1] }))).toThrow()
   })
   it('names keys the configuration does not define, and where the values of older keys live now', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })

@@ -61,3 +61,26 @@ it('has words for every reason code the core records', () => {
 it('words the reasons agents read in the glossary\'s words: a sender on the list, a Thread', () => {
   expect(Object.values(REASONS).filter(text => /\b(member|members|topic)\b/i.test(text))).toEqual([])
 })
+
+it('words the four axes, the proposal metadata, the component health and the static surface in both languages', () => {
+  const keys = ['maintenanceAxes', 'maintenanceAxesHint', 'maintenanceAxis.anti_bloat', 'maintenanceAxis.perf_cost',
+    'maintenanceAxis.flow_waste', 'maintenanceAxis.external_conversion', 'maintenanceAxisUnclassified', 'maintenanceAxisCounts',
+    'maintenanceAxisGain', 'maintenanceAxisRegress', 'maintenanceAxisRedLines', 'maintenanceAxisNoRedLines',
+    'maintenancePriority', 'maintenanceProposalKind', 'maintenanceProposalKind.perf_optimize', 'maintenanceProposalKind.code_prune',
+    'maintenanceProposalKind.plugin_slim', 'maintenanceProposalKind.flow_fix', 'maintenanceTargetComponent', 'maintenanceRepoClass',
+    'maintenanceRepoClass.own_public', 'maintenanceRepoClass.local_bundle', 'maintenanceRepoClass.upstream_pr_eligible',
+    'maintenanceRepoClass.third_party_readonly', 'maintenanceSavings', 'maintenanceSavingsAmount', 'maintenanceSavingKind.lines',
+    'maintenanceSavingKind.ms', 'maintenanceSavingKind.chars', 'maintenanceSavingKind.count', 'maintenanceSavingKind.mb',
+    'maintenanceSource', 'maintenanceCleanup', 'maintenanceClosure', 'maintenanceClosureBasis.ticket_review',
+    'maintenanceClosureBasis.ticket_completed', 'maintenanceClosurePruned', 'maintenanceSettledReason', 'maintenanceComponents',
+    'maintenanceComponentsHint', 'maintenanceComponentsTotal', 'maintenanceDeadExports', 'maintenanceOrphanFiles',
+    'maintenanceUnusedBundles', 'maintenanceNetLineDelta', 'maintenanceTruncated', 'maintenanceComponentName',
+    'maintenanceComponentFiles', 'maintenanceComponentLines', 'maintenanceMaxModuleLines', 'maintenanceComponentsEmpty',
+    'maintenanceDeadExportSamples', 'maintenanceOrphanFileSamples', 'maintenanceUnusedBundleSamples', 'maintenanceSurface',
+    'maintenanceSurfaceHint', 'maintenanceSurfaceWindow', 'maintenanceSurfaceWindowDays', 'maintenanceSurfaceTools',
+    'maintenanceSurfaceSkills', 'maintenanceZeroCallTools', 'maintenanceZeroCallSkills'] as const
+  for (const key of keys) {
+    expect(zh[key], key).toBeTruthy()
+    expect(en[key], key).toBeTruthy()
+  }
+})

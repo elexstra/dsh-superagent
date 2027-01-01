@@ -15,7 +15,7 @@
  * instead of writing zeros.
  */
 import { followupPool, type DecisionKind, type Ticket } from '../core/index.ts'
-import { KV } from '../kv.ts'
+import { KV, type MaintenancePerf, type MaintenanceReload, type MaintenanceRoundStages, type SurfaceCalls } from '../kv.ts'
 import type { ProcessErrorOccurrences } from '../app/process-errors.ts'
 import type { Store } from '../app/store.ts'
 import type { PrefixMeasure, PrefixRole } from '../app/tax.ts'
@@ -24,6 +24,7 @@ import { isolatedWorktreeSeats, overlapsAny, type SchedulerState } from '../swar
 import type { SwarmEvent } from '../swarm/board.ts'
 import { architectureMetrics, type ArchSources } from './architecture.ts'
 import { yieldTo } from './scheduling.ts'
+import { PERF_ROUND_MIN_SAMPLES, PERF_ROUND_SAMPLES_MAX, SURFACE_TOP, SURFACE_ZERO_CALL_DAYS } from './thresholds.ts'
 import { DAY_MS, percentile } from './summary.ts'
 
 /** The ISO day of a timestamp, which is how a telemetry row is keyed. */
@@ -156,6 +157,38 @@ export const METRICS = {
   'arch.snapshotFresh': { kind: 'gauge', dimension: 7 },
   'arch.snapshotStale': { kind: 'gauge', dimension: 7 },
   'arch.unreadableFiles': { kind: 'gauge', dimension: 7 },
+  // 维7 减法与反熵增：死导出、孤儿文件、闲置未挂载包计数与相对上一份完整快照的净行数变化（负值 = 净删，越小越好）。
+  'arch.deadExports': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'arch.orphanFiles': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'arch.unusedBundles': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'arch.netLineDelta': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  // 维7 运行时性能与算力开销：维护轮耗时按当日滚动分布读 P50/P90。P50 有一个样本就写；P90 至少要有
+  // PERF_ROUND_MIN_SAMPLES 个当日慢通道样本才写（样本太少的分位数只是毛刺）。roundSamples 是当日样本数，
+  // 不为好坏（中性，无 direction）。四阶段耗时是最新一轮的分阶段读数（与 P90 轮耗时配合指出最慢阶段）。
+  // rss/heap/db 是 MB，reload 是插件启动到 ready 的毫秒数；耗时与占用越小越好。
+  'perf.roundP50Ms': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.roundP90Ms': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.roundSamples': { kind: 'gauge', dimension: 7 },
+  'perf.inspectProbesMs': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.archScanMs': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.metricsMs': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.rsiCycleMs': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.rssMb': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.heapUsedMb': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.dbSizeMb': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'perf.reloadMs': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  // 维7 静态上下文冷面：已注入提示词但近 30 日事件流里一次都没被调用过的工具/技能数量（计数越小越好）。
+  'surface.zeroCallTools': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  'surface.zeroCallSkills': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  // 维7 外源进化转化（external_conversion 主轴）：外部进件漏斗。submitted/accepted 按进件建档日计，landed 按落地
+  // 工单以 completed 结束的日期计，prunedLines 是静态减负结案记录的净删行数，verifiedGain/verifiedRegress 按结案日计；
+  // 退化越少越好。没有进件来源时不写 0（每天由台账重算，非 0 才写键）。
+  'intake.submitted': { kind: 'count', dimension: 7 },
+  'intake.accepted': { kind: 'count', dimension: 7 },
+  'intake.landed': { kind: 'count', dimension: 7 },
+  'intake.prunedLines': { kind: 'count', dimension: 7 },
+  'intake.verifiedGain': { kind: 'count', dimension: 7 },
+  'intake.verifiedRegress': { kind: 'count', direction: 'lower', dimension: 7 },
 } as const satisfies Record<string, MetricSpec>
 /** Every metric key, in table order. */
 export type MetricName = keyof typeof METRICS
@@ -384,6 +417,26 @@ export function latestMetrics(days: readonly MaintenanceMetricDay[], now = Date.
 
 /** The Store reads the roll-up needs; the maintenance service passes the real Store. */
 export type TelemetryStore = Pick<Store, 'tickets' | 'read' | 'get' | 'set' | 'keys' | 'maintenance'>
+/**
+ * The runtime performance readings of one round: the day's slow-round durations and the latest round's stage timings
+ * (read from `KV.maintenance.perf` when not injected here), and the process / storage / reload occupancy. Without a
+ * `perf` object no `perf.*` key is written from the machine, so a bare roll-up stays deterministic; once it is given,
+ * `rssMb` / `heapUsedMb` default to a live `process.memoryUsage()` sample.
+ */
+export interface PerfSources {
+  /** Today's slow-channel maintenance round durations in ms; absent reads `KV.maintenance.perf`. */
+  roundsMs?: readonly number[]
+  /** The latest slow round's stage timings in ms; absent reads `KV.maintenance.perf`. */
+  stages?: MaintenanceRoundStages
+  /** Resident set size in MB; absent samples the process. */
+  rssMb?: number
+  /** V8 heap used in MB; absent samples the process. */
+  heapUsedMb?: number
+  /** Main SQLite database plus its WAL file in MB; absent leaves the reading out. */
+  dbSizeMb?: number
+  /** The last runtime start / reload from construction to ready in ms; absent reads `KV.maintenance.reload`. */
+  reloadMs?: number
+}
 /** What the roll-up takes from its caller besides the Store. */
 export interface TelemetryOptions {
   /** The fixed-prefix measurement (`staticPrefix`); absent leaves the `tax.*` gauges out of the row. */
@@ -398,6 +451,133 @@ export interface TelemetryOptions {
    * directories and seams, a test injects a virtual tree.
    */
   arch?: ArchSources
+  /** The round's performance readings (`perf.*`); absent leaves process occupancy out (round samples still read KV). */
+  perf?: PerfSources
+}
+
+/** The stages a slow maintenance round is attributed to, in the fixed order a tie keeps. */
+const STAGE_KEYS: readonly (keyof MaintenanceRoundStages)[] = ['inspectProbesMs', 'archScanMs', 'metricsMs', 'rsiCycleMs']
+
+/** The stage of one round that took the longest (ties keep `STAGE_KEYS` order); undefined when no stage was measured. */
+export function slowestStageOf(stages: MaintenanceRoundStages): keyof MaintenanceRoundStages | undefined {
+  let best: { key: keyof MaintenanceRoundStages; ms: number } | undefined
+  for (const key of STAGE_KEYS) {
+    const ms = stages[key]
+    if (ms === undefined || !Number.isFinite(ms)) continue
+    if (best === undefined || ms > best.ms) best = { key, ms }
+  }
+  return best?.key
+}
+
+/**
+ * Appends one slow round's duration to the day's rolling distribution and replaces the stage timings of the latest
+ * round (`KV.maintenance.perf`). A new day starts a fresh distribution, the samples are capped at
+ * `PERF_ROUND_SAMPLES_MAX` (a 15-minute cadence has 96 rounds a day), and a round without stage readings keeps the
+ * previous round's stage timing (the attribution is per latest measured round).
+ */
+export function recordRoundPerf(store: Pick<Store, 'get' | 'set'>, at: Date, round: { durationMs: number; stages?: MaintenanceRoundStages }): void {
+  const date = metricDay(at)
+  const previous = store.get<MaintenancePerf>(KV.maintenance.perf)
+  const base = previous !== undefined && previous.date === date ? previous : undefined
+  const rounds = [...base?.rounds ?? [], Math.max(0, Math.round(round.durationMs))].slice(-PERF_ROUND_SAMPLES_MAX)
+  const stages: MaintenanceRoundStages = {}
+  for (const key of STAGE_KEYS) {
+    const value = round.stages?.[key]
+    if (value !== undefined && Number.isFinite(value)) stages[key] = Math.max(0, Math.round(value))
+  }
+  const measured = Object.keys(stages).length > 0
+  const kept = measured ? stages : base?.stages
+  const slowestStage = measured ? slowestStageOf(stages) : base?.slowestStage
+  store.set(KV.maintenance.perf, { date, rounds, ...kept === undefined ? {} : { stages: kept },
+    ...slowestStage === undefined ? {} : { slowestStage } })
+}
+
+const MB = 1024 * 1024
+const roundMb = (mb: number): number => Math.round(mb * 10) / 10
+
+/**
+ * The `perf.*` readings of a day row: the day's rolling round distribution (P50 from one sample on, P90 only once
+ * `PERF_ROUND_MIN_SAMPLES` samples exist - fewer is noise, not a distribution), the latest round's stage timings in
+ * ms (attribution against the round P90), the process occupancy in MB, the Store's size and the reload time. Rounds
+ * and stages default to `KV.maintenance.perf` for today; occupancy is only read once `perf` is given. `perf.reloadMs`
+ * is a reading of the day the reload happened, so a reload record from another day is not reported again.
+ */
+function perfMetrics(store: Pick<Store, 'get'>, now: Date, perf: PerfSources | undefined): Record<string, number> {
+  const metrics: Record<string, number> = {}
+  const level = (name: MetricName, value: number | undefined): void => { if (value !== undefined && value > 0) metrics[name] = value }
+  const today = metricDay(now)
+  const stored = store.get<MaintenancePerf>(KV.maintenance.perf)
+  const record = stored !== undefined && stored.date === today ? stored : undefined
+  const rounds = perf?.roundsMs ?? record?.rounds ?? []
+  if (rounds.length) {
+    level('perf.roundSamples', rounds.length)
+    level('perf.roundP50Ms', percentile(rounds, 0.5))
+    if (rounds.length >= PERF_ROUND_MIN_SAMPLES) level('perf.roundP90Ms', percentile(rounds, 0.9))
+  }
+  const stages = perf?.stages ?? record?.stages
+  if (stages) for (const key of STAGE_KEYS) {
+    const value = stages[key]
+    if (value !== undefined) level(`perf.${key}` as MetricName, Math.round(value))
+  }
+  if (perf) {
+    const memory = perf.rssMb === undefined || perf.heapUsedMb === undefined ? process.memoryUsage() : undefined
+    level('perf.rssMb', roundMb(perf.rssMb ?? memory!.rss / MB))
+    level('perf.heapUsedMb', roundMb(perf.heapUsedMb ?? memory!.heapUsed / MB))
+    if (perf.dbSizeMb !== undefined) level('perf.dbSizeMb', roundMb(perf.dbSizeMb))
+    const recorded = perf.reloadMs ?? (() => {
+      const reload = store.get<MaintenanceReload>(KV.maintenance.reload)
+      return reload !== undefined && metricDay(reload.at) === today ? reload.ms : undefined
+    })()
+    if (recorded !== undefined) level('perf.reloadMs', Math.round(recorded))
+  }
+  return metrics
+}
+
+/**
+ * The static-surface zero-call reading: injected tools and skills the event stream never called inside the last
+ * `SURFACE_ZERO_CALL_DAYS` days. The last-call time per name lives in `KV.maintenance.surfaceCalls` and is folded as
+ * a maximum per name, so passing the same stream again moves nothing (no cursor needed); the zero-call Top names
+ * (heaviest registration line first, at most `SURFACE_TOP` of each) and the measured totals are stored in
+ * `KV.maintenance.surface` for the maintenance page and the RSI targets. Undefined when the measurement names no
+ * injected tool or skill (an older caller): the keys stay absent instead of reading 0.
+ */
+function surfaceReading(store: Pick<Store, 'get' | 'set'>, measured: Record<PrefixRole, PrefixMeasure>,
+  events: readonly MaintenanceEvent[], now: Date): Record<string, number> | undefined {
+  const toolOrder: string[] = [], skillOrder: string[] = []
+  const seenTools = new Set<string>(), seenSkills = new Set<string>()
+  for (const role of Object.keys(measured) as PrefixRole[]) {
+    for (const name of measured[role].toolNames ?? []) if (!seenTools.has(name)) { seenTools.add(name); toolOrder.push(name) }
+    for (const name of measured[role].skillNames ?? []) if (!seenSkills.has(name)) { seenSkills.add(name); skillOrder.push(name) }
+  }
+  if (!toolOrder.length && !skillOrder.length) return undefined
+  const stored = store.get<SurfaceCalls>(KV.maintenance.surfaceCalls)
+  const calls: SurfaceCalls = { tools: { ...stored?.tools ?? {} }, skills: { ...stored?.skills ?? {} } }
+  let changed = stored === undefined
+  const touch = (table: Record<string, string>, name: string, at: string): void => {
+    if (!name || !at) return
+    const current = table[name]
+    if (current !== undefined && current >= at) return
+    table[name] = at
+    changed = true
+  }
+  for (const event of events) {
+    if (event.kind === 'tool-result' && event.tool) touch(calls.tools, event.tool, event.at)
+    if (event.skill) touch(calls.skills, event.skill, event.at)
+  }
+  if (changed) store.set(KV.maintenance.surfaceCalls, calls)
+  const since = new Date(now.getTime() - SURFACE_ZERO_CALL_DAYS * DAY_MS).toISOString()
+  const cold = (names: readonly string[], table: Record<string, string>): string[] => names.filter(name => {
+    const last = table[name]
+    return last === undefined || last < since
+  })
+  const coldTools = cold(toolOrder, calls.tools)
+  const coldSkills = cold(skillOrder, calls.skills)
+  store.set(KV.maintenance.surface, { at: now.toISOString(), windowDays: SURFACE_ZERO_CALL_DAYS, tools: toolOrder.length,
+    skills: skillOrder.length, zeroCallTools: coldTools.slice(0, SURFACE_TOP), zeroCallSkills: coldSkills.slice(0, SURFACE_TOP) })
+  const metrics: Record<string, number> = {}
+  if (coldTools.length) metrics['surface.zeroCallTools'] = coldTools.length
+  if (coldSkills.length) metrics['surface.zeroCallSkills'] = coldSkills.length
+  return metrics
 }
 
 /**
@@ -407,14 +587,20 @@ export interface TelemetryOptions {
  */
 export async function recordMetrics(store: TelemetryStore, now = new Date(), options: TelemetryOptions = {}): Promise<MaintenanceMetricDay> {
   recomputeMetricDays(store, now)
-  const row = await dailyMetrics(store, now, { ...options, events: [] })
+  // The event half is folded after the row is counted, so the count itself sees no events yet; a caller without an
+  // event source stays without one (the surface reading must not mistake "no source" for "no calls").
+  const counted: TelemetryOptions = { ...options }
+  if (options.events !== undefined) counted.events = []
+  const row = await dailyMetrics(store, now, counted)
   const previous = store.maintenance.metrics.list().find(day => day.date === row.date)
   // The event half starts from what the day already folded (a key with no new event keeps its value), then adds only
   // the events past the cursor, which then advances: passing the same stream again counts nothing twice.
-  // When `options.arch` was freshly measured on this round, an omitted `arch.*` key is a measured 0 (or cleared
-  // mutually-exclusive stale flag), never a missing event key - do not resurrect stale same-day readings from `previous`.
+  // When a source was freshly measured on this round, an omitted key of its family is a measured absence (0 or a
+  // cleared flag), never a missing event key - do not resurrect stale same-day readings from `previous`.
   for (const [name, value] of Object.entries(previous?.metrics ?? {})) {
     if (options.arch && name.startsWith('arch.')) continue
+    if (options.perf && name.startsWith('perf.')) continue
+    if (options.tax && options.events !== undefined && name.startsWith('surface.')) continue
     if (row.metrics[name] === undefined) row.metrics[name] = value
   }
   const events = options.events ?? []
@@ -423,6 +609,16 @@ export async function recordMetrics(store: TelemetryStore, now = new Date(), opt
     const seq = cursor?.seq ?? 0
     foldEvents(row.metrics, events.filter(event => event.seq > seq))
     store.set(KV.maintenance.metricCursor, { seq: events.reduce((max, event) => Math.max(max, event.seq), seq), at: now.toISOString() })
+  }
+  // The surface reading saw the stored last-call times only when the row was counted; fold this round's stream in
+  // and recompute it, replacing the day's surface keys with the fresh reading.
+  if (options.tax && options.events !== undefined) {
+    const reading = surfaceReading(store, options.tax(), options.events, now)
+    if (reading !== undefined) {
+      delete row.metrics['surface.zeroCallTools']
+      delete row.metrics['surface.zeroCallSkills']
+      Object.assign(row.metrics, reading)
+    }
   }
   store.maintenance.metrics.save(row)
   return row
@@ -617,6 +813,59 @@ export function ticketDayMetrics(tickets: readonly Ticket[], start: string, end?
   return metrics
 }
 
+/** One external intake row as the telemetry reads it: a loose subset of the ledger record, safe on old rows. */
+interface IntakeRow { proposalId?: string; atomId?: string; fingerprint?: string; source?: string; status?: string; createdAt?: string
+  verifiedAt?: string; ticketId?: string; closure?: { at?: string; prunedLines?: number } }
+/** One external intake assessment as the funnel reads it: the intake proposal that is still waiting for its verdict. */
+interface IntakeAssessmentRow { at?: string; ticketId?: string; external?: { atomId?: string; fingerprint?: string } }
+/** The dedupe key of one intake submission: its atom id, then its fingerprint, then its own ledger id. */
+const intakeKeyOf = (row: { atomId?: string; fingerprint?: string; proposalId?: string; external?: { atomId?: string; fingerprint?: string } }): string | undefined =>
+  row.atomId ?? row.external?.atomId ?? row.fingerprint ?? row.external?.fingerprint ?? row.proposalId
+/**
+ * The day's external intake funnel (卷宗模块 5), from the proposal ledger, the external assessments and the tickets
+ * they landed in. One submission is one atom, so every count is taken over the deduped atom keys: `submitted` and
+ * `accepted` count atoms first recorded that day (the ledger row for low / medium, the external assessment for high,
+ * which later becomes the one `rsi:assessment:` ledger row for the same atom); `landed` counts atoms whose linked
+ * ticket ended `completed` that day; `prunedLines` sums the measured pruned lines of static closures made that day;
+ * `verifiedGain` / `verifiedRegress` count the day's verified verdicts. Zero counts stay out, like every other count
+ * of the row; the day is recomputed from the ledger each round, so nothing is counted twice.
+ */
+function intakeDayMetrics(rows: readonly unknown[], assessments: readonly unknown[], tickets: readonly Ticket[], start: string): Record<string, number> {
+  const metrics: Record<string, number> = {}
+  const end = new Date(Date.parse(start) + DAY_MS).toISOString()
+  const inDay = (at: string | undefined): boolean => at !== undefined && at >= start && at < end
+  const ended = new Map(tickets.filter(ticket => ticket.ended !== undefined).map(ticket => [ticket.id, ticket.ended!]))
+  const submitted = new Set<string>(), landed = new Set<string>(), gains = new Set<string>(), regresses = new Set<string>()
+  const pruned = new Map<string, number>()
+  for (const entry of rows) {
+    const row = entry as IntakeRow
+    if (row.source !== 'intake') continue
+    const key = intakeKeyOf(row)
+    if (key === undefined) continue
+    if (inDay(row.createdAt) && row.status !== 'draft') submitted.add(key)
+    const landing = row.ticketId === undefined ? undefined : ended.get(row.ticketId)
+    if (landing !== undefined && landing.outcome === 'completed' && inDay(landing.at)) landed.add(key)
+    if (row.status === 'verified_gain' && inDay(row.verifiedAt)) gains.add(key)
+    if (row.status === 'verified_regress' && inDay(row.verifiedAt)) regresses.add(key)
+    if (inDay(row.closure?.at)) pruned.set(key, Math.max(pruned.get(key) ?? 0, row.closure?.prunedLines ?? 0))
+  }
+  for (const entry of assessments) {
+    const assessment = entry as IntakeAssessmentRow
+    if (assessment.external === undefined) continue
+    const key = intakeKeyOf(assessment)
+    if (key !== undefined && inDay(assessment.at)) submitted.add(key)
+  }
+  const set = (name: string, values: ReadonlySet<string>): void => { if (values.size) metrics[name] = values.size }
+  set('intake.submitted', submitted)
+  set('intake.accepted', submitted)
+  set('intake.landed', landed)
+  const lines = [...pruned.values()].reduce((sum, value) => sum + value, 0)
+  if (lines) metrics['intake.prunedLines'] = lines
+  set('intake.verifiedGain', gains)
+  set('intake.verifiedRegress', regresses)
+  return metrics
+}
+
 /** The metrics of the day `now` falls in, counted from what the Store holds at this moment. */
 export async function dailyMetrics(store: TelemetryStore, now = new Date(), options: TelemetryOptions = {}): Promise<MaintenanceMetricDay> {
   const date = metricDay(now)
@@ -668,10 +917,19 @@ export async function dailyMetrics(store: TelemetryStore, now = new Date(), opti
   }
   level('followup.pool', followupPool(tickets).length)
   level('outbox.failed', store.read.replyEffects().filter(effect => effect.attempts > 0).length)
+  // 外源进件漏斗（卷宗模块 5）：从进件台账、外部评估单与关联工单重算当天的投递/接收/落地/净删行/后验收益与退化（按 atom 去重）。
+  for (const [name, value] of Object.entries(intakeDayMetrics(store.maintenance.proposals.list(), store.maintenance.rsiBatches.list(), tickets, start))) count(name as MetricName, value)
+  // 运行时性能读数（维7）：当日轮耗时分布、最近一轮分阶段耗时、进程/存储占用与热重载耗时。
+  Object.assign(metrics, perfMetrics(store, now, options.perf))
   const measured = options.tax?.()
   if (measured) for (const role of Object.keys(measured) as PrefixRole[]) {
     level(`tax.${role}Chars`, measured[role].chars)
     level(`tax.${role}Bytes`, measured[role].bytes)
+  }
+  // 静态上下文冷面：只有带着事件流（哪怕是空流）与带名称的税测量才算零调用，没有来源时键缺席、不写 0。
+  if (measured && options.events !== undefined) {
+    const surface = surfaceReading(store, measured, options.events, now)
+    if (surface !== undefined) Object.assign(metrics, surface)
   }
   // --- 七维（卷宗 §4.3）：从同一份 Store 快照与看板 KV 汇总，零额外模型调用 ---
   // 维7 架构健康：文件扫描按周快照（同一快照 7 天内不重扫），线程表与耗时是实时读数；无来源时不写任何 arch 键。

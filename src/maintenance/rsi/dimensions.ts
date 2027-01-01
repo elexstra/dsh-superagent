@@ -5,9 +5,10 @@
 import type { ArchitectureSnapshot } from '../../kv.ts'
 import type { MaintenanceMetricDay } from '../../app/views/maintenance.ts'
 import { latestMetrics, metricDirection, metricKind, type MetricName } from '../telemetry.ts'
-import { ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS, ARCH_LARGE_MODULES,
-  ARCH_MAX_MODULE_LINES, ARCH_ROUND_MS, ARCH_SNAPSHOT_STALE_MS, CONTEXT_ASSIGNMENTS_MEDIAN, CONTEXT_COMPACTIONS, MODEL_ERROR_SHARE,
-  REVIEW_RETURN_RATE, RSI_MIN_SAMPLES, STAGE_CLOSE_LAG_MIN, STAGE_WORK_P90_MIN, SWARM_NUDGE_HOTSPOT, SWARM_OUTPUT_RATIO } from '../thresholds.ts'
+import { ARCH_DEAD_EXPORTS, ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS,
+  ARCH_LARGE_MODULES, ARCH_MAX_MODULE_LINES, ARCH_NET_LINE_GROWTH, ARCH_ORPHAN_FILES, ARCH_ROUND_MS, ARCH_SNAPSHOT_STALE_MS,
+  ARCH_UNUSED_BUNDLES, CONTEXT_ASSIGNMENTS_MEDIAN, CONTEXT_COMPACTIONS, MODEL_ERROR_SHARE, PERF_ROUND_P90_MS, REVIEW_RETURN_RATE,
+  RSI_MIN_SAMPLES, STAGE_CLOSE_LAG_MIN, STAGE_WORK_P90_MIN, SWARM_NUDGE_HOTSPOT, SWARM_OUTPUT_RATIO, SWARM_RECLAIMS_HOTSPOT } from '../thresholds.ts'
 import { VERDICT_TOLERANCE } from './constants.ts'
 import type { RsiWindowPair, RsiWindowSpan } from './types.ts'
 
@@ -23,6 +24,12 @@ const ARCH_LINES: readonly { kind: string; metric: MetricName; line: number }[] 
   { kind: 'round-time', metric: 'arch.maintenanceRoundMs', line: ARCH_ROUND_MS },
   { kind: 'idle-polling', metric: 'arch.idlePolledThreads', line: ARCH_IDLE_POLLED_THREADS },
   { kind: 'growth-streak', metric: 'arch.growthStreak', line: ARCH_GROWTH_STREAK },
+  // 卷宗模块 1/2 的新增线：减法与反熵增四项，以及以当日足够样本的 P90 取代单点末值的维护轮耗时。
+  { kind: 'dead-exports', metric: 'arch.deadExports', line: ARCH_DEAD_EXPORTS },
+  { kind: 'orphan-files', metric: 'arch.orphanFiles', line: ARCH_ORPHAN_FILES },
+  { kind: 'unused-bundles', metric: 'arch.unusedBundles', line: ARCH_UNUSED_BUNDLES },
+  { kind: 'net-growth', metric: 'arch.netLineDelta', line: ARCH_NET_LINE_GROWTH },
+  { kind: 'round-p90', metric: 'perf.roundP90Ms', line: PERF_ROUND_P90_MS },
 ]
 /** The threshold of one line, for the rule's candidate builders. */
 export const archLine = (kind: string): number => ARCH_LINES.find(item => item.kind === kind)!.line
@@ -48,6 +55,11 @@ export function currentArchValues(snapshot: ArchitectureSnapshot | undefined, da
     Object.assign(values, { 'arch.maxModuleLines': snapshot.maxModuleLines, 'arch.largeModules': snapshot.largeModules,
       'arch.duplicateGroups': snapshot.duplicateGroups, 'arch.growthStreak': snapshot.growthStreak,
       'arch.sourceLines': snapshot.sourceLines, 'arch.sourceFiles': snapshot.sourceFiles })
+    // 减法读数也属于快照（文件半边）：旧窗口日不得覆盖当前快照，缺字段的旧快照不造 0。
+    if (snapshot.deadExports !== undefined) values['arch.deadExports'] = snapshot.deadExports
+    if (snapshot.orphanFiles !== undefined) values['arch.orphanFiles'] = snapshot.orphanFiles
+    if (snapshot.unusedBundles !== undefined) values['arch.unusedBundles'] = snapshot.unusedBundles
+    if (snapshot.netLineDelta !== undefined) values['arch.netLineDelta'] = snapshot.netLineDelta
     const age = now.getTime() - Date.parse(snapshot.at)
     if (Number.isFinite(age)) values['arch.snapshotAgeHours'] = Math.max(0, age) / 3_600_000
     // 新鲜与陈旧显式互斥（都不写 0）：快照只可能是其一，另一个键必须清掉，包括最新一行带来的旧值。
@@ -165,6 +177,11 @@ const DIMENSION_STATE: Record<string, (values: Record<string, number>) => 'live'
   // 维7：只看新鲜快照（没有新鲜读数就是未知，绝不读成绿），越线判据与规则共用 ARCH_LINES；年龄已由
   // currentArchValues 按精确毫秒判过一次，这里不再用四舍五入的小时数二次判断。
   'arch:optimize': values => values['arch.snapshotFresh'] === undefined ? undefined : archOver(values) ? 'live' : 'green',
+  // 回收热点：最新窗口读数仍在热点线上是 live，回落是 green，没有读数未知（不读成绿）。
+  'reclaims:swarm': values => {
+    const reclaims = values['swarm.reclaims']
+    return reclaims === undefined ? undefined : reclaims >= SWARM_RECLAIMS_HOTSPOT ? 'live' : 'green'
+  },
 }
 
 /** How one proposal's change is verified (卷宗 §4.4): a deterministic signal confirms fast, a behavioural one needs days. */

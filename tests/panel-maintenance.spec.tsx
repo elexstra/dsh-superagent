@@ -9,10 +9,10 @@ import type { MaintenanceBatchPath, MaintenanceCycle, MaintenanceFinding, Mainte
 import { zh } from '../src/client/locales.ts'
 import { countdown, duration } from '../src/client/maintenance.tsx'
 import { parseRoute } from '../src/client/route.ts'
-import { telemetryView } from '../src/app/views/maintenance.ts'
+import { MAINTENANCE_AXES, telemetryView } from '../src/app/views/maintenance.ts'
 import { SEVERITY_RANK } from '../src/maintenance/summary.ts'
 import { METRICS } from '../src/maintenance/telemetry.ts'
-import { usePanel, mount, all, find, click, at, text, settle } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, all, find, click, at, text, settle } from './fixtures/panel.tsx'
 import { server, ticketSummary } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -703,4 +703,134 @@ it('shows the contract mailbox empty hint when there is no envelope', async () =
   at({ page: 'maintenance' })
   await mount()
   expect(text()).toContain(zh.maintenanceContractsEmpty)
+})
+
+it('lays the RSI tab out as the four-axis compass and groups proposals under their axis with the new fields', async () => {
+  const NOW = '2026-12-23T00:00:00.000Z'
+  server.maintenance = maintenance({
+    // The server projection arrives in an arbitrary order: the panel lays it out in the four-axis display order.
+    axes: [
+      { axis: 'perf_cost', proposals: 1, open: 1, verifiedGain: 0, verifiedRegress: 0,
+        redLines: [{ fingerprint: 'perf:round-p90', priorityScore: 7.5, targetComponent: 'kernel', risk: 'medium' }] },
+      { axis: 'anti_bloat', proposals: 1, open: 0, verifiedGain: 1, verifiedRegress: 0, redLines: [] },
+      { axis: 'flow_waste', proposals: 0, open: 0, verifiedGain: 0, verifiedRegress: 0, redLines: [] },
+      { axis: 'external_conversion', proposals: 1, open: 1, verifiedGain: 0, verifiedRegress: 1, redLines: [] },
+    ],
+    proposals: [
+      proposal({ proposalId: 'p-bloat', fingerprint: 'arch:dead', target: 'src/dead.ts', status: 'verified_gain', axis: 'anti_bloat',
+        priorityScore: 9, proposalKind: 'code_prune', targetComponent: 'kernel', repoClass: 'own_public',
+        savings: { kind: 'count', metric: 'arch.deadExports', from: 6, to: 0, amount: 6 }, source: 'arch.optimize', cleanup: '删死导出',
+        settledReason: 'static_ticket_completed', closure: { at: NOW, ticketId: 't1', basis: 'ticket_review',
+          note: '实测前后对照：pnpm test → 1 passed', prunedLines: 12 } }),
+      proposal({ proposalId: 'p-perf', fingerprint: 'perf:round-p90', target: 'src/maintenance/service.ts', status: 'sent', axis: 'perf_cost',
+        priorityScore: 7.5, proposalKind: 'perf_optimize', targetComponent: 'kernel', repoClass: 'upstream_pr_eligible',
+        savings: { kind: 'ms', metric: 'perf.roundP90Ms', from: 200000, to: 120000, amount: 80000 }, source: 'perf.overhead' }),
+      proposal({ proposalId: 'p-intake', fingerprint: 'intake:x', target: 'src/x.ts', status: 'sent', axis: 'external_conversion',
+        priorityScore: 1, proposalKind: 'flow_fix', targetComponent: 'acme-tool', repoClass: 'local_bundle', source: 'intake' }),
+      proposal({ proposalId: 'p-old', fingerprint: 'old:fp', target: 'src/old.ts', status: 'draft' }),
+    ],
+  })
+  at({ page: 'maintenance', query: { tab: 'rsi' } })
+  await mount()
+  // Compass rows follow the server's axis order and carry their counts and red lines.
+  const compass = all('.dt-card-title').slice(0, MAINTENANCE_AXES.length).map(node => node.textContent)
+  expect(compass).toEqual(MAINTENANCE_AXES.map(axis => (zh as Record<string, string>)[`maintenanceAxis.${axis}`]))
+  const page = text()
+  expect(page).toContain(zh.maintenanceAxisCounts.replace('{proposals}', '1').replace('{open}', '1'))
+  expect(page).toContain(zh.maintenanceAxisGain.replace('{count}', '1'))
+  expect(page).toContain(zh.maintenanceAxisRegress.replace('{count}', '1'))
+  expect(page).toContain('perf:round-p90（7.5）')
+  // Proposals group under their own axis; a record without an axis lands in the unclassified group, never dropped.
+  expect(all('.dt-subhead .dt-section-title').slice(0, 4).map(node => node.textContent)).toEqual([
+    zh['maintenanceAxis.anti_bloat'], zh['maintenanceAxis.perf_cost'], zh['maintenanceAxis.external_conversion'],
+    zh.maintenanceAxisUnclassified])
+  // The settled anti_bloat proposal folds behind its group's history button; opening it shows the new fields.
+  expect(all('.dt-card').find(card => card.textContent?.includes('src/dead.ts'))).toBeUndefined()
+  await click(zh.maintenanceHistoryShow.replace('{count}', '1'))
+  const bloat = all('.dt-card').find(card => card.textContent?.includes('src/dead.ts'))!
+  expect(bloat.textContent).toContain(zh.maintenancePriority)
+  expect(bloat.textContent).toContain('9')
+  expect(bloat.textContent).toContain(`${zh['maintenanceProposalKind.code_prune']}（code_prune）`)
+  expect(bloat.textContent).toContain(`${zh['maintenanceRepoClass.own_public']}（own_public）`)
+  expect(bloat.textContent).toContain('arch.deadExports · 6 → 0 · ' + zh.maintenanceSavingsAmount
+    .replace('{amount}', '6').replace('{unit}', zh['maintenanceSavingKind.count']))
+  expect(bloat.textContent).toContain(zh.maintenanceSource)
+  expect(bloat.textContent).toContain('arch.optimize')
+  expect(bloat.textContent).toContain('删死导出')
+  expect(bloat.textContent).toContain(zh['maintenanceClosureBasis.ticket_review'])
+  expect(bloat.textContent).toContain(zh.maintenanceClosurePruned.replace('{lines}', '12'))
+  expect(bloat.textContent).toContain('实测前后对照：pnpm test → 1 passed')
+  expect(bloat.textContent).toContain('static_ticket_completed')
+  // An open perf proposal shows its speed-saving target and the upstream class.
+  const perf = all('.dt-card').find(card => card.textContent?.includes('src/maintenance/service.ts'))!
+  expect(perf.textContent).toContain(`perf.roundP90Ms · 200000 → 120000 · ` + zh.maintenanceSavingsAmount
+    .replace('{amount}', '80000').replace('{unit}', zh['maintenanceSavingKind.ms']))
+  expect(perf.textContent).toContain(`${zh['maintenanceProposalKind.perf_optimize']}（perf_optimize）`)
+  expect(perf.textContent).toContain(`${zh['maintenanceRepoClass.upstream_pr_eligible']}（upstream_pr_eligible）`)
+  // An old record without any new field stays as it was: no new rows are invented for it.
+  const old = all('.dt-card').find(card => card.textContent?.includes('src/old.ts'))!
+  expect(old.textContent).not.toContain(zh.maintenancePriority)
+  expect(old.textContent).not.toContain(zh.maintenanceSavings)
+  expect(old.textContent).not.toContain(zh.maintenanceClosure)
+})
+
+it('shows the component health overview and the zero-call surface, omitting both when the server has no record', async () => {
+  const NOW = '2026-12-23T00:00:00.000Z'
+  server.maintenance = maintenance({
+    components: { at: NOW, total: 3,
+      items: [
+        { name: 'kernel', repoClass: 'own_public', files: 10, lines: 500, maxModuleLines: 120, deadExports: 6, orphanFiles: 2 },
+        { name: 'vendor-lib', repoClass: 'third_party_readonly', files: 4, lines: 80, maxModuleLines: 30, deadExports: 0, orphanFiles: 1 },
+      ],
+      deadExports: 6, orphanFiles: 3, unusedBundles: 2, netLineDelta: -15, truncated: true,
+      deadExportSamples: [{ file: 'src/dead.ts', symbol: 'unusedHelper' }], orphanFileSamples: ['src/lonely.ts'],
+      unusedBundleSamples: ['@local/old-bundle'] },
+    surface: { at: NOW, windowDays: 30, tools: 12, skills: 4, zeroCallTools: ['cold-tool-a', 'cold-tool-b'], zeroCallSkills: ['cold-skill'] },
+    proposals: [],
+  })
+  at({ page: 'maintenance', query: { tab: 'rsi' } })
+  await mount()
+  const page = text()
+  expect(page).toContain(zh.maintenanceComponents)
+  expect(page).toContain(zh.maintenanceTruncated)
+  expect(page).toContain(`${zh.maintenanceComponentsTotal} 3`)
+  expect(page).toContain(`${zh.maintenanceUnusedBundles} 2`)
+  expect(page).toContain(`${zh.maintenanceNetLineDelta} -15`)
+  const rows = all('.dt-table tbody tr').map(row => [...row.querySelectorAll('td')].map(cell => cell.textContent))
+  expect(rows).toEqual([
+    ['kernel', zh['maintenanceRepoClass.own_public'], '10', '500', '120', '6', '2'],
+    ['vendor-lib', zh['maintenanceRepoClass.third_party_readonly'], '4', '80', '30', '0', '1'],
+  ])
+  expect(page).toContain('src/dead.ts:unusedHelper')
+  expect(page).toContain('src/lonely.ts')
+  expect(page).toContain('@local/old-bundle')
+  expect(page).toContain(zh.maintenanceSurface)
+  expect(page).toContain(zh.maintenanceSurfaceWindowDays.replace('{days}', '30'))
+  expect(page).toContain('cold-tool-a、cold-tool-b')
+  expect(page).toContain('cold-skill')
+  // No record at all: neither section is rendered, so nothing is filled with zeros.
+  server.maintenance = maintenance({ proposals: [] })
+  at({ page: 'maintenance', query: { tab: 'rsi' } })
+  await remount()
+  expect(text()).not.toContain(zh.maintenanceComponents)
+  expect(text()).not.toContain(zh.maintenanceSurface)
+})
+
+it('renders old data without axes, components, surface or the new proposal fields without failing', async () => {
+  server.maintenance = maintenance({ proposals: [proposal({ status: 'sent' })] })
+  at({ page: 'maintenance', query: { tab: 'rsi' } })
+  await mount()
+  const page = text()
+  // The compass falls back to the proposals and still shows the four axis rows in order.
+  expect(page).toContain(zh.maintenanceAxes)
+  expect(all('.dt-card-title').slice(0, MAINTENANCE_AXES.length).map(node => node.textContent))
+    .toEqual(MAINTENANCE_AXES.map(axis => (zh as Record<string, string>)[`maintenanceAxis.${axis}`]))
+  // The one old proposal lands in the unclassified group and keeps its card; nothing new is invented from nothing.
+  expect(page).toContain(zh.maintenanceAxisUnclassified)
+  expect(all('.dt-card')).toHaveLength(1)
+  for (const label of [zh.maintenanceSavings, zh.maintenanceClosure, zh.maintenancePriority, zh.maintenanceSettledReason]) {
+    expect(all('.dt-card .dt-kv > div').map(line => line.textContent).join('')).not.toContain(label)
+  }
+  expect(page).not.toContain(zh.maintenanceComponents)
+  expect(page).not.toContain(zh.maintenanceSurface)
 })

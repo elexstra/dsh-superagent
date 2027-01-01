@@ -3,16 +3,24 @@
  * projections, the live re-verify gate and the pass hooks (evaluate / due / cycle). The gate, the reconcile
  * projections and the dynamic schedule are composition delegates in `liveness.ts`, `reconcile.ts` and `schedule.ts`.
  */
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { maintenanceTicket, type Ticket } from '../../core/index.ts'
 import { KV } from '../../kv.ts'
 import type { PrefixRole } from '../../app/tax.ts'
-import type { MaintenanceBatchPath, MaintenanceDroppedPath, MaintenanceOptimizationPath, MaintenanceProposalView, MaintenanceRsiBatchView, MaintenanceSheetView } from '../../app/views/maintenance.ts'
+import type { MaintenanceAxis, MaintenanceBatchPath, MaintenanceDroppedPath, MaintenanceOptimizationPath, MaintenanceProposalView, MaintenanceRsiBatchView, MaintenanceSheetView } from '../../app/views/maintenance.ts'
 import { metricDay, windowMetrics } from '../telemetry.ts'
-import { HOLD_ZOMBIE_RECURRENCE, INSPECTION_DURATION_REGRESSION, INSPECTION_SLOW_MS, RELOAD_INTERRUPT_MIN, RELOAD_RECOVER_RATE, RSI_CLASS_FULL_SAMPLES, RSI_CLASS_MIN_INSTANCES, RSI_EVIDENCE_MIN_OCCURRENCES, RSI_MAX_PATHS } from '../thresholds.ts'
+import { ARCH_DEAD_EXPORTS, ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_LARGE_MODULES,
+  ARCH_LARGE_MODULE_LINES, ARCH_MAX_MODULE_LINES, ARCH_NET_LINE_GROWTH, ARCH_ORPHAN_FILES, ARCH_UNUSED_BUNDLES,
+  HOLD_ZOMBIE_RECURRENCE, INSPECTION_DURATION_REGRESSION, INSPECTION_SLOW_MS, INTAKE_LANDING_RATE, PERF_DB_MB, PERF_HEAP_MB,
+  PERF_RELOAD_MS, PERF_ROUND_MIN_SAMPLES, PERF_ROUND_P90_MS, PERF_RSS_MB, RELOAD_INTERRUPT_MIN, RELOAD_RECOVER_RATE,
+  RSI_CLASS_FULL_SAMPLES, RSI_CLASS_MIN_INSTANCES, RSI_EVIDENCE_MIN_OCCURRENCES, RSI_MAX_PATHS, RSI_MIN_SAMPLES,
+  SURFACE_ZERO_CALL_MIN, SWARM_NUDGE_HOTSPOT, SWARM_OUTPUT_RATIO, SWARM_RECLAIMS_HOTSPOT } from '../thresholds.ts'
 import { yieldTo } from '../scheduling.ts'
 import { mean, median, share, SEVERITY_RANK } from '../summary.ts'
 import { RSI_BATCH_SIZE } from './constants.ts'
-import { classKeyOf, classOfFingerprint, pathAliases, riskOfPath, type FingerprintClass } from './paths.ts'
+import { AXES, classKeyOf, classOfFingerprint, KERNEL_COMPONENT, pathAliases, riskOfPath, type FingerprintClass } from './paths.ts'
+import { currentArchValues } from './dimensions.ts'
 import { archivedSheet, type RsiCandidate, type RsiContext, type RsiHost, type RsiRuleOutput, type RsiTrigger, type StillLiveVerdict } from './types.ts'
 import { RSI_RULES } from './rules.ts'
 import { RsiCycle } from './cycle.ts'
@@ -20,6 +28,23 @@ import { stamp } from './ledger.ts'
 import { RsiLiveness } from './liveness.ts'
 import { RsiReconcile } from './reconcile.ts'
 import { RsiSchedule } from './schedule.ts'
+
+/** One bottleneck target of the exported machine-readable sheet (卷宗模块 4). */
+export interface RsiBottleneckTarget {
+  axis: MaintenanceAxis
+  targetComponent: string
+  metric: string
+  currentValue: number
+  threshold: number
+  symptom: string
+  desiredAction: string
+}
+/** The exported machine-readable RSI bottleneck sheet: the four axes' health and the top five targets. */
+export interface RsiTargetSheet {
+  generatedAt: string
+  axes: { axis: MaintenanceAxis; health: 'ok' | 'warn' | 'red'; redLines: { metric: string; currentValue: number; threshold: number }[] }[]
+  targets: RsiBottleneckTarget[]
+}
 
 /**
  * The engine and the one class the maintenance service constructs: dynamic trigger, merge, reconcile projections,
@@ -65,6 +90,8 @@ export class Rsi extends RsiCycle {
     await this.verify()
     this.reconcile()
     this.markEvaluated()
+    // 每次 RSI 周期评估结束后导出机器可读的瓶颈靶标单（卷宗模块 4）；写失败不影响评估。
+    this.exportTargets()
     return this.list()
   }
 
@@ -107,9 +134,11 @@ export class Rsi extends RsiCycle {
   /** Reads the rules' whole context once: telemetry days, inspection history, tickets and failing replies. */
   protected context(tickets?: readonly Ticket[]): RsiContext {
     const { store } = this.host
+    const perf = store.get(KV.maintenance.perf)
+    const surface = store.get(KV.maintenance.surface)
     return { now: this.now(), days: store.maintenance.metrics.list(), inspections: store.maintenance.inspections.list(),
       tickets: tickets ?? store.tickets.list(), outbox: store.read.replyEffects().filter(effect => effect.attempts > 0),
-      architecture: store.get(KV.maintenance.architecture) }
+      architecture: store.get(KV.maintenance.architecture), ...perf === undefined ? {} : { perf }, ...surface === undefined ? {} : { surface } }
   }
 
   /** Runs every rule and stores what it proposes; `add` keeps a fingerprint from being proposed twice. */
@@ -305,7 +334,8 @@ export class Rsi extends RsiCycle {
       if (pathAliases(path.fingerprint).some(fingerprint => this.cooldownOf(fingerprint, path.snapshotAt, at) !== undefined)) return false
       // The evidence floor: a one-off warn is noise; a mismatch, a recurrence, or a rule that already gated passes.
       return path.severity === 'mismatch' || path.occurrences >= RSI_EVIDENCE_MIN_OCCURRENCES || fromRule.has(path.fingerprint)
-    }).sort((left, right) => SEVERITY_RANK[right.severity] - SEVERITY_RANK[left.severity]
+    }).sort((left, right) => (right.priorityScore ?? 0) - (left.priorityScore ?? 0)
+      || SEVERITY_RANK[right.severity] - SEVERITY_RANK[left.severity]
       || right.occurrences - left.occurrences || left.fingerprint.localeCompare(right.fingerprint)).slice(0, RSI_MAX_PATHS)
     await yieldTo()
     const stats = this.statsOf(batchSheets)
@@ -396,7 +426,8 @@ export class Rsi extends RsiCycle {
   protected pathsOf(sheets: readonly MaintenanceSheetView[]): { paths: Map<string, MaintenanceBatchPath>; fromRule: Set<string> } {
     const paths = new Map<string, MaintenanceBatchPath>()
     const fromRule = new Set<string>()
-    const merge = (path: MaintenanceOptimizationPath & { snapshotAt?: string }, sheetId?: string, baseline?: Record<string, number>): void => {
+    const merge = (path: MaintenanceOptimizationPath & Partial<Pick<MaintenanceBatchPath, 'snapshotAt' | 'axis' | 'proposalKind'
+      | 'targetComponent' | 'repoClass' | 'savings' | 'priorityScore'>>, sheetId?: string, baseline?: Record<string, number>): void => {
       const existing = paths.get(path.fingerprint)
       if (!existing) {
         paths.set(path.fingerprint, { ...path, occurrences: 1, sheets: sheetId ? [sheetId] : [],
@@ -405,6 +436,12 @@ export class Rsi extends RsiCycle {
       }
       existing.occurrences += 1
       if (path.snapshotAt) existing.snapshotAt = path.snapshotAt
+      if (path.axis !== undefined) existing.axis = path.axis
+      if (path.proposalKind !== undefined) existing.proposalKind = path.proposalKind
+      if (path.targetComponent !== undefined) existing.targetComponent = path.targetComponent
+      if (path.repoClass !== undefined) existing.repoClass = path.repoClass
+      if (path.savings !== undefined) existing.savings = path.savings
+      if (path.priorityScore !== undefined) existing.priorityScore = Math.max(existing.priorityScore ?? 0, path.priorityScore)
       if (sheetId && !existing.sheets.includes(sheetId)) existing.sheets.push(sheetId)
       if (SEVERITY_RANK[path.severity] > SEVERITY_RANK[existing.severity]) existing.severity = path.severity
       if (!existing.evidence.includes(path.evidence)) existing.evidence = `${existing.evidence}；${path.evidence}`
@@ -431,7 +468,11 @@ export class Rsi extends RsiCycle {
       fromRule.add(output.fingerprint)
       merge({ fingerprint: output.fingerprint, area: rule.id.split('.')[0]!, symptom: output.hypothesis, evidence: output.evidence,
         suggestedPath: output.target, severity: output.fingerprint.startsWith('probe:recurring') ? 'mismatch' : 'warn',
-        ...output.snapshotAt ? { snapshotAt: output.snapshotAt } : {} }, undefined, output.baselineMetrics)
+        ...output.snapshotAt ? { snapshotAt: output.snapshotAt } : {},
+        ...output.axis === undefined ? {} : { axis: output.axis }, ...output.proposalKind === undefined ? {} : { proposalKind: output.proposalKind },
+        ...output.targetComponent === undefined ? {} : { targetComponent: output.targetComponent },
+        ...output.repoClass === undefined ? {} : { repoClass: output.repoClass }, ...output.savings === undefined ? {} : { savings: output.savings },
+        ...output.priorityScore === undefined ? {} : { priorityScore: output.priorityScore } }, undefined, output.baselineMetrics)
     }
     // The two cycle-only judgements live here and only here: a sheet keeps their raw observations (durationMs, the
     // reload counters in telemetry) instead of judging them a second time with its own thresholds.
@@ -499,6 +540,107 @@ export class Rsi extends RsiCycle {
    * The baseline a sheet path is verified against: the metrics its symptom names, projected from the same window the
    * panel uses. A path with no matching metric gets none, and its proposal is judged on its evidence instead.
    */
+  /**
+   * Builds the machine-readable RSI bottleneck target sheet (卷宗模块 4): each of the four axes' health and red lines,
+   * and the five heaviest targets (axis, component, metric, current reading, threshold, symptom, desired action)
+   * ordered by how far over its line the reading is. Deterministic: only the stored day readings, the current
+   * snapshot, the round record and the surface record are read; nothing calls a model.
+   */
+  protected targetsSheet(): RsiTargetSheet {
+    const now = this.now()
+    const { store } = this.host
+    const days = store.maintenance.metrics.list()
+    const snapshot = store.get(KV.maintenance.architecture)
+    const values = currentArchValues(snapshot, days, now)
+    const perf = store.get(KV.maintenance.perf)
+    const surface = store.get(KV.maintenance.surface)
+    const candidates: (RsiBottleneckTarget & { weight: number })[] = []
+    const over = (axis: MaintenanceAxis, metric: string, threshold: number, desiredAction: string, symptom: string, targetComponent: string): void => {
+      const value = values[metric]
+      if (value === undefined || threshold <= 0 || value < threshold) return
+      candidates.push({ axis, targetComponent, metric, currentValue: value, threshold, symptom, desiredAction, weight: value / threshold })
+    }
+    const componentOf = (field: 'lines' | 'deadExports' | 'orphanFiles'): string =>
+      [...snapshot?.components ?? []].sort((left, right) => right[field] - left[field] || left.name.localeCompare(right.name))[0]?.name ?? KERNEL_COMPONENT
+    over('anti_bloat', 'arch.maxModuleLines', ARCH_MAX_MODULE_LINES, 'split_large_module',
+      `最大模块 ${values['arch.maxModuleLines'] ?? 0} 行超过 ${ARCH_MAX_MODULE_LINES} 行线`, componentOf('lines'))
+    over('anti_bloat', 'arch.largeModules', ARCH_LARGE_MODULES, 'split_large_module',
+      `${values['arch.largeModules'] ?? 0} 个模块超过 ${ARCH_LARGE_MODULE_LINES} 行`, componentOf('lines'))
+    over('anti_bloat', 'arch.duplicateGroups', ARCH_DUPLICATE_GROUPS, 'dedupe_exports', `重复实现 ${values['arch.duplicateGroups'] ?? 0} 组`, KERNEL_COMPONENT)
+    over('anti_bloat', 'arch.deadExports', ARCH_DEAD_EXPORTS, 'prune_dead_code', `死导出 ${values['arch.deadExports'] ?? 0} 个`, componentOf('deadExports'))
+    over('anti_bloat', 'arch.orphanFiles', ARCH_ORPHAN_FILES, 'prune_dead_code', `孤儿文件 ${values['arch.orphanFiles'] ?? 0} 个`, componentOf('orphanFiles'))
+    over('anti_bloat', 'arch.unusedBundles', ARCH_UNUSED_BUNDLES, 'prune_unused_plugins',
+      `闲置未挂载包 ${values['arch.unusedBundles'] ?? 0} 个`, snapshot?.unusedBundleSamples?.[0] ?? KERNEL_COMPONENT)
+    over('anti_bloat', 'arch.netLineDelta', ARCH_NET_LINE_GROWTH, 'prune_dead_code',
+      `相对上一份快照净增 ${values['arch.netLineDelta'] ?? 0} 行`, KERNEL_COMPONENT)
+    over('anti_bloat', 'arch.growthStreak', ARCH_GROWTH_STREAK, 'prune_dead_code',
+      `源码连续 ${values['arch.growthStreak'] ?? 0} 期只增不减`, KERNEL_COMPONENT)
+    over('anti_bloat', 'surface.zeroCallTools', SURFACE_ZERO_CALL_MIN, 'trim_cold_surface',
+      `零调用工具 ${values['surface.zeroCallTools'] ?? 0} 个（Top：${surface?.zeroCallTools.join('、') ?? '无'}）`, KERNEL_COMPONENT)
+    over('anti_bloat', 'surface.zeroCallSkills', SURFACE_ZERO_CALL_MIN, 'trim_cold_surface',
+      `零调用技能 ${values['surface.zeroCallSkills'] ?? 0} 个（Top：${surface?.zeroCallSkills.join('、') ?? '无'}）`, KERNEL_COMPONENT)
+    // 维护轮耗时只在当日样本够数时进靶标：样本少的分位数是毛刺。
+    if ((values['perf.roundSamples'] ?? 0) >= PERF_ROUND_MIN_SAMPLES) {
+      const stage = perf?.slowestStage
+      const stageMs = stage === undefined ? undefined : perf?.stages?.[stage]
+      over('perf_cost', 'perf.roundP90Ms', PERF_ROUND_P90_MS, 'cut_round_latency',
+        `维护轮 P90 ${values['perf.roundP90Ms'] ?? 0}ms（${stage === undefined ? '阶段未记录' : `${stage}=${Math.round(stageMs ?? 0)}ms`}）`, KERNEL_COMPONENT)
+    }
+    over('perf_cost', 'arch.eventLoopLagP90Ms', ARCH_EVENT_LOOP_LAG_P90_MS, 'cut_round_latency',
+      `事件循环延迟 P90 ${values['arch.eventLoopLagP90Ms'] ?? 0}ms`, KERNEL_COMPONENT)
+    over('perf_cost', 'perf.rssMb', PERF_RSS_MB, 'reduce_memory', `常驻内存 ${values['perf.rssMb'] ?? 0}MB`, KERNEL_COMPONENT)
+    over('perf_cost', 'perf.heapUsedMb', PERF_HEAP_MB, 'reduce_memory', `堆占用 ${values['perf.heapUsedMb'] ?? 0}MB`, KERNEL_COMPONENT)
+    over('perf_cost', 'perf.dbSizeMb', PERF_DB_MB, 'reduce_memory', `SQLite 体积 ${values['perf.dbSizeMb'] ?? 0}MB`, KERNEL_COMPONENT)
+    over('perf_cost', 'perf.reloadMs', PERF_RELOAD_MS, 'cut_round_latency', `插件启动到 ready ${values['perf.reloadMs'] ?? 0}ms`, KERNEL_COMPONENT)
+    over('flow_waste', 'swarm.reclaims', SWARM_RECLAIMS_HOTSPOT, 'reduce_swarm_reclaims',
+      `蜂群重试回收 ${values['swarm.reclaims'] ?? 0} 次`, KERNEL_COMPONENT)
+    over('flow_waste', 'swarm.nudges', SWARM_NUDGE_HOTSPOT, 'reduce_swarm_reclaims', `续跑提醒 ${values['swarm.nudges'] ?? 0} 次`, KERNEL_COMPONENT)
+    const ratio = values['swarm.outputRatio']
+    if (ratio !== undefined && ratio > 0 && ratio < SWARM_OUTPUT_RATIO) {
+      candidates.push({ axis: 'flow_waste', targetComponent: KERNEL_COMPONENT, metric: 'swarm.outputRatio', currentValue: ratio,
+        threshold: SWARM_OUTPUT_RATIO, symptom: `产出比 ${share(ratio)} 低于 ${share(SWARM_OUTPUT_RATIO)}`,
+        desiredAction: 'improve_swarm_throughput', weight: SWARM_OUTPUT_RATIO / ratio })
+    }
+    // 外部进件转化：投递样本够数且落地率低于线时才进靶标。
+    const submitted = values['intake.submitted'] ?? 0
+    if (submitted >= RSI_MIN_SAMPLES) {
+      const landed = values['intake.landed'] ?? 0
+      const expected = Math.ceil(submitted * INTAKE_LANDING_RATE)
+      if (landed < expected) {
+        candidates.push({ axis: 'external_conversion', targetComponent: KERNEL_COMPONENT, metric: 'intake.landed',
+          currentValue: landed, threshold: expected, symptom: `外部进件 ${submitted} 条只落地 ${landed} 条`,
+          desiredAction: 'improve_intake_conversion', weight: expected / Math.max(landed, 1) })
+      }
+    }
+    candidates.sort((left, right) => right.weight - left.weight || left.metric.localeCompare(right.metric))
+    const axes = AXES.map(axis => {
+      const fired = candidates.filter(item => item.axis === axis)
+      const peak = fired.reduce((max, item) => Math.max(max, item.weight), 0)
+      return { axis, health: fired.length ? peak >= 2 ? 'red' as const : 'warn' as const : 'ok' as const,
+        redLines: fired.map(item => ({ metric: item.metric, currentValue: item.currentValue, threshold: item.threshold })) }
+    })
+    return { generatedAt: now.toISOString(), axes, targets: candidates.slice(0, 5).map(({ weight: _weight, ...target }) => target) }
+  }
+
+  /**
+   * Writes the RSI bottleneck target sheet (卷宗模块 4) atomically (temp file then rename) to the configured export
+   * path, or to `<stateDir>/rsi-bottleneck-targets.json` when none is configured. A write failure leaves the round
+   * untouched and returns undefined; otherwise the path written is returned.
+   */
+  exportTargets(): string | undefined {
+    const target = this.host.exportTargetsPath?.trim()
+    const path = target !== undefined && target !== '' ? target
+      : this.host.stateDir !== undefined ? join(this.host.stateDir, 'rsi-bottleneck-targets.json') : undefined
+    if (path === undefined) return undefined
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      const temporary = `${path}.${process.pid}.tmp`
+      writeFileSync(temporary, `${JSON.stringify(this.targetsSheet(), null, 2)}\n`, 'utf8')
+      renameSync(temporary, path)
+      return path
+    } catch { return undefined }
+  }
+
   protected baselineOf(fingerprint: string, values: Record<string, number>): Record<string, number> | undefined {
     if (fingerprint.startsWith('tax:pressure:')) {
       const role = fingerprint.slice('tax:pressure:'.length) as PrefixRole

@@ -22,7 +22,7 @@ import { feishuChannel, feishuTriggerId } from '../src/sources/feishu-trigger.ts
 import { githubLink } from '../src/sources/github-channel.ts'
 import { githubChannel } from '../src/sources/github-trigger.ts'
 import { followupOwners, type ChannelRef, type ContractEnvelope, type Decision, type Ticket } from '../src/core/index.ts'
-import { contractInbox } from '../src/app/views/maintenance.ts'
+import { MAINTENANCE_AXES, axisViews, componentsView, contractInbox, maintenanceView } from '../src/app/views/maintenance.ts'
 
 let directory: string
 let store: Store
@@ -544,4 +544,50 @@ it('keeps the first Channel as the reply target when the Ticket has one', () => 
   expect(ticketRow(snapshot(host), store.tickets.get('t1')!).reply).toMatchObject({ source: 'feishu',
     url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1' })
   expect(ticketDetail(host, 't1')!.reply).toMatchObject({ source: 'feishu' })
+})
+
+it('projects the component health and the four axes from the stored snapshot and proposal metadata', () => {
+  const snapshot = componentsView({ at: '2026-12-23T12:00:00.000Z', sourceFiles: 10, sourceLines: 100, maxModuleLines: 20,
+    largeModules: 0, duplicateGroups: 0, growthStreak: 0, componentsTotal: 3, deadExports: 4, orphanFiles: 2, unusedBundles: 1,
+    truncated: true, orphanFileSamples: ['src/lonely.ts'], unusedBundleSamples: ['@local/old'], netLineDelta: -5,
+    components: [{ name: 'kernel', repoClass: 'own_public', files: 2, lines: 50, maxModuleLines: 30, deadExports: 4, orphanFiles: 2 }] })
+  expect(snapshot).toMatchObject({ total: 3, deadExports: 4, orphanFiles: 2, unusedBundles: 1, truncated: true, netLineDelta: -5 })
+  expect(snapshot!.items[0]).toMatchObject({ name: 'kernel', repoClass: 'own_public' })
+  expect(componentsView(undefined)).toBeUndefined()
+  // Order reads severity x over-line x component weight x saving yield; only open proposals are red lines.
+  const base = { target: 'x', hypothesis: 'h', evidence: 'e', expectedDelta: 'd', risk: 'low' as const, baselineMetrics: {},
+    createdAt: '2026-12-23T12:00:00.000Z' }
+  const axes = axisViews([
+    { ...base, proposalId: 'p1', fingerprint: 'arch:a', status: 'sent', axis: 'anti_bloat', priorityScore: 9, targetComponent: 'kernel' },
+    { ...base, proposalId: 'p2', fingerprint: 'arch:b', status: 'draft', axis: 'anti_bloat', priorityScore: 4 },
+    { ...base, proposalId: 'p3', fingerprint: 'perf:a', status: 'verified_gain', axis: 'perf_cost', priorityScore: 6 },
+    { ...base, proposalId: 'p4', fingerprint: 'flow:a', status: 'dismissed', axis: 'flow_waste' },
+    { ...base, proposalId: 'p5', fingerprint: 'old:x', status: 'sent' },
+  ])
+  expect(axes.map(view => view.axis)).toEqual([...MAINTENANCE_AXES])
+  const anti = axes.find(view => view.axis === 'anti_bloat')!
+  expect(anti).toMatchObject({ proposals: 2, open: 2, verifiedGain: 0, verifiedRegress: 0 })
+  expect(anti.redLines.map(line => line.fingerprint)).toEqual(['arch:a', 'arch:b'])
+  expect(anti.redLines[0]).toMatchObject({ priorityScore: 9, targetComponent: 'kernel', risk: 'low' })
+  expect(axes.find(view => view.axis === 'perf_cost')).toMatchObject({ proposals: 1, open: 0, verifiedGain: 1 })
+  expect(axes.find(view => view.axis === 'flow_waste')).toMatchObject({ proposals: 1, open: 0 })
+  // A proposal without an axis belongs to none of the four (older rows are not guessed into an axis).
+  expect(axes.reduce((sum, view) => sum + view.proposals, 0)).toBe(4)
+})
+
+it('carries the components, axes and surface projections on the maintenance view, omitting absent sources', () => {
+  const host = { store, sources: { kind: () => undefined }, links: () => () => ({ url: '', label: { zh: '', en: '' } }) } as never
+  const base = { target: 'x', hypothesis: 'h', evidence: 'e', expectedDelta: 'd', risk: 'low' as const, baselineMetrics: {},
+    createdAt: '2026-12-23T12:00:00.000Z' }
+  const withData = maintenanceView(host, { proposals: [{ ...base, proposalId: 'p1', fingerprint: 'arch:a', status: 'sent', axis: 'anti_bloat' }],
+    days: [], architecture: { at: '2026-12-23T12:00:00.000Z', sourceFiles: 1, sourceLines: 10, maxModuleLines: 10, largeModules: 0,
+      duplicateGroups: 0, growthStreak: 0, deadExports: 0, orphanFiles: 0, components: [] },
+    surface: { at: '2026-12-23T12:00:00.000Z', windowDays: 30, tools: 2, skills: 1, zeroCallTools: ['cold-tool'], zeroCallSkills: [] } }, 0, 20)
+  expect(withData.components).toMatchObject({ total: 0, deadExports: 0, orphanFiles: 0 })
+  expect(withData.axes!.find(view => view.axis === 'anti_bloat')).toMatchObject({ proposals: 1, open: 1 })
+  expect(withData.surface).toMatchObject({ zeroCallTools: ['cold-tool'], windowDays: 30 })
+  const bare = maintenanceView(host, { proposals: [], days: [] }, 0, 20)
+  expect(bare.components).toBeUndefined()
+  expect(bare.surface).toBeUndefined()
+  expect(bare.axes!.map(view => view.axis)).toEqual([...MAINTENANCE_AXES])
 })

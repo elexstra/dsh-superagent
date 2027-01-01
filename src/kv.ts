@@ -110,9 +110,29 @@ export interface MaintenanceRsiCycle { lastMergedAt?: string; lastBatchSeq: numb
  */
 export interface MaintenanceSpike { at: string; keys: string[] }
 /**
+ * How a scanned component may be changed: a public repository of our own, a locally mounted bundle, an upstream
+ * component we may contribute a pull request to, or third-party code we only read (never propose a change to).
+ */
+export type ArchitectureRepoClass = 'own_public' | 'local_bundle' | 'upstream_pr_eligible' | 'third_party_readonly'
+/**
+ * One component's static health: its class (see `ArchitectureRepoClass`), size, and the two subtraction readings of
+ * its own code (named exports nothing else mentions, source files nothing else imports).
+ */
+export interface ArchitectureComponent {
+  name: string
+  repoClass: ArchitectureRepoClass
+  files: number
+  lines: number
+  maxModuleLines: number
+  deadExports: number
+  orphanFiles: number
+}
+/**
  * The weekly architecture snapshot (see `src/maintenance/architecture.ts`): one bounded scan of the deployment's own
- * source and installed plugins, kept so a week of daily rows read the same numbers instead of rescanning. The growth
- * streak is how many consecutive weekly scans only grew; the sample names real files for a proposal's target.
+ * source, the components the installed profile mounts and any configured component roots, kept so a week of daily
+ * rows read the same numbers instead of rescanning. The growth streak is how many consecutive weekly scans only grew;
+ * the samples name real files for a proposal's target. Every field added after the first shape is optional, so an old
+ * stored snapshot still reads.
  */
 export interface ArchitectureSnapshot {
   /** When the scan ran: the weekly gate and the snapshot's freshness are read from it. */
@@ -129,6 +149,70 @@ export interface ArchitectureSnapshot {
   growthStreak: number
   /** Files an I/O error kept from being read: the totals are a lower bound when it is set. */
   unreadableFiles?: number
+  /** A cap (the shared scan budget or a per-root one) cut this scan short: the totals are a lower bound. */
+  truncated?: boolean
+  /**
+   * The source-configuration fingerprint the scan ran with (the configured roots, exclusions, catalog and archive
+   * directory, normalized and sorted): a snapshot written under another configuration is stale even inside the week,
+   * so a changed configuration rescans once. Absent on snapshots written before the field existed (also stale).
+   */
+  sources?: string
+  /** The heaviest components by source lines, at most `ARCH_COMPONENT_TOP` of them. */
+  components?: ArchitectureComponent[]
+  /** How many components the scan measured in total, the ranking above being only its top. */
+  componentsTotal?: number
+  /** Named exports no other source file of the same component mentions, tests/entries/declarations excluded. */
+  deadExports?: number
+  deadExportSamples?: { file: string; symbol: string }[]
+  /** Source files a component's entries and configs do not point at and no other file imports. */
+  orphanFiles?: number
+  orphanFileSamples?: string[]
+  /** Subdirectories of the configured bundle archive that the installed profile does not mount (never deleted). */
+  unusedBundles?: number
+  unusedBundleSamples?: string[]
+  /** Lines this full scan added to (positive) or removed from (negative) the previous snapshot's sourceLines. */
+  netLineDelta?: number
+}
+
+/**
+ * The stage timings of one slow maintenance round, in milliseconds: the probes, the architecture scan inside the
+ * telemetry pass, the metrics roll-up itself and the RSI cycle that runs after the sheet is stored.
+ */
+export interface MaintenanceRoundStages {
+  inspectProbesMs?: number
+  archScanMs?: number
+  metricsMs?: number
+  rsiCycleMs?: number
+}
+/**
+ * The day's slow-channel round durations and the latest round's stage timings (KV, bounded by `PERF_ROUND_SAMPLES_MAX`
+ * per day): a new day starts a fresh distribution, and the row reads P50/P90 from here instead of one last reading.
+ */
+export interface MaintenancePerf {
+  /** The ISO day the `rounds` belong to. */
+  date: string
+  /** The day's slow-round durations in ms, oldest first. */
+  rounds: number[]
+  /** The latest slow round's stage timings in ms (a stage that did not run that round is absent). */
+  stages?: MaintenanceRoundStages
+  /** The stage of the latest round that took the longest, for attribution; a key of `MaintenanceRoundStages`. */
+  slowestStage?: keyof MaintenanceRoundStages
+}
+/** The last plugin start / reload from construction to ready: written by the Runtime and read for `perf.reloadMs`. */
+export interface MaintenanceReload { at: string; ms: number }
+/** Per-name last call time (ISO) of the tools and skills the event stream has reported (max-folded, idempotent). */
+export interface SurfaceCalls { tools: Record<string, string>; skills: Record<string, string> }
+/**
+ * The static-surface reading: which injected tools and skills the event stream did not call in the window, heaviest
+ * registration line first (at most `SURFACE_TOP` of each), plus how many of each were measured in total.
+ */
+export interface MaintenanceSurface {
+  at: string
+  windowDays: number
+  zeroCallTools: string[]
+  zeroCallSkills: string[]
+  tools: number
+  skills: number
 }
 
 /** One attention contract a front-hall turn settled; its non-human assistant reply Trigger is bound at turn/end. */
@@ -197,7 +281,15 @@ export const KV = {
     /** The telemetry event-stream cursor: the last event seq folded into the day's metric row (see `recordMetrics`). */
     metricCursor: record<{ seq: number; at: string }>('maintenance-metric-cursor'),
     /** The weekly architecture snapshot the arch metrics read: one scan per week, with its growth streak (see `ArchitectureSnapshot`). */
-    architecture: record<ArchitectureSnapshot>('maintenance-architecture') },
+    architecture: record<ArchitectureSnapshot>('maintenance-architecture'),
+    /** The day's slow-round durations and the latest round's stage timings (see `MaintenancePerf`). */
+    perf: record<MaintenancePerf>('maintenance-perf'),
+    /** The last plugin start / reload from construction to ready (see `MaintenanceReload`). */
+    reload: record<MaintenanceReload>('maintenance-reload'),
+    /** The last call time per tool and skill name, for the zero-call surface reading (see `SurfaceCalls`). */
+    surfaceCalls: record<SurfaceCalls>('maintenance-surface-calls'),
+    /** The injected tools and skills with no call in the window, heaviest first (see `MaintenanceSurface`). */
+    surface: record<MaintenanceSurface>('maintenance-surface') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

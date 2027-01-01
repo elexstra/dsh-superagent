@@ -1,5 +1,6 @@
 /** Maintenance page projections: the probe findings of an inspection, telemetry windows, RSI proposals, the maintenance-only ticket list, and the front hall's contract mailbox. */
 import { CONTRACT_NEXT, maintenanceTicket, type ContractEnvelope, type ContractStatus, type Ticket, type TicketOutcome } from '../../core/index.ts'
+import type { ArchitectureComponent, ArchitectureRepoClass, ArchitectureSnapshot, MaintenanceSurface } from '../../kv.ts'
 import { METRICS, metricDirection, windowMetrics, type MetricDirection, type MetricSpec, type RsiDimension } from '../../maintenance/telemetry.ts'
 import { newestFirst, page, snapshot, type ViewHost } from './records.ts'
 import { ticketRow, type TicketListView } from './tickets.ts'
@@ -91,6 +92,84 @@ export interface MaintenanceSheetView {
   rsiBatchId?: string | null
   errors: string[]
 }
+/**
+ * The four stable evaluation axes (卷宗模块 3): code and plugin anti-bloat, runtime performance and cost, flow
+ * throughput and waste, and the conversion of external evolution. Every rule and proposal belongs to exactly one.
+ */
+export type MaintenanceAxis = 'anti_bloat' | 'perf_cost' | 'flow_waste' | 'external_conversion'
+/** The four axes in display order: the one list the projections and the RSI rules both read. */
+export const MAINTENANCE_AXES: readonly MaintenanceAxis[] = ['anti_bloat', 'perf_cost', 'flow_waste', 'external_conversion']
+/** The component health summary the maintenance page reads (卷宗模块 1): the snapshot's ranking and subtraction sums. */
+export interface MaintenanceComponentsView {
+  at: string
+  /** Components measured before the Top ranking cap. */
+  total: number
+  /** The heaviest components by source lines (at most `ARCH_COMPONENT_TOP`). */
+  items: ArchitectureComponent[]
+  deadExports: number
+  orphanFiles: number
+  unusedBundles?: number
+  netLineDelta?: number
+  truncated?: boolean
+  deadExportSamples?: { file: string; symbol: string }[]
+  orphanFileSamples?: string[]
+  unusedBundleSamples?: string[]
+}
+/** One of the four stable axes as the page projects it (卷宗模块 3). */
+export interface MaintenanceAxisView {
+  axis: MaintenanceAxis
+  /** Proposals under this axis, open and settled alike (an older record without an axis belongs to none). */
+  proposals: number
+  /** Proposals still in flight (`draft` / `sent` / `accepted`). */
+  open: number
+  verifiedGain: number
+  verifiedRegress: number
+  /** The heaviest open proposals' fingerprints, highest priority first (at most five). */
+  redLines: { fingerprint: string; priorityScore?: number; targetComponent?: string; risk: 'low' | 'medium' | 'high' }[]
+}
+/** The component health summary projected from the architecture snapshot, or undefined when none is stored. */
+export function componentsView(snapshot: ArchitectureSnapshot | undefined): MaintenanceComponentsView | undefined {
+  if (!snapshot) return undefined
+  return { at: snapshot.at, total: snapshot.componentsTotal ?? snapshot.components?.length ?? 0, items: [...snapshot.components ?? []],
+    deadExports: snapshot.deadExports ?? 0, orphanFiles: snapshot.orphanFiles ?? 0,
+    ...snapshot.unusedBundles === undefined ? {} : { unusedBundles: snapshot.unusedBundles },
+    ...snapshot.netLineDelta === undefined ? {} : { netLineDelta: snapshot.netLineDelta },
+    ...snapshot.truncated ? { truncated: true } : {},
+    ...snapshot.deadExportSamples?.length ? { deadExportSamples: snapshot.deadExportSamples } : {},
+    ...snapshot.orphanFileSamples?.length ? { orphanFileSamples: snapshot.orphanFileSamples } : {},
+    ...snapshot.unusedBundleSamples?.length ? { unusedBundleSamples: snapshot.unusedBundleSamples } : {} }
+}
+/** The four axes aggregated from the proposals' own metadata: counts, measured outcomes and the open red lines. */
+export function axisViews(proposals: readonly MaintenanceProposalView[]): MaintenanceAxisView[] {
+  return MAINTENANCE_AXES.map(axis => {
+    const mine = proposals.filter(item => item.axis === axis)
+    const open = mine.filter(item => item.status === 'draft' || item.status === 'sent' || item.status === 'accepted')
+    return { axis, proposals: mine.length, open: open.length,
+      verifiedGain: mine.filter(item => item.status === 'verified_gain').length,
+      verifiedRegress: mine.filter(item => item.status === 'verified_regress').length,
+      redLines: [...open].sort((left, right) => (right.priorityScore ?? 0) - (left.priorityScore ?? 0)
+        || right.createdAt.localeCompare(left.createdAt)).slice(0, 5).map(item => ({ fingerprint: item.fingerprint,
+        ...item.priorityScore === undefined ? {} : { priorityScore: item.priorityScore },
+        ...item.targetComponent === undefined ? {} : { targetComponent: item.targetComponent }, risk: item.risk })) }
+  })
+}
+/** What kind of change one proposal asks for. */
+export type MaintenanceProposalKind = 'perf_optimize' | 'code_prune' | 'plugin_slim' | 'flow_fix'
+/** The unit of a quantified reduction target. */
+export type MaintenanceSavingKind = 'lines' | 'ms' | 'chars' | 'count' | 'mb'
+/** One quantified reduction target: the reading a change moves and the hard numbers before and after it. */
+export interface MaintenanceSavings {
+  kind: MaintenanceSavingKind
+  /** The telemetry or snapshot reading it moves (a `METRICS` key when there is one). */
+  metric?: string
+  /** The reading now and the target after the change. */
+  from: number
+  to: number
+  /** How much the change is expected to save (the non-negative reduction `from - to`). */
+  amount: number
+}
+/** The saving an external intake proposal declares: the observable metric key (a `METRICS` key) and hard numbers. */
+export interface MaintenanceExpectedSavings { metric?: string; kind?: MaintenanceSavingKind; current?: number; target?: number; amount?: number }
 /** One path as a batch merged it: how many sheets hit it, which ones, the baseline its rule read, and how it is trending. */
 export interface MaintenanceBatchPath extends MaintenanceOptimizationPath {
   occurrences: number
@@ -103,6 +182,18 @@ export interface MaintenanceBatchPath extends MaintenanceOptimizationPath {
   risk?: 'low' | 'medium' | 'high'
   /** The weekly architecture snapshot a path was drawn from, when it has one: its cool-down is scoped by it. */
   snapshotAt?: string
+  /** The stable evaluation axis the path belongs to (卷宗模块 3). */
+  axis?: MaintenanceAxis
+  /** What kind of change the path asks for. */
+  proposalKind?: MaintenanceProposalKind
+  /** The component the change would land in: the kernel name or a scanned component's name. */
+  targetComponent?: string
+  /** How that component may be changed (`own_public` / `local_bundle` / `upstream_pr_eligible` / `third_party_readonly`). */
+  repoClass?: ArchitectureRepoClass
+  /** The quantified reduction target, when the path can state one. */
+  savings?: MaintenanceSavings
+  /** Deterministic net-yield priority: severity x over-line x component weight x saving yield. */
+  priorityScore?: number
 }
 /** One path an assessment left out, and why: the audit trail that keeps a missing path explainable. */
 export interface MaintenanceDroppedPath {
@@ -213,7 +304,19 @@ export interface MaintenanceRsiBatchView {
    * must still see after approval, since no inspection sheet carries them. Absent on an RSI assessment.
    */
   external?: { atomId: string; fingerprint: string; origin?: { file?: string; script?: string }
-    plan: { steps: string[]; verify: string; backup: string; rollback: string } }
+    plan: { steps: string[]; verify: string; backup: string; rollback: string }
+    /** Optional metadata the intake proposal declared: target component, cleanup, class and expected savings. */
+    targetComponent?: string; cleanup?: string; repoClass?: ArchitectureRepoClass; expectedSavings?: MaintenanceExpectedSavings }
+  /** The stable evaluation axis of the case (卷宗模块 3): set on external intake cases and rule-derived assessments. */
+  axis?: MaintenanceAxis
+  proposalKind?: MaintenanceProposalKind
+  targetComponent?: string
+  repoClass?: ArchitectureRepoClass
+  expectedSavings?: MaintenanceExpectedSavings
+  cleanup?: string
+  priorityScore?: number
+  /** Where the case came from: `intake` for the external bridge, `rsi` for a rule window. */
+  source?: string
   /** When every path of a pending assessment naturally recovered or expired, so it left the queue silently (see `Rsi.reconcileStale`). */
   obsoletedAt?: string
   /** The anchor of that automatic exit (`maintenance:obsolete:<at>`): never a person's verdict or a panel click. */
@@ -332,6 +435,30 @@ export interface MaintenanceProposalView {
   withdrawn?: { at: string; rollbackId: string; reason: string }
   /** Set when a person's terminal verdict on the assessment overruled this proposal's automatic one (kept as history). */
   overruled?: { status: MaintenanceProposalVerdict; by: 'rejected' | 'dismissed'; batchId: string; at: string }
+  /** The stable evaluation axis the proposal belongs to (卷宗模块 3). */
+  axis?: MaintenanceAxis
+  /** What kind of change the proposal asks for. */
+  proposalKind?: MaintenanceProposalKind
+  /** The component the change lands in: the kernel name or a scanned component's name. */
+  targetComponent?: string
+  /** How that component may be changed (`own_public` / `local_bundle` / `upstream_pr_eligible` / `third_party_readonly`). */
+  repoClass?: ArchitectureRepoClass
+  /** The quantified reduction target, when the proposal can state one. */
+  savings?: MaintenanceSavings
+  /** Deterministic net-yield priority: severity x over-line x component weight x saving yield. */
+  priorityScore?: number
+  /** Where the record came from: a rule id, `intake` for the external bridge, or another source id. */
+  source?: string
+  /** The external atom id of an intake proposal: the funnel dedupes one submission by it across its ledger rows. */
+  atomId?: string
+  /** What the change can remove (static pruning / cleanup), when it is a subtraction proposal. */
+  cleanup?: string
+  /** The savings the proposal declares: the observable metric key and the expected amount (external intake uses it too). */
+  expectedSavings?: MaintenanceExpectedSavings
+  /** Machine reason when a case settled automatically or closed through its landing ticket. */
+  settledReason?: string
+  /** The closure of a static intake change: the landing ticket's review evidence and the pruned lines. */
+  closure?: { at: string; ticketId: string; basis: 'ticket_review' | 'ticket_completed'; note: string; prunedLines?: number }
 }
 /**
  * 契约状态的分组顺序：直接取状态迁移表的键序（open → awaiting_owner → answered → expired → superseded），
@@ -385,6 +512,12 @@ export interface MaintenanceView {
   fastRounds?: MaintenanceFastRound[]
   /** The RSI assessments, newest first, with their source sheets and posterior metrics. */
   rsiBatches?: MaintenanceRsiBatchView[]
+  /** The component health summary from the weekly architecture snapshot (卷宗模块 1); omitted when none is stored. */
+  components?: MaintenanceComponentsView
+  /** The four stable axes aggregated from the proposals (卷宗模块 3). */
+  axes?: MaintenanceAxisView[]
+  /** The zero-call injected tool and skill names (卷宗模块 2/5), omitted when no surface read was stored. */
+  surface?: MaintenanceSurface
 }
 
 /** The `METRICS` table read loosely: the dimension grouping reads it, and it stays the one definition of the keys. */
@@ -428,12 +561,16 @@ export function maintenanceTicketList(host: ViewHost, offset: number, limit: num
 /** Builds the `GET maintenance` response from stored records and the ticket page it was asked for. */
 export function maintenanceView(host: ViewHost, data: { inspection?: MaintenanceInspectionView; days: readonly MaintenanceMetricDay[];
   proposals: readonly MaintenanceProposalView[]; sheets?: readonly MaintenanceSheetView[]; cycle?: MaintenanceCycleView;
-  fastRounds?: readonly MaintenanceFastRound[]; rsiBatches?: readonly MaintenanceRsiBatchView[] }, offset: number, limit: number,
+  fastRounds?: readonly MaintenanceFastRound[]; rsiBatches?: readonly MaintenanceRsiBatchView[];
+  architecture?: ArchitectureSnapshot; surface?: MaintenanceSurface }, offset: number, limit: number,
   now = Date.now()): MaintenanceView {
+  const components = componentsView(data.architecture)
   return { inspection: data.inspection ?? { health: 'ok', findings: [] }, tickets: maintenanceTicketList(host, offset, limit),
     telemetry: telemetryView(data.days, now), proposals: [...data.proposals], sheets: [...data.sheets ?? []],
     cycle: data.cycle ?? { pending: 0, batchSize: 0 },
     // The ring is trimmed again on read: a round older than the window disappears even if no new round rewrote it.
-    fastRounds: trimFastRounds(data.fastRounds ?? [], now), rsiBatches: [...data.rsiBatches ?? []] }
+    fastRounds: trimFastRounds(data.fastRounds ?? [], now), rsiBatches: [...data.rsiBatches ?? []],
+    axes: axisViews(data.proposals),
+    ...components === undefined ? {} : { components }, ...data.surface === undefined ? {} : { surface: data.surface } }
 }
 

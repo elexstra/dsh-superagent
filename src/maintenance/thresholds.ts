@@ -121,3 +121,57 @@ export const ARCH_SCAN_MAX_FILE_BYTES = 512 * 1024
 export const ARCH_SCAN_MAX_TOTAL_BYTES = 8 * 1024 * 1024
 /** 一轮 arch.optimize 最多带出的路径数：只啃最重的一到两处。 */
 export const ARCH_MAX_PATHS = 2
+/**
+ * 组件画像榜单（快照 `components[]`）最多保留的组件数：按源码行数降序取前这么多。
+ * 整次扫描覆盖的组件总数另记 `componentsTotal`，所以榜单之外仍有几件一眼可见。
+ */
+export const ARCH_COMPONENT_TOP = 12
+/** 每份样例清单（死导出 `file:symbol`、孤儿文件、闲置包名）最多留多少条：只给定位线索，不是全量账本。 */
+export const ARCH_SAMPLE_LIMIT = 8
+/**
+ * 一次体检所有组件共享的硬总预算：总共最多读这么多源码文件、这么多字节。
+ * 单根上限（`ARCH_SCAN_MAX_FILES` / `ARCH_SCAN_MAX_TOTAL_BYTES`）继续各自生效，两者取小者；
+ * 组件再多也不会让一次扫描越过这里，越过就截断并在快照上记 `truncated`。
+ */
+export const ARCH_SCAN_BUDGET_FILES = 6_000
+export const ARCH_SCAN_BUDGET_BYTES = 32 * 1024 * 1024
+
+/**
+ * 维7 运行时性能与算力开销（perf.*，读当日遥测行）：维护轮耗时按当日滚动分布读 P50/P90。
+ * 少于 `PERF_ROUND_MIN_SAMPLES` 个慢通道样本不写 P90 —— 一两次样本的 P90 只是毛刺，不能拿来判「轮次变慢」，
+ * 规则判定用 P90（`perf.roundP90Ms`）替代单点末值 `arch.maintenanceRoundMs`（后者保留兼容，仍是最新一轮）。
+ * P90 提案线沿用维护轮的历史线 `ARCH_ROUND_MS`（120000ms），不高于它。
+ */
+export const PERF_ROUND_MIN_SAMPLES = 5
+export const PERF_ROUND_P90_MS = ARCH_ROUND_MS
+/** 当日滚动轮耗时样本在 KV 里最多保留的条数（15 分钟一轮约 96 轮/日，留出余量）。 */
+export const PERF_ROUND_SAMPLES_MAX = 128
+/**
+ * 维7 静态上下文冷面（surface.*）：事件流近这么多天里一次都没调用过的已注入工具/技能算「冷」。
+ * 零调用的名称（按注册行长度从重到轻）最多在 KV 里留 `SURFACE_TOP` 条，供靶标与提案点名最该删的那几个。
+ */
+export const SURFACE_ZERO_CALL_DAYS = 30
+export const SURFACE_TOP = 8
+/**
+ * 维3 蜂群异常回收门禁（Stage B 的规则读它）：调度器状态里一单的重试回收次数（跨看板累加）到这条线就立项查根因。
+ * 续跑提醒热点线 `SWARM_NUDGE_HOTSPOT`（3）管的是一张看板的催促次数；重试回收是更重的浪费（一次回收 = 一次
+ * 被打断/重启的重来），线取高一个量级（10）。只有阈值定义在这里，规则不在这里。
+ */
+export const SWARM_RECLAIMS_HOTSPOT = 10
+/** 维7 减法与反熵增的提案线（arch.optimize 的候选）：死导出、孤儿文件、闲置未挂载包与净膨胀行数。 */
+export const ARCH_DEAD_EXPORTS = 5
+export const ARCH_ORPHAN_FILES = 3
+export const ARCH_UNUSED_BUNDLES = 1
+/** 相对上一份快照的净增行数到这条线就立项看「只加不删」。 */
+export const ARCH_NET_LINE_GROWTH = 1_000
+/** 维7 运行时性能的提案线（perf.overhead 规则）：RSS / 堆 / SQLite 体积（MB）与热重载耗时（ms）。 */
+export const PERF_RSS_MB = 1024
+export const PERF_HEAP_MB = 512
+export const PERF_DB_MB = 256
+export const PERF_RELOAD_MS = 5_000
+/** 冷面静态税的提案线：近窗口内零调用的已注入工具 / 技能数量到这条线就点名列 Top 名称。 */
+export const SURFACE_ZERO_CALL_MIN = 1
+/** 外源进件转化（external_conversion 主轴）：投递到落地的最低转化率线。 */
+export const INTAKE_LANDING_RATE = 0.5
+/** 四主轴排序：每轮评估优先聚焦的最痛路径数（评估单仍最多带 RSI_MAX_PATHS 条，兼容旧口径）。 */
+export const RSI_FOCUS_PATHS = 3

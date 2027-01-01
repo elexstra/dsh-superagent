@@ -32,15 +32,17 @@ import type { Store } from '../app/store.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { MainPresetMigration, MainSessionPreset } from '../app/sessions.ts'
 import type { PrefixMeasure, PrefixRole } from '../app/tax.ts'
-import { KV, record, type MaintenanceRsiCycle, type MaintenanceSchedule } from '../kv.ts'
+import { KV, record, type MaintenanceRoundStages, type MaintenanceRsiCycle, type MaintenanceSchedule } from '../kv.ts'
 import { healthOf, inspect, reverify, PROBES, type FileAccess, type InspectorDeps, type Probe } from './inspector.ts'
 import { liveModuleLines, refreshArchitecture, type ArchSources } from './architecture.ts'
 import { RepairBridge, type RepairOutcome } from './repair-bridge.ts'
 import { Rsi, archivedSheet, riskOfPath, type RsiReviewRequest } from './rsi.ts'
-import { higherRisk, INTAKE_SPOOL_DIR, INTAKE_SPOOL_MAX_BYTES, INTAKE_SPOOL_POLL_MS, INTAKE_SPOOL_RECEIPT_TTL_MS,
-  ProposalSubmissionSchema, proposalSubmissionResponse, proposalTrigger,
-  type ProposalSubmission, type ProposalSubmissionResult } from './proposal.ts'
-import { recordMetrics, windowMetrics, type MaintenanceEvent } from './telemetry.ts'
+import { KERNEL_COMPONENT, priorityScoreOf } from './rsi/paths.ts'
+import type { RsiRecord } from './rsi/types.ts'
+import { higherRisk, intakeSavingsOf, INTAKE_SPOOL_DIR, INTAKE_SPOOL_MAX_BYTES, INTAKE_SPOOL_POLL_MS, INTAKE_SPOOL_RECEIPT_TTL_MS,
+  ProposalSubmissionSchema, proposalSubmissionResponse, proposalTrigger, proposalTriggerId, repoClassOf, savingsTargetOf,
+  type AtomicProposal, type ProposalOrigin, type ProposalSubmission, type ProposalSubmissionResult } from './proposal.ts'
+import { recordMetrics, recordRoundPerf, windowMetrics, type MaintenanceEvent, type PerfSources } from './telemetry.ts'
 import { yieldTo } from './scheduling.ts'
 import { share, SEVERITY_RANK } from './summary.ts'
 import { FOLLOWUP_BACKLOG, HOLD_HOTSPOT, REVIEW_RETURN_RATE, REWORK_RATE, RSI_BATCH_SHEETS, RSI_MERGE_INTERVAL_MS, RSI_MIN_SAMPLES,
@@ -88,6 +90,18 @@ export interface MaintenanceHost {
   readonly views: () => ViewHost
   readonly profileDir?: string
   readonly sharedDir?: string
+  /** Extra component roots for the architecture scan (neutral config `archComponentRoots`). */
+  readonly archComponentRoots?: readonly string[]
+  /** Component name or path exclusion patterns for the architecture scan (`archExcludePatterns`). */
+  readonly archExcludePatterns?: readonly string[]
+  /** Optional neutral component catalog file for the architecture scan (`archCatalogPath`). */
+  readonly archCatalogPath?: string
+  /** Optional archived-bundle directory for the unused-bundle inventory (`archBundleArchiveDir`). */
+  readonly archBundleArchiveDir?: string
+  /** Where the RSI bottleneck targets file is exported; empty means the default under the state directory. */
+  readonly rsiTargetsExportPath?: string
+  /** Runtime performance readings for the telemetry row; absent measures process memory and the Store's own DB size. */
+  readonly perf?: () => Partial<PerfSources>
   readonly tax?: () => Record<PrefixRole, PrefixMeasure>
   /** Inspection period in milliseconds; defaults to `MAINTENANCE_INTERVAL_MS`. */
   readonly intervalMs?: number
@@ -137,6 +151,15 @@ const SUGGESTED_PATH: Record<string, string> = { config: 'profile 的 cordis.yml
   session: 'src/core/tickets.ts 与 src/executor/dsh.ts 的会话续接', channel: 'src/app/outbox.ts 与来源适配',
   budget: 'src/limits.ts 与提示词分段', flow: 'src/core/tickets.ts 的尾巴聚合与准入' }
 const message = (error: unknown): string => error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+
+/** Bytes of the Store's SQLite database plus its WAL file under `stateDir`; undefined when neither file exists yet. */
+function stateDbBytes(stateDir: string): number | undefined {
+  let total = 0, found = false
+  for (const name of ['orchestrator.sqlite', 'orchestrator.sqlite-wal']) {
+    try { total += statSync(join(stateDir, name)).size; found = true } catch { /* A missing WAL is the normal case before the first write. */ }
+  }
+  return found ? total : undefined
+}
 
 /**
  * The flow-stall section of a sheet: how many open tickets and holds the round scanned, how many stall findings it
@@ -256,6 +279,8 @@ export class Maintenance {
       // 第七维的落单前实时复核：同步读一行模块的真实行数（门禁也可能从同步的 reconcileStale 走到），
       // 快照可疑时重扫一次并写回 KV，Rsi 自己保证同一份快照只扫一次。
       fileLines: path => this.host.fileLines ? this.host.fileLines(path) : liveModuleLines(path, this.archRoots()),
+      ...host.rsiTargetsExportPath ? { exportTargetsPath: host.rsiTargetsExportPath } : {},
+      stateDir: host.machine.stateDir,
       rescanArchitecture: async () => {
         const sources = this.archScanSources()
         return sources === undefined ? undefined : await refreshArchitecture(this.host.store, sources)
@@ -467,14 +492,20 @@ export class Maintenance {
 
   /**
    * The file half of the architecture scan's sources: the deployment's own source and installed plugins when the host
-   * knows their directories, the file seam, and the round's clock. Absent when the host has nothing to read - the arch
-   * metrics then stay out of the row instead of reading 0. The live recheck's re-scan uses only this half.
+   * knows their directories, the neutral multi-component configuration (extra roots, exclusions, catalog, archive
+   * directory), the file seam, and the round's clock. Absent when the host has nothing to read - the arch metrics then
+   * stay out of the row instead of reading 0. The live recheck's re-scan uses only this half.
    */
   private archScanSources(): ArchSources | undefined {
-    const { sharedDir, profileDir, files } = this.host
-    if (!sharedDir && !profileDir && !files) return undefined
+    const { sharedDir, profileDir, files, archComponentRoots, archExcludePatterns, archCatalogPath, archBundleArchiveDir } = this.host
+    const roots = archComponentRoots ?? []
+    if (!sharedDir && !profileDir && !files && !roots.length) return undefined
     return { ...files ? { files } : {}, ...sharedDir ? { sourceDir: join(sharedDir, 'src') } : {},
-      ...profileDir ? { pluginDir: profileDir } : {}, now: this.now() }
+      ...profileDir ? { pluginDir: profileDir } : {},
+      ...roots.length ? { componentRoots: roots } : {},
+      ...archExcludePatterns?.length ? { excludePatterns: archExcludePatterns } : {},
+      ...archCatalogPath ? { catalogPath: archCatalogPath } : {},
+      ...archBundleArchiveDir ? { bundleArchiveDir: archBundleArchiveDir } : {}, now: this.now() }
   }
 
   /**
@@ -488,30 +519,50 @@ export class Maintenance {
     return { ...sources, threads: this.host.store.threads.list(), ...roundMs === undefined ? {} : { roundMs } }
   }
 
-  /** Where a stored module path may live when it is relative: the roots the scan reads, then the process directory. */
+  /**
+   * The round's performance readings for the telemetry row: the process memory sampled here, the Store's own database
+   * size (main file plus WAL, derived from the host's state directory), and anything the host injects. `reloadMs` is
+   * not sampled here: it is the KV record the Runtime writes when it reaches ready.
+   */
+  private perfSources(): PerfSources {
+    const injected = this.host.perf?.() ?? {}
+    const memory = process.memoryUsage()
+    const bytes = stateDbBytes(this.host.machine.stateDir)
+    return { rssMb: memory.rss / (1024 * 1024), heapUsedMb: memory.heapUsed / (1024 * 1024),
+      ...bytes === undefined ? {} : { dbSizeMb: bytes / (1024 * 1024) }, ...injected }
+  }
+
+  /** Where a stored module path may live when it is relative: the configured component roots, the scan roots, then the process directory. */
   private archRoots(): string[] {
-    const { sharedDir, profileDir } = this.host
-    return [...sharedDir ? [sharedDir] : [], ...profileDir ? [profileDir] : [], process.cwd()]
+    const { sharedDir, profileDir, archComponentRoots } = this.host
+    return [...archComponentRoots ?? [], ...sharedDir ? [sharedDir] : [], ...profileDir ? [profileDir] : [], process.cwd()]
   }
 
   private async run(options: { autoRepair?: boolean; trigger: 'scheduled' | 'manual'; fast?: boolean; reasons?: readonly string[] }): Promise<MaintenanceInspectionView & { at: string }> {
     const started = this.now()
     const fast = options.fast === true
     const errors: string[] = []
+    // The stage timings of a slow round (`perf.*` attribution): measured here and stored with the round's sample.
+    const stages: MaintenanceRoundStages = {}
     // One ticket table for the whole round: the roll-up, every probe and the bridge judge the same moment instead of
     // re-reading and re-parsing the table once each.
     const tickets = this.host.store.tickets.list()
     // A fast round writes no metric row: it is not a cadence tick, and the day's roll-up belongs to the slow round.
     if (!fast) {
       const events = this.host.events
-      const arch = this.archSources()
+      const base = this.archSources()
+      // The architecture scan times itself inside the telemetry pass: that reading is this round's archScan stage.
+      const arch = base === undefined ? undefined : { ...base, onScanMs: (ms: number) => { stages.archScanMs = ms } }
+      const metricsStarted = performance.now()
       try { await recordMetrics(this.host.store, started, { ...this.host.tax ? { tax: this.host.tax } : {}, tickets,
-        ...arch ? { arch } : {}, ...events ? { events: await events() } : {} }) }
+        ...arch ? { arch } : {}, ...events ? { events: await events() } : {}, perf: this.perfSources() }) }
       catch (error) { errors.push(`遥测失败：${message(error)}`) }
+      stages.metricsMs = performance.now() - metricsStarted
       await yieldTo()
     }
     let findings: MaintenanceProbeFinding[] = []
     let healed: ReadonlySet<string> = new Set()
+    const probesStarted = performance.now()
     try {
       const mainPreset = await this.readMainPreset()
       const deps = this.probeDeps(tickets, started, mainPreset, fast)
@@ -521,6 +572,8 @@ export class Maintenance {
       findings = verified.findings
       healed = new Set(verified.healed)
     } catch (error) { errors.push(`探针失败：${message(error)}`) }
+    // The probe stage covers the preset read, the probes and the pre-request re-verification.
+    if (!fast) stages.inspectProbesMs = performance.now() - probesStarted
     // The inspector isolates a throwing probe into a degraded finding; the sheet keeps it in its errors as well.
     for (const item of findings) if (item.fingerprint.startsWith('probe-error:')) errors.push(`探针 ${item.probeId}：${item.evidence}`)
     await yieldTo()
@@ -565,7 +618,13 @@ export class Maintenance {
     this.host.store.maintenance.inspections.add(record)
     this.advanceAnchor(started.getTime())
     // The RSI cycle runs after the sheet is on disk, so an inspection failure never stops it.
+    const rsiStarted = performance.now()
     try { await this.rsi.cycle() } catch (error) { this.host.report?.(error) }
+    stages.rsiCycleMs = performance.now() - rsiStarted
+    // The round's duration and stage timings become today's rolling distribution (`perf.roundP50Ms` / P90 / samples).
+    recordRoundPerf(this.host.store, finished, { durationMs, stages })
+    // 每日维护轮结束后导出机器可读的 RSI 瓶颈靶标单（卷宗模块 4）：写失败不影响本轮。
+    try { this.rsi.exportTargets() } catch (error) { this.host.log?.(`rsi targets export failed: ${message(error)}`) }
     return record
   }
 
@@ -615,7 +674,8 @@ export class Maintenance {
     return maintenanceView(this.host.views(), { inspection: store.maintenance.inspections.latest(), days: store.maintenance.metrics.list(),
       proposals: this.rsi.list(), sheets: store.maintenance.sheets.list(20), cycle: this.cycleView(),
       fastRounds: store.get(FAST_ROUNDS)?.rounds ?? [],
-      rsiBatches: store.maintenance.rsiBatches.list(10).map(batch => this.batchView(batch)) }, offset, limit, this.now().getTime())
+      rsiBatches: store.maintenance.rsiBatches.list(10).map(batch => this.batchView(batch)),
+      architecture: store.get(KV.maintenance.architecture), surface: store.get(KV.maintenance.surface) }, offset, limit, this.now().getTime())
   }
 
   /** A batch as the page shows it: with the ticket its proposal landed in, the observation window and the posterior metrics once verified. */
@@ -669,6 +729,9 @@ export class Maintenance {
       return { status: 'accepted', receipt: { accepted: true, route: 'main-review', duplicate: submitted.status === 'duplicate',
         proposalId: submitted.assessment.batchId, assessmentId: submitted.assessment.batchId, at: submitted.assessment.at } }
     }
+    // 直通进件（low / medium）在台账留一行；高风险以评估单 → 下放提案那一行为唯一台账行（submitExternal /
+    // dispatchAssessment），同一原子提案不会在台账里出现两行。
+    this.recordIntake(proposal, origin, risk, now)
     const receive = this.host.receive
     if (!receive || this.host.closing()) return { status: 'unavailable' }
     const trigger = proposalTrigger(proposal, origin, now.toISOString(), risk)
@@ -676,6 +739,38 @@ export class Maintenance {
     if (received === 'filtered') return { status: 'filtered' }
     return { status: 'accepted', receipt: { accepted: true, route: 'direct', duplicate: received === 'duplicate',
       proposalId: trigger.id, triggerId: trigger.id, at: trigger.at } }
+  }
+
+  /**
+   * Files one direct (low / medium) external atomic proposal in the maintenance ledger (卷宗模块 5): one row per
+   * submitted content, carrying the atom id, the external axis and flow-fix kind, the target component, the repository
+   * class, the declared cleanup and the expected saving (its observable metric key included), plus the deterministic
+   * priority. A high-risk proposal is not filed here: its assessment and the dispatched `rsi:assessment:` proposal are
+   * the one ledger row for that atom (see `RsiCycle.submitExternal` / `dispatchAssessment`), so one submission never
+   * counts twice. The row gains the landing ticket when it is known (direct route: `bindAssessmentTicket` by the
+   * Trigger id). A repeated submission of the same content finds its row and writes nothing.
+   */
+  private recordIntake(proposal: AtomicProposal, origin: ProposalOrigin | undefined, risk: 'low' | 'medium' | 'high', at: Date): void {
+    const proposalId = `intake:${proposalTriggerId(proposal)}`
+    if (this.host.store.maintenance.proposals.get(proposalId)) return
+    const expectedSavings = intakeSavingsOf(proposal.expectedSavings)
+    const savings = savingsTargetOf(expectedSavings)
+    const repoClass = repoClassOf(proposal.repoClass)
+    const record: RsiRecord = { proposalId, fingerprint: `intake:${proposal.fingerprint}`, atomId: proposal.atomId,
+      target: proposal.localTarget.target,
+      hypothesis: `${proposal.localTarget.pain}（${proposal.atomId}，${proposal.actionKind}）`,
+      evidence: `外部进件 ${proposal.atomId}：上游 ${proposal.upstream.repo}（许可证 ${proposal.upstream.license}）`
+        + `${proposal.upstream.path ? `，路径 ${proposal.upstream.path}` : ''}${proposal.upstream.commit ? `，commit ${proposal.upstream.commit}` : ''}`
+        + `${origin?.file ? `；原文 ${origin.file}` : ''}${origin?.script ? `；提交脚本 ${origin.script}` : ''}；验活 ${proposal.planAndRollback.verify}`,
+      expectedDelta: `按提案验活判据实跑（${proposal.planAndRollback.verify}）；`
+        + (expectedSavings?.metric !== undefined ? `声明可观测指标 ${expectedSavings.metric}，落地工单完成后按标准观察窗前后对照`
+          : '静态减负/功能增强，按落地工单复核记录的实测前后对照与净删行变化结案'),
+      risk, status: 'sent', createdAt: at.toISOString(), sentAt: at.toISOString(), baselineMetrics: {},
+      source: 'intake', axis: 'external_conversion', proposalKind: 'flow_fix',
+      targetComponent: proposal.targetComponent ?? KERNEL_COMPONENT, repoClass,
+      priorityScore: priorityScoreOf({ severity: 'warn', repoClass, ...savings === undefined ? {} : { savings } }),
+      ...proposal.cleanup ? { cleanup: proposal.cleanup } : {}, ...expectedSavings === undefined ? {} : { expectedSavings } }
+    this.host.store.maintenance.proposals.save(record)
   }
 
   /** Dismisses one proposal and cools its fingerprint down; undefined when no proposal has that id. */
@@ -693,6 +788,12 @@ export class Maintenance {
     if (!ticket) return
     for (const triggerId of ticket.origin.triggerIds) {
       const meta = this.host.store.triggers.get(triggerId)?.meta
+      // 直通的外部进件（low / medium）：台账行按 Trigger id 关联（`intake:<triggerId>`），工单开出即回写。
+      const intake = this.host.store.maintenance.proposals.get<RsiRecord>(`intake:${triggerId}`)
+      if (intake) {
+        if (!intake.ticketId) this.host.store.maintenance.proposals.save({ ...intake, ticketId })
+        continue
+      }
       const batchId = typeof meta?.rsi_assessment_id === 'string' ? meta.rsi_assessment_id : undefined
       if (!batchId) continue
       const record = this.host.store.maintenance.rsiBatches.get(batchId)

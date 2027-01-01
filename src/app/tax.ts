@@ -21,28 +21,41 @@ export type PrefixRole = typeof PREFIX_ROLES[number]
 export interface ToolText { name: string; description: string }
 /** A measured prefix, in characters and UTF-8 bytes. */
 export interface PrefixSize { chars: number; bytes: number }
-/** One role's fixed prefix with its parts, so a report can say what grew. */
-export interface PrefixMeasure extends PrefixSize { skills: PrefixSize; tools: PrefixSize; prompts: PrefixSize }
+/**
+ * One role's fixed prefix with its parts, so a report can say what grew. The optional name lists say which tools and
+ * skills the injected text names, heaviest registration line first (ties by name): the telemetry counts the ones the
+ * event stream never calls, so a cold tool or skill can be named as a target.
+ */
+export interface PrefixMeasure extends PrefixSize { skills: PrefixSize; tools: PrefixSize; prompts: PrefixSize
+  toolNames?: readonly string[]; skillNames?: readonly string[] }
 const share = (text: string): PrefixSize => ({ chars: text.length, bytes: Buffer.byteLength(text, 'utf8') })
+/** Registration lines ordered from the heaviest to the lightest, ties by name: the first names are the costliest. */
+const heaviestFirst = (lines: readonly { name: string; text: string }[]): string[] => [...lines]
+  .sort((left, right) => right.text.length - left.text.length || left.name.localeCompare(right.name)).map(item => item.name)
 /** `reviewPrompt` 里的工单范围：范围文案随工单变化，按输入处理，不把某一单的长度算进静态前缀。 */
 const REVIEW_TICKET = { id: 'tax', mandate: { scope: '（工单范围）' },
   forgeCr: { url: 'dsh-local://local/local/superagent/pull/123456789012', branch: 'agent/example-1234567890ab' } } as Ticket
 /**
  * Measures each role's fixed prefix: the composed default prompts, the bundled-skill registration lines
- * (`skills` is zero for review, which registers none), and the given tool descriptions.
+ * (`skills` is zero for review, which registers none), and the given tool descriptions. The character and byte
+ * readings are unchanged; `toolNames` / `skillNames` carry the same lines' names only.
  */
 export function staticPrefix(tools: Record<PrefixRole, readonly ToolText[]>): Record<PrefixRole, PrefixMeasure> {
   const config = defaultPrompts()
   // 与 `Sessions` 一致：注册名带 `SKILL_PREFIX`，简介取打包技能 front matter 的 description。
-  const skillText = Object.entries(bundledSkills).map(([name, skill]) => `${SKILL_PREFIX}${name}: ${skill.description}`).join('\n')
+  const skillLines = Object.entries(bundledSkills).map(([name, skill]) => ({ name, text: `${SKILL_PREFIX}${name}: ${skill.description}` }))
+  const skillText = skillLines.map(line => line.text).join('\n')
   const toolText = (list: readonly ToolText[]) => list.map(item => `${item.name}: ${item.description}`).join('\n')
+  const toolLines = (list: readonly ToolText[]) => list.map(item => ({ name: item.name, text: `${item.name}: ${item.description}` }))
   const skills = share(skillText)
+  const skillNames = heaviestFirst(skillLines)
   const prompts: Record<PrefixRole, PrefixSize> = { orchestrator: share(composePrompt(config, 'orchestrator')), worker: share(composePrompt(config, 'worker')),
     review: share(reviewPrompt(REVIEW_TICKET)) }
   return Object.fromEntries(PREFIX_ROLES.map(role => {
     const skill = role === 'review' ? share('') : skills
     const measured = share(toolText(tools[role]))
     return [role, { skills: skill, tools: measured, prompts: prompts[role], chars: prompts[role].chars + skill.chars + measured.chars,
-      bytes: prompts[role].bytes + skill.bytes + measured.bytes }]
-  })) as Record<PrefixRole, PrefixMeasure>
+      bytes: prompts[role].bytes + skill.bytes + measured.bytes, toolNames: heaviestFirst(toolLines(tools[role])),
+      skillNames: role === 'review' ? [] : skillNames }]
+  })) as unknown as Record<PrefixRole, PrefixMeasure>
 }

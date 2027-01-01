@@ -413,3 +413,24 @@ describe('re-check before opening a repair ticket (架构 §3.2)', () => {
     expect(recheck).not.toHaveBeenCalled()
   })
 })
+
+it('records the reload time at ready and the round sample, stages and occupancy from a live round', async () => {
+  h = await startRuntime()
+  // The Runtime writes its construction-to-ready time when it becomes ready.
+  const reload = h.runtime.store.get(KV.maintenance.reload)
+  expect(reload?.ms).toBeGreaterThan(0)
+  await h.runtime.maintenance.inspect({ autoRepair: false })
+  const perf = h.runtime.store.get(KV.maintenance.perf)
+  expect(perf?.rounds.length).toBeGreaterThanOrEqual(1)
+  expect(perf?.stages).toMatchObject({ inspectProbesMs: expect.any(Number), metricsMs: expect.any(Number), rsiCycleMs: expect.any(Number) })
+  expect(['inspectProbesMs', 'archScanMs', 'metricsMs', 'rsiCycleMs']).toContain(perf?.slowestStage)
+  // The next round's day row reads the stored samples, the reload record and the live process / Store occupancy.
+  await h.runtime.maintenance.inspect({ autoRepair: false })
+  const metrics = h.runtime.store.maintenance.metrics.list().at(-1)!.metrics
+  expect(metrics['perf.roundSamples']).toBeGreaterThanOrEqual(1)
+  expect(metrics['perf.roundP50Ms']).toBeGreaterThan(0)
+  expect(metrics['perf.rssMb']).toBeGreaterThan(0)
+  expect(metrics['perf.heapUsedMb']).toBeGreaterThan(0)
+  expect(metrics['perf.dbSizeMb']).toBeGreaterThan(0)
+  expect(metrics['perf.reloadMs']).toBeGreaterThan(0)
+})

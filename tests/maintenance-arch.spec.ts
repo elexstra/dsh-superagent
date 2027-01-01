@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { KV } from '../src/kv.ts'
+import { KV, type MaintenancePerf } from '../src/kv.ts'
 import { Store } from '../src/app/store.ts'
 import type { ViewHost } from '../src/app/views/records.ts'
 import { dimensionViews, type MaintenanceMetricDay, type MaintenanceOptimizationPath } from '../src/app/views/maintenance.ts'
@@ -20,9 +20,9 @@ import { architectureMetrics, idlePolledThreads, listSourceFiles, liveModuleLine
 import { dailyMetrics, METRICS, recordMetrics } from '../src/maintenance/telemetry.ts'
 import { Maintenance, type MaintenanceHost } from '../src/maintenance/service.ts'
 import { RSI_RULES, Rsi, dimensionStateOf, riskOfPath, verifyClassOf, type RsiContext } from '../src/maintenance/rsi.ts'
-import { ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS,
+import { ARCH_COMPONENT_TOP, ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS,
   ARCH_IDLE_THREAD_WINDOW_MS, ARCH_LARGE_MODULES, ARCH_LARGE_MODULE_LINES, ARCH_MAX_MODULE_LINES, ARCH_MAX_PATHS,
-  ARCH_ROUND_MS, ARCH_SCAN_MAX_FILE_BYTES, ARCH_SCAN_MAX_FILES, ARCH_SNAPSHOT_STALE_MS, ARCH_SNAPSHOT_TTL_MS } from '../src/maintenance/thresholds.ts'
+  ARCH_ROUND_MS, ARCH_SCAN_BUDGET_FILES, ARCH_SCAN_MAX_FILE_BYTES, ARCH_SCAN_MAX_FILES, ARCH_SNAPSHOT_STALE_MS, ARCH_SNAPSHOT_TTL_MS } from '../src/maintenance/thresholds.ts'
 
 const NOW = '2026-12-23T12:00:00.000Z'
 const DAY = 86_400_000
@@ -107,8 +107,9 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     const scan = await scanArchitecture({ sourceDir: 'v/src' }, files)
     expect(scan).toMatchObject({ files: 2, maxModuleLines: 1200, largestModule: 'v/src/big.ts', largeModules: 1, unreadable: 0 })
     expect(scan!.lines).toBe(1210)
-    // Read-only: the scan never writes, and it only read the two source files (the Markdown is not a module).
-    expect(files.reads.sort()).toEqual(['v/src/big.ts', 'v/src/small.ts'])
+    // Read-only: the scan never writes, and it only read the two source files (the Markdown is not a module). The
+    // component manifest probes (package.json, tsconfig, ...) go through the same seam and are not source files.
+    expect(files.reads.filter(path => path.endsWith('.ts')).sort()).toEqual(['v/src/big.ts', 'v/src/small.ts'])
   })
 
   it('counts a same-named export written identically in two files, and ignores a short body', async () => {
@@ -198,7 +199,7 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     store.set(KV.maintenance.architecture, storedSnapshot({ at: 'not-a-date', maxModuleLines: 400, growthStreak: 2 }))
     const files = tree({ 'v/src/a.ts': moduleOf(120) })
     const metrics = await architectureMetrics(store, { sourceDir: 'v/src', files, lagSamples: [], now: at(NOW) })
-    expect(files.reads).toEqual(['v/src/a.ts'])
+    expect(files.reads.filter(path => path.endsWith('.ts'))).toEqual(['v/src/a.ts'])
     expect(metrics['arch.maxModuleLines']).toBe(120)
     expect(store.get<{ at: string }>(KV.maintenance.architecture)!.at).toBe(NOW)
     // With no source to rescan from, a corrupt at yields no age, no freshness and an explicit stale reading.
@@ -265,7 +266,7 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     store.set(KV.maintenance.architecture, storedSnapshot({ at: NOW, maxModuleLines: 10, sourceLines: 10, sourceFiles: 1 }))
     const files = tree({ 'v/src/a.ts': moduleOf(120) })
     const next = await refreshArchitecture(store, { sourceDir: 'v/src', files, now: plusDays(1) })
-    expect(files.reads).toEqual(['v/src/a.ts'])
+    expect(files.reads.filter(path => path.endsWith('.ts'))).toEqual(['v/src/a.ts'])
     expect(next).toMatchObject({ at: plusDays(1).toISOString(), sourceFiles: 1, sourceLines: 120, maxModuleLines: 120, growthStreak: 1 })
     expect(store.get(KV.maintenance.architecture)).toEqual(next)
     // 没有可扫的目录：不重扫、不写 KV。
@@ -301,7 +302,7 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     const scan = await scanArchitecture({ sourceDir: 'v/src' }, huge)
     expect(scan!.files).toBe(1)
     expect(scan!.truncated).toBe(true)
-    expect(huge.reads).toEqual(['v/src/ok.ts'])
+    expect(huge.reads.filter(path => path.endsWith('.ts'))).toEqual(['v/src/ok.ts'])
   })
 
   it('stops at the total byte cap and reads nothing past it', async () => {
@@ -310,7 +311,7 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     // 16 files of exactly the per-file cap fill the total cap; the 17th is not even sized or read.
     expect(scan!.files).toBe(16)
     expect(scan!.truncated).toBe(true)
-    expect(files.reads.length).toBe(16)
+    expect(files.reads.filter(path => path.endsWith('.ts')).length).toBe(16)
   })
 
   it('caps each root on its own: a full root never squeezes another to 0', async () => {
@@ -403,9 +404,10 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
 describe('dimension 7 telemetry', () => {
   it('defines every arch metric once in METRICS, under dimension 7', () => {
     const arch = Object.entries(METRICS).filter(([key]) => key.startsWith('arch.'))
-    expect(arch.map(([key]) => key).sort()).toEqual(['arch.duplicateGroups', 'arch.eventLoopLagP90Ms', 'arch.growthStreak',
-      'arch.idlePolledThreads', 'arch.largeModules', 'arch.maintenanceRoundMs', 'arch.maxModuleLines', 'arch.snapshotAgeHours',
-      'arch.snapshotFresh', 'arch.snapshotStale', 'arch.sourceFiles', 'arch.sourceLines', 'arch.unreadableFiles'].sort())
+    expect(arch.map(([key]) => key).sort()).toEqual(['arch.deadExports', 'arch.duplicateGroups', 'arch.eventLoopLagP90Ms',
+      'arch.growthStreak', 'arch.idlePolledThreads', 'arch.largeModules', 'arch.maintenanceRoundMs', 'arch.maxModuleLines',
+      'arch.netLineDelta', 'arch.orphanFiles', 'arch.snapshotAgeHours', 'arch.snapshotFresh', 'arch.snapshotStale',
+      'arch.sourceFiles', 'arch.sourceLines', 'arch.unreadableFiles', 'arch.unusedBundles'].sort())
     for (const [, spec] of arch) expect('dimension' in spec ? spec.dimension : undefined).toBe(7)
   })
 
@@ -556,13 +558,40 @@ describe('arch wiring through the maintenance service', () => {
     const metrics = store.maintenance.metrics.list()[0]!.metrics
     expect(metrics['arch.maxModuleLines']).toBe(1200)
     expect(metrics['arch.sourceFiles']).toBe(1)
-    expect(files.reads).toEqual(['C:/shared/src/a.ts'])
+    expect(files.reads.filter(path => path.endsWith('.ts'))).toEqual(['C:/shared/src/a.ts'])
   })
 
   it('records no arch metric when the host has nothing to read', async () => {
     await new Maintenance(hostOf()).inspect({ autoRepair: false })
     const metrics = store.maintenance.metrics.list()[0]!.metrics
     expect(Object.keys(metrics).filter(key => key.startsWith('arch.'))).toEqual([])
+  })
+
+  it('scans the configured component roots through the service and records the round sample with stage timings', async () => {
+    const disk = virtualDisk({
+      'extra/one/package.json': json({ name: 'extra-one', main: './index.ts' }),
+      'extra/one/index.ts': 'export const extra = 1',
+    })
+    let tick = 0
+    const clock = (): Date => new Date(Date.parse(NOW) + (++tick) * 1000)
+    const maintenance = new Maintenance(hostOf({ files: disk, archComponentRoots: ['extra/one'], now: clock }))
+    await maintenance.inspect({ autoRepair: false })
+    const snapshot = store.get<{ components?: { name: string; repoClass: string }[] }>(KV.maintenance.architecture)!
+    expect(snapshot.components).toEqual([expect.objectContaining({ name: 'extra-one', repoClass: 'local_bundle' })])
+    const perf = store.get<MaintenancePerf>(KV.maintenance.perf)!
+    expect(perf.date).toBe('2026-12-23')
+    expect(perf.rounds.length).toBe(1)
+    expect(perf.stages).toMatchObject({ inspectProbesMs: expect.any(Number), archScanMs: expect.any(Number),
+      metricsMs: expect.any(Number), rsiCycleMs: expect.any(Number) })
+    expect(['inspectProbesMs', 'archScanMs', 'metricsMs', 'rsiCycleMs']).toContain(perf.slowestStage)
+    // The next round's day row reads the stored sample and reports the process / Store occupancy.
+    await maintenance.inspect({ autoRepair: false })
+    const metrics = store.maintenance.metrics.list().at(-1)!.metrics
+    expect(metrics['perf.roundSamples']).toBe(1)
+    expect(metrics['perf.roundP50Ms']).toBeGreaterThan(0)
+    expect(metrics['perf.rssMb']).toBeGreaterThan(0)
+    expect(metrics['perf.heapUsedMb']).toBeGreaterThan(0)
+    expect(metrics['perf.dbSizeMb']).toBeGreaterThan(0)
   })
 
   it('re-scans a suspect snapshot through the service and re-points the arch path', async () => {
@@ -583,5 +612,337 @@ describe('arch wiring through the maintenance service', () => {
     const assessment = store.maintenance.rsiBatches.list()[0]!
     expect(assessment.paths.map(path => path.suggestedPath)).not.toContain(OLD)
     expect(assessment.paths.map(path => path.suggestedPath)).toContain(NEXT)
+  })
+})
+
+/**
+ * A virtual disk for the component scan: keys and link targets are `/`-separated, reads follow a link's target, a
+ * listing is every key under the (resolved) directory, and `listDirs` reads the explicit children map. Nothing here
+ * writes, so a test can also prove the archive inventory only ever reads.
+ */
+const virtualDisk = (entries: Record<string, string>, options: { links?: Record<string, string>; children?: Record<string, string[]> } = {}) => {
+  const reads: string[] = []
+  const links = Object.entries(options.links ?? {}).map(([from, to]) => [from.replace(/\\/g, '/'), to.replace(/\\/g, '/')] as const)
+  const files = new Map(Object.entries(entries).map(([path, text]) => [path.replace(/\\/g, '/'), text]))
+  const children = new Map(Object.entries(options.children ?? {}).map(([path, list]) => [path.replace(/\\/g, '/'), list]))
+  const resolve = (path: string): string => {
+    const key = path.replace(/\\/g, '/')
+    let found: readonly [string, string] | undefined
+    for (const link of links) {
+      if (key !== link[0] && !key.startsWith(`${link[0]}/`)) continue
+      if (!found || link[0].length > found[0].length) found = link
+    }
+    return found ? `${found[1]}${key.slice(found[0].length)}` : key
+  }
+  const access: ArchFileAccess & { reads: string[] } = {
+    reads,
+    read: async path => { reads.push(path); return files.get(resolve(path)) },
+    size: async path => { const text = files.get(resolve(path)); return text === undefined ? 0 : Buffer.byteLength(text) },
+    list: async dir => { const prefix = `${resolve(dir)}/`; return [...files.keys()].filter(key => key.startsWith(prefix)) },
+    realpath: async path => resolve(path),
+    listDirs: async dir => children.get(resolve(dir)) ?? [],
+  }
+  return access
+}
+
+const json = (value: unknown): string => JSON.stringify(value)
+
+describe('components, dead exports and orphan files', () => {
+  it('counts dead named exports and orphan files of one component, honouring entries, tests and config references', async () => {
+    const disk = virtualDisk({
+      'repo/package.json': json({ name: 'kernel', main: './src/index.ts' }),
+      // A tsconfig that names one source file: the file is referenced by a config, so it is not an orphan.
+      'repo/tsconfig.json': json({ include: ['src'], files: ['src/declared.ts'] }),
+      // A mount point of the composition config is an entry: excluded from both readings.
+      'repo/cordis.patch.yml': 'plugins:\n  - ./src/mounted.ts\n',
+      // `require` rather than an `import ... from` literal: the docs spec scans every test for relative `from` paths.
+      'repo/src/index.ts': ["const { helper } = require('./helper.js')", "const { featureValue } = require('./feature')",
+        'export const entry = helper() + featureValue'].join('\n'),
+      'repo/src/helper.ts': ['export function helper() { return 1 }', 'export function unusedHelper() { return 2 }'].join('\n'),
+      'repo/src/orphan.ts': 'export const lonely = 1',
+      'repo/src/mounted.ts': 'export const mounted = 2',
+      'repo/src/declared.ts': 'export const declared = 3',
+      'repo/src/tested.ts': ['export const usedByTest = 4', 'export const neverUsed = 5'].join('\n'),
+      'repo/src/feature/index.ts': 'export function featureValue() { return 6 }',
+      // A test file's own exports are not judged dead, and a name it imports is used.
+      'repo/src/sample.spec.ts': ["const { usedByTest } = require('./tested.js')", 'export const specHelper = usedByTest'].join('\n'),
+      'repo/src/tests/inner.spec.ts': 'export const innerDead = 7',
+      // A declaration file is never scanned, so its exports cannot be counted dead.
+      'repo/src/types.d.ts': 'export const ghost = 8',
+      // Outside the source root: the kernel component only walks its source root.
+      'repo/tests/outside.spec.ts': 'export const outsideDead = 9',
+    })
+    const scan = await scanArchitecture({ sourceDir: 'repo/src' }, disk)
+    // index, helper, orphan, mounted, declared, tested, feature/index, sample.spec, tests/inner.spec
+    expect(scan!.files).toBe(9)
+    expect(scan!.deadExports).toBe(4)
+    expect(scan!.deadExportSamples.map(item => item.symbol).sort()).toEqual(['declared', 'lonely', 'neverUsed', 'unusedHelper'])
+    for (const sample of scan!.deadExportSamples) expect(sample.file).toMatch(/^repo\/src\//)
+    expect(scan!.orphanFiles).toBe(1)
+    expect(scan!.orphanFileSamples).toEqual(['repo/src/orphan.ts'])
+    expect(scan!.components).toEqual([expect.objectContaining({ name: 'kernel', repoClass: 'own_public', files: 9,
+      deadExports: 4, orphanFiles: 1 })])
+  })
+
+  it('reports nothing for a single entry file: the entry is neither a dead export nor an orphan', async () => {
+    const scan = await scanArchitecture({ sourceDir: 'v/src' }, virtualDisk({
+      'v/package.json': json({ name: 'small', main: './src/index.ts' }),
+      'v/src/index.ts': 'export const a = 1',
+    }))
+    expect(scan!.deadExports).toBe(0)
+    expect(scan!.orphanFiles).toBe(0)
+    expect(scan!.deadExportSamples).toEqual([])
+    expect(scan!.orphanFileSamples).toEqual([])
+  })
+
+  it('walks the profile manifest into one component per mounted package, skipping platform packages and the pnpm store', async () => {
+    const disk = virtualDisk({
+      'repo/package.json': json({ name: '@local/kernel', main: './src/a.ts' }),
+      'repo/src/a.ts': 'export const kernelValue = 1',
+      'prof/package.json': json({ name: 'profile', dependencies: {
+        '@deepseek-ai/platform': 'workspace:*',
+        '@local/kernel': 'link:../../repo',
+        '@local/linked': 'link:../../pieces/linked',
+        'field-plugin': '1.0.0',
+        'excluded-plugin': '1.0.0',
+        'substring-skip': '1.0.0',
+        'own-public-lib': '1.0.0',
+        'store-linked': '1.0.0',
+      }, dsh: { profile: { bundles: ['@local/bundle-b'] } } }),
+      'prof/node_modules/@deepseek-ai/platform/package.json': json({ name: '@deepseek-ai/platform' }),
+      'prof/node_modules/@deepseek-ai/platform/index.ts': 'export const platform = 1',
+      // The deployment repository mounts itself: the kernel above is that code, so it is never counted a second time.
+      'prof/node_modules/@local/kernel/package.json': json({ name: '@local/kernel' }),
+      'prof/node_modules/@local/linked/package.json': json({ name: '@local/linked' }),
+      'pieces/linked/package.json': json({ name: '@local/linked' }),
+      'pieces/linked/index.ts': 'export const linked = 1',
+      'prof/node_modules/field-plugin/package.json': json({ name: 'field-plugin' }),
+      'prof/node_modules/field-plugin/lib/index.js': 'export function field() { return 1 }',
+      'prof/node_modules/excluded-plugin/package.json': json({ name: 'excluded-plugin' }),
+      'prof/node_modules/excluded-plugin/index.ts': 'export const excluded = 1',
+      'prof/node_modules/substring-skip/package.json': json({ name: 'substring-skip' }),
+      'prof/node_modules/substring-skip/index.ts': 'export const substring = 1',
+      'prof/node_modules/own-public-lib/package.json': json({ name: 'own-public-lib', main: './lib/index.js' }),
+      'prof/node_modules/own-public-lib/lib/index.js': 'export const own = 1',
+      'prof/node_modules/@local/bundle-b/package.json': json({ name: '@local/bundle-b' }),
+      'prof/node_modules/@local/bundle-b/index.ts': 'export const bundleB = 1',
+      'pieces/bundle-b/package.json': json({ name: '@local/bundle-b' }),
+      'pieces/bundle-b/index.ts': 'export const bundleB = 1',
+      // A link into the pnpm virtual store is a store entry, not an evaluable component.
+      'prof/node_modules/store-linked/package.json': json({ name: 'store-linked' }),
+      'prof/node_modules/.pnpm/store-linked@1.0.0/node_modules/store-linked/package.json': json({ name: 'store-linked' }),
+      'prof/node_modules/.pnpm/store-linked@1.0.0/node_modules/store-linked/index.ts': 'export const stored = 1',
+      'extra/one/package.json': json({ name: 'extra-one' }),
+      'extra/one/index.ts': 'export const extra = 1',
+      'extra/two/package.json': json({ name: 'extra-two' }),
+      'extra/two/index.ts': 'export const extraTwo = 1',
+      // One shared catalog in the `components` shape; a malformed second file is ignored.
+      'catalog.json': json({ components: { 'own-public-lib': { repoClass: 'own_public' }, 'field-plugin': { repoClass: 'upstream_pr_eligible' } } }),
+      'broken-catalog.json': '{ not json',
+    }, {
+      links: {
+        'prof/node_modules/@local/kernel': 'repo',
+        'prof/node_modules/@local/linked': 'pieces/linked',
+        'prof/node_modules/@local/bundle-b': 'pieces/bundle-b',
+        'prof/node_modules/store-linked': 'prof/node_modules/.pnpm/store-linked@1.0.0/node_modules/store-linked',
+      },
+    })
+    const scan = await scanArchitecture({ sourceDir: 'repo/src', pluginDir: 'prof', catalogPath: 'catalog.json',
+      excludePatterns: ['excluded-*', 'string-sk', 'extra/two*'],
+      // One root is the same real directory the profile already mounts: it is counted once.
+      componentRoots: ['extra/one', 'extra/two', 'pieces/linked'] }, disk)
+    expect(scan).toBeDefined()
+    const classes = Object.fromEntries(scan!.components.map(component => [component.name, component.repoClass]))
+    expect(classes).toEqual({
+      '@local/kernel': 'own_public',
+      '@local/linked': 'local_bundle',
+      '@local/bundle-b': 'local_bundle',
+      'field-plugin': 'upstream_pr_eligible',
+      'own-public-lib': 'own_public',
+      'extra-one': 'local_bundle',
+    })
+    expect(scan!.files).toBe(6)
+    expect(scan!.components.map(component => component.files)).toEqual([1, 1, 1, 1, 1, 1])
+    // A catalog that does not parse leaves every default in place and never fails the scan.
+    const defaults = await scanArchitecture({ sourceDir: 'repo/src', pluginDir: 'prof', catalogPath: 'broken-catalog.json' }, disk)
+    const defaultClasses = Object.fromEntries(defaults!.components.map(component => [component.name, component.repoClass]))
+    expect(defaultClasses['field-plugin']).toBe('third_party_readonly')
+    expect(defaultClasses['own-public-lib']).toBe('third_party_readonly')
+    expect(defaultClasses['@local/linked']).toBe('local_bundle')
+  })
+
+  it('reads the registry-shaped catalog: aliases by localPath basename and key, explicit class first, pullRequest otherwise', async () => {
+    const disk = virtualDisk({
+      'prof/package.json': json({ name: 'profile', dependencies: { alpha: '1.0.0', beta: '1.0.0', gamma: '1.0.0' } }),
+      'prof/node_modules/alpha/package.json': json({ name: 'alpha' }),
+      'prof/node_modules/alpha/index.ts': 'export const alpha = 1',
+      'prof/node_modules/beta/package.json': json({ name: 'beta' }),
+      'prof/node_modules/beta/index.ts': 'export const beta = 1',
+      'prof/node_modules/gamma/package.json': json({ name: 'gamma' }),
+      'prof/node_modules/gamma/index.ts': 'export const gamma = 1',
+      'registry.json': json({ plugins: {
+        'registry-alpha': { localPath: 'some/place/alpha', pullRequest: true },
+        'beta-key': { localPath: 'elsewhere/beta', pullRequest: false },
+        gamma: { repoClass: 'third_party_readonly', pullRequest: true },
+        'delta-key': { localPath: 'nowhere/delta' },
+      } }),
+    })
+    const scan = await scanArchitecture({ pluginDir: 'prof', catalogPath: 'registry.json' }, disk)
+    const classes = Object.fromEntries(scan!.components.map(component => [component.name, component.repoClass]))
+    expect(classes).toEqual({ alpha: 'upstream_pr_eligible', beta: 'own_public', gamma: 'third_party_readonly' })
+  })
+
+  it('keeps only the heaviest components in the snapshot ranking and records the total count', async () => {
+    const entries: Record<string, string> = {}
+    const roots: string[] = []
+    for (let index = 0; index < ARCH_COMPONENT_TOP + 1; index++) {
+      const name = `comp-${String(index).padStart(2, '0')}`
+      const root = `extra/${name}`
+      roots.push(root)
+      entries[`${root}/package.json`] = json({ name })
+      entries[`${root}/index.ts`] = moduleOf(index + 1)
+    }
+    const disk = virtualDisk(entries)
+    const snapshot = await refreshArchitecture(store, { componentRoots: roots, files: disk, now: at(NOW) })
+    expect(snapshot!.componentsTotal).toBe(ARCH_COMPONENT_TOP + 1)
+    expect(snapshot!.components!.length).toBe(ARCH_COMPONENT_TOP)
+    expect(snapshot!.components!.map(component => component.name)[0]).toBe(`comp-${String(ARCH_COMPONENT_TOP).padStart(2, '0')}`)
+    expect(snapshot!.components!.map(component => component.lines)).toEqual([...snapshot!.components!.map(component => component.lines)].sort((a, b) => b - a))
+    expect(store.get(KV.maintenance.architecture)!.components!.length).toBe(ARCH_COMPONENT_TOP)
+  })
+
+  it('counts archived bundles the profile does not mount, and never touches the archive', async () => {
+    const entries: Record<string, string> = {
+      'prof/package.json': json({ name: 'profile', dependencies: { 'kept-bundle': '1.0.0' } }),
+      'prof/node_modules/kept-bundle/package.json': json({ name: '@local/kept-bundle' }),
+      'prof/node_modules/kept-bundle/index.ts': 'export const kept = 1',
+      'archive/kept-bundle/package.json': json({ name: '@local/kept-bundle' }),
+      'archive/stale-bundle/package.json': json({ name: '@local/stale-bundle' }),
+      'archive/nameless/package.json': json({ version: '1.0.0' }),
+      'archive/no-manifest/index.ts': 'export const bare = 1',
+      'v/src/a.ts': 'export const a = 1',
+    }
+    const disk = virtualDisk(entries, { children: { archive: ['archive/kept-bundle', 'archive/stale-bundle', 'archive/nameless', 'archive/no-manifest'] } })
+    const scan = await scanArchitecture({ pluginDir: 'prof', bundleArchiveDir: 'archive' }, disk)
+    expect(scan!.unusedBundles).toBe(2)
+    expect(scan!.unusedBundleSamples).toEqual(['nameless', '@local/stale-bundle'])
+    // Read-only inventory: the unused packages are all still on the disk afterwards.
+    expect(await disk.read('archive/stale-bundle/package.json')).toBe(entries['archive/stale-bundle/package.json'])
+    // Without a profile manifest there is no mounted set to compare against: no count is invented.
+    const orphaned = await scanArchitecture({ sourceDir: 'v/src', bundleArchiveDir: 'archive' }, disk)
+    expect(orphaned!.unusedBundles).toBeUndefined()
+  })
+
+  it('shares one hard file budget across every component and marks the scan truncated', async () => {
+    const entries: Record<string, string> = { 'v/src/only.ts': 'export const only = 1' }
+    const roots: string[] = []
+    for (let root = 0; root < 3; root++) {
+      const name = `bulk-${root}`
+      roots.push(name)
+      entries[`${name}/package.json`] = json({ name })
+      for (let file = 0; file < ARCH_SCAN_MAX_FILES - 1; file++) entries[`${name}/f${file}.ts`] = 'export const x = 1'
+    }
+    roots.push('tail')
+    entries['tail/package.json'] = json({ name: 'tail' })
+    for (let file = 0; file < 5; file++) entries[`tail/t${file}.ts`] = 'export const y = 1'
+    const scan = await scanArchitecture({ sourceDir: 'v/src', componentRoots: roots }, virtualDisk(entries))
+    expect(scan!.files).toBe(ARCH_SCAN_BUDGET_FILES)
+    expect(scan!.truncated).toBe(true)
+    expect(scan!.components.find(component => component.name === 'tail')!.files).toBe(ARCH_SCAN_BUDGET_FILES - 1 - 3 * (ARCH_SCAN_MAX_FILES - 1))
+  })
+
+  it('yields to the event loop between file batches while scanning', async () => {
+    const entries: Record<string, string> = {}
+    for (let index = 0; index < 25; index++) entries[`v/src/f${index}.ts`] = 'export const x = 1'
+    const disk = virtualDisk(entries)
+    const order: string[] = []
+    const access: ArchFileAccess = { ...disk, read: async path => { order.push(path); return disk.read(path) } }
+    const ticked = new Promise<void>(resolve => { setTimeout(() => { order.push('tick'); resolve() }, 0) })
+    await scanArchitecture({ sourceDir: 'v/src' }, access)
+    await ticked
+    const tick = order.indexOf('tick')
+    expect(tick).toBeGreaterThan(0)
+    expect(tick).toBeLessThan(order.length - 1)
+  })
+})
+
+describe('subtraction metrics and the delta against the previous snapshot', () => {
+  it('records a shrinking and a growing netLineDelta, and omits it for a first or truncated scan', async () => {
+    const first = await architectureMetrics(store, { sourceDir: 'v/src', files: tree({ 'v/src/a.ts': moduleOf(10) }), lagSamples: [], now: at(NOW) })
+    expect(first['arch.netLineDelta']).toBeUndefined()
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-7).toISOString(), sourceLines: 40, sourceFiles: 1 }))
+    const shrunk = await architectureMetrics(store, { sourceDir: 'v/src', files: tree({ 'v/src/a.ts': moduleOf(12) }), lagSamples: [], now: at(NOW) })
+    expect(shrunk['arch.netLineDelta']).toBe(-28)
+    expect(store.get<{ netLineDelta?: number }>(KV.maintenance.architecture)!.netLineDelta).toBe(-28)
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-14).toISOString(), sourceLines: 12, sourceFiles: 1 }))
+    const grown = await architectureMetrics(store, { sourceDir: 'v/src', files: tree({ 'v/src/a.ts': moduleOf(20) }), lagSamples: [], now: at(NOW) })
+    expect(grown['arch.netLineDelta']).toBe(8)
+    // A truncated scan is a lower bound, never a delta.
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-21).toISOString(), sourceLines: 1, sourceFiles: 1 }))
+    const truncated = await architectureMetrics(store, { sourceDir: 'v/src', files: tree(overBudgetTree()), lagSamples: [], now: at(NOW) })
+    expect(truncated['arch.netLineDelta']).toBeUndefined()
+    expect(store.get<{ netLineDelta?: number; truncated?: boolean }>(KV.maintenance.architecture)!.truncated).toBe(true)
+  })
+
+  it('writes the subtraction metrics only when they have a non-zero reading', async () => {
+    const disk = virtualDisk({
+      'repo/package.json': json({ name: 'kernel', main: './src/index.ts' }),
+      'repo/src/index.ts': 'export const entry = 1',
+      'repo/src/lonely.ts': 'export const lonely = 2',
+    })
+    const metrics = await architectureMetrics(store, { sourceDir: 'repo/src', files: disk, lagSamples: [], now: at(NOW) })
+    expect(metrics['arch.deadExports']).toBe(1)
+    expect(metrics['arch.orphanFiles']).toBe(1)
+    expect(metrics['arch.unusedBundles']).toBeUndefined()
+    // A clean component writes no zero-valued subtraction reading.
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-8).toISOString() }))
+    const clean = await architectureMetrics(store, { sourceDir: 'v/src', lagSamples: [], now: at(NOW),
+      files: virtualDisk({ 'v/package.json': json({ name: 'small', main: './src/index.ts' }), 'v/src/index.ts': 'export const a = 1' }) })
+    expect(clean['arch.orphanFiles']).toBeUndefined()
+    expect(clean['arch.deadExports']).toBeUndefined()
+  })
+})
+
+describe('snapshot source fingerprint', () => {
+  it('reuses the snapshot under the same configuration, rescans when it changes and treats an old snapshot as stale', async () => {
+    const files = tree({ 'v/src/a.ts': moduleOf(10), 'extra/one/index.ts': moduleOf(20), 'extra/two/index.ts': moduleOf(30) })
+    await architectureMetrics(store, { sourceDir: 'v/src', files, lagSamples: [], now: at(NOW) })
+    const saved = store.get<{ at: string; sources?: string }>(KV.maintenance.architecture)!
+    expect(saved.sources).toBeTypeOf('string')
+    expect(saved.sources).toContain('v/src')
+    // The same configuration inside the week: the snapshot is reused and nothing is read.
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', files, lagSamples: [], now: plusDays(1) })
+    expect(files.reads).toEqual([])
+    expect(store.get<{ at: string }>(KV.maintenance.architecture)!.at).toBe(saved.at)
+    // A new component root changes the fingerprint: one scan and the new fingerprint is stored.
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], files, lagSamples: [], now: plusDays(2) })
+    const rooted = store.get<{ at: string; sources?: string }>(KV.maintenance.architecture)!
+    expect(rooted.at).toBe(plusDays(2).toISOString())
+    expect(rooted.sources).not.toBe(saved.sources)
+    expect(files.reads).toContain('extra/one/index.ts')
+    // A catalog path (or an exclusion or the archive directory) changes it too; list order does not.
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], catalogPath: 'catalog.json', files,
+      lagSamples: [], now: plusDays(3) })
+    const catalogued = store.get<{ at: string; sources?: string }>(KV.maintenance.architecture)!
+    expect(catalogued.at).toBe(plusDays(3).toISOString())
+    expect(catalogued.sources).toContain('catalog.json')
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], catalogPath: 'catalog.json',
+      excludePatterns: ['x', 'y'], files, lagSamples: [], now: plusDays(3) })
+    // The new exclusion list is a new configuration: one scan. The same list in another order is the same fingerprint.
+    expect(files.reads.length).toBeGreaterThan(0)
+    files.reads.length = 0
+    await architectureMetrics(store, { sourceDir: 'v/src', componentRoots: ['extra/one'], catalogPath: 'catalog.json',
+      excludePatterns: ['y', 'x'], files, lagSamples: [], now: plusDays(3) })
+    expect(store.get<{ at: string }>(KV.maintenance.architecture)!.at).toBe(plusDays(3).toISOString())
+    expect(files.reads).toEqual([])
+    // A snapshot stored before the field existed carries no fingerprint: it rescans once and gains one.
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: NOW, maxModuleLines: 400 }))
+    const legacy = tree({ 'v/src/a.ts': moduleOf(120) })
+    const rescanned = await architectureMetrics(store, { sourceDir: 'v/src', files: legacy, lagSamples: [], now: at(NOW) })
+    expect(rescanned['arch.maxModuleLines']).toBe(120)
+    expect(store.get<{ sources?: string }>(KV.maintenance.architecture)!.sources).toBeTypeOf('string')
   })
 })

@@ -27,6 +27,11 @@ export interface DeploymentInput {
   admissionContextMaxPages?: number
   admissionContextTimeoutMs?: number
   githubProxy?: string
+  archComponentRoots?: string[]
+  archExcludePatterns?: string[]
+  archCatalogPath?: string
+  archBundleArchiveDir?: string
+  rsiTargetsExportPath?: string
 }
 export interface DeploymentConfig {
   stateDir: string
@@ -34,6 +39,11 @@ export interface DeploymentConfig {
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
   githubProxy: string
+  archComponentRoots: string[]
+  archExcludePatterns: string[]
+  archCatalogPath: string
+  archBundleArchiveDir: string
+  rsiTargetsExportPath: string
 }
 export const Config = s.object({
   stateDir: s.string().pattern(/^(\/|[A-Za-z]:[\\/]|$)/).default(join(homedir(), '.dsh', 'superagent-general')).description('保存运行记录与任务文件的位置，留空使用默认目录。'),
@@ -47,6 +57,12 @@ export const Config = s.object({
   // 与 gh 的代理环境变量，不校验 scheme：git 还接受不带 scheme 的 `host:port`，收窄成白名单反而会拒掉能用的写法，
   // 由配置者保证地址可用。
   githubProxy: s.string().default('').description('agent 的 git 与 gh 访问 GitHub（含 api/codeload）时使用的代理，留空直连。'),
+  // 架构体检的中性多组件配置：组件根、排除匹配、分类目录与闲置包盘点目录全部由配置注入，代码里不写任何机器路径或清单。
+  archComponentRoots: s.array(s.string()).default([]).description('架构体检额外纳入的组件根目录（每个根算一个组件；留空只扫部署源码与 profile 挂载的组件）。'),
+  archExcludePatterns: s.array(s.string()).default([]).description('架构体检跳过的组件名或路径匹配：不含 * 为子串，含 * 为整值通配。'),
+  archCatalogPath: s.string().default('').description('可选的组件分类目录（JSON）：把组件归类为 own_public / local_bundle / upstream_pr_eligible / third_party_readonly。'),
+  archBundleArchiveDir: s.string().default('').description('可选的组件包存档目录：子目录含 package.json 且 profile 未挂载的只计数并列清单，绝不删除文件。'),
+  rsiTargetsExportPath: s.string().default('').description('RSI 瓶颈靶标单的导出路径；留空使用数据目录下的 rsi-bottleneck-targets.json。'),
 }) as Schemastery<DeploymentInput, DeploymentConfig>
 export interface Machine {
   stateDir: string
@@ -54,6 +70,11 @@ export interface Machine {
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
   githubProxy: string
+  archComponentRoots: string[]
+  archExcludePatterns: string[]
+  archCatalogPath: string
+  archBundleArchiveDir: string
+  rsiTargetsExportPath: string
 }
 const MOVED: Record<string, string> = {
   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
@@ -65,8 +86,11 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/USER-GUIDE.md lists the keys`)
-  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, githubProxy } = config
-  return { stateDir: stateDir || join(homedir(), '.dsh', 'superagent-general'), promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, githubProxy: githubProxy || '' }
+  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, githubProxy, archComponentRoots,
+    archExcludePatterns, archCatalogPath, archBundleArchiveDir, rsiTargetsExportPath } = config
+  return { stateDir: stateDir || join(homedir(), '.dsh', 'superagent-general'), promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
+    githubProxy: githubProxy || '', archComponentRoots: archComponentRoots ?? [], archExcludePatterns: archExcludePatterns ?? [],
+    archCatalogPath: archCatalogPath ?? '', archBundleArchiveDir: archBundleArchiveDir ?? '', rsiTargetsExportPath: rsiTargetsExportPath ?? '' }
 }
 
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/

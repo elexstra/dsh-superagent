@@ -167,10 +167,10 @@ describe('submitting a proposal', () => {
     const assessment = store.maintenance.rsiBatches.latest()!
     expect(assessment.risk).toBe('high')
     expect(assessment.paths[0]!.risk).toBe('high')
-    // ⑤ 不造假基线：评估单写明验活由落地工单复核层实跑，自己只留工单指针。
+    // ⑤ 不造假基线：评估单写明验活由落地工单复核层实跑；没有声明可观测指标时按工单复核记录的实测前后对照结案。
     expect(assessment.baselineMetrics).toEqual({})
     expect(assessment.expectedDelta).toContain('验活由落地工单复核层')
-    expect(assessment.expectedDelta).toContain('工单指针')
+    expect(assessment.expectedDelta).toContain('实测前后对照结案')
   })
 
   it('keeps one review slot per lane: an RSI window waiting does not refuse an external proposal', () => {

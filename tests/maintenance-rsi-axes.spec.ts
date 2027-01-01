@@ -165,7 +165,7 @@ describe('the new rules and their gates', () => {
     const hot = day('2026-12-23', { 'swarm.reclaims': SWARM_RECLAIMS_HOTSPOT + 2, 'swarm.nudges': SWARM_NUDGE_HOTSPOT + 1,
       'swarm.outputRatio': 0.9 })
     const [reclaim] = runRule('swarm.reclaims', context({ days: [hot] }))
-    expect(reclaim).toMatchObject({ fingerprint: 'swarm:reclaims', axis: 'flow_waste', proposalKind: 'flow_fix',
+    expect(reclaim).toMatchObject({ fingerprint: 'reclaims:swarm', axis: 'flow_waste', proposalKind: 'flow_fix',
       savings: { kind: 'count', metric: 'swarm.reclaims', from: SWARM_RECLAIMS_HOTSPOT + 2, to: 0 } })
     expect(runRule('swarm.efficiency', context({ days: [hot] }))).toEqual([])
     // Without a reclaims hotspot the nudges reading still triggers the efficiency rule.

@@ -87,6 +87,11 @@ export interface RsiRecord extends MaintenanceProposalView {
   injectedTriggerId?: string
   /** Machine reason when an assessment proposal is settled automatically (e.g. `eval_ignored`, `trigger_filtered`). */
   settledReason?: string
+  /**
+   * Set when a static (non-metric) change closed on its landing ticket: the review record's measured before/after
+   * evidence and the pruned lines a static reduction landed. The positive verdict is `settledReason: static_ticket_completed`.
+   */
+  closure?: { at: string; ticketId: string; basis: 'ticket_review' | 'ticket_completed'; note: string; prunedLines?: number }
 }
 /** What a new proposal needs: everything of the contract view except the fields the loop itself sets. */
 export type RsiProposalInput = Omit<MaintenanceProposalView, 'createdAt' | 'status'>
@@ -128,6 +133,10 @@ export interface RsiHost {
    * path instead of proposing it.
    */
   rescanArchitecture?: () => Promise<ArchitectureSnapshot | undefined>
+  /** Where the machine-readable RSI bottleneck target sheet is written; empty (or absent) uses `stateDir`. */
+  exportTargetsPath?: string
+  /** The state directory the default target sheet path sits in (`<stateDir>/rsi-bottleneck-targets.json`). */
+  stateDir?: string
 }
 
 /** The four terminal verdicts the observation window draws: no other status is final for a landed change. */
@@ -145,7 +154,18 @@ export function proposalView(record: RsiRecord, ticketOutcome?: TicketOutcome): 
     ...record.ticketId ? { ticketId: record.ticketId } : {}, createdAt: record.createdAt,
     ...record.appliedAt ? { appliedAt: record.appliedAt } : {}, ...record.windowEnd ? { windowEnd: record.windowEnd } : {},
     ...record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}, ...ticketOutcome ? { ticketOutcome } : {},
-    ...record.withdrawn ? { withdrawn: record.withdrawn } : {}, ...record.overruled ? { overruled: record.overruled } : {} }
+    ...record.withdrawn ? { withdrawn: record.withdrawn } : {}, ...record.overruled ? { overruled: record.overruled } : {},
+    ...record.axis === undefined ? {} : { axis: record.axis },
+    ...record.proposalKind === undefined ? {} : { proposalKind: record.proposalKind },
+    ...record.targetComponent === undefined ? {} : { targetComponent: record.targetComponent },
+    ...record.repoClass === undefined ? {} : { repoClass: record.repoClass },
+    ...record.savings === undefined ? {} : { savings: record.savings },
+    ...record.priorityScore === undefined ? {} : { priorityScore: record.priorityScore },
+    ...record.source === undefined ? {} : { source: record.source },
+    ...record.cleanup === undefined ? {} : { cleanup: record.cleanup },
+    ...record.expectedSavings === undefined ? {} : { expectedSavings: record.expectedSavings },
+    ...record.settledReason === undefined ? {} : { settledReason: record.settledReason },
+    ...record.closure === undefined ? {} : { closure: record.closure } }
 }
 
 /** Everything the rules read in one evaluation, taken once from the Store so every rule judges the same moment. */

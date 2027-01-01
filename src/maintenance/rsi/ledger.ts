@@ -11,7 +11,7 @@ import { KV, type MaintenanceCooldown } from '../../kv.ts'
 import type { MaintenanceProposalStatus, MaintenanceProposalView, MaintenanceRsiBatchView } from '../../app/views/maintenance.ts'
 
 
-import { metricDay, projectMetrics } from '../telemetry.ts'
+import { METRICS, metricDay, projectMetrics } from '../telemetry.ts'
 
 import { RSI_VERIFY_FAST_MAX_MS, RSI_VERIFY_FAST_MS, RSI_VERIFY_FAST_SAMPLES, RSI_VERIFY_LONG_MS } from '../thresholds.ts'
 import { yieldTo } from '../scheduling.ts'
@@ -289,8 +289,6 @@ export class RsiLedger {
     for (let index = 0; index < records.length; index++) {
       const record = records[index]!
       if ((index + 1) % 25 === 0) await yieldTo()
-      // 外部进件的验活在落地工单的复核层：评估单只留工单指针，不开 7 天指标观察窗，也不造假基线。
-      if (record.pointer) continue
       if (record.status !== 'sent' && record.status !== 'accepted') continue
       // 回退提案是循环对一次退化的结论，不是又一个待验的改动：再验它只会生出 rollback:rollback:*。
       if (record.rollbackOf || record.fingerprint.startsWith('rollback:')) continue
@@ -298,6 +296,15 @@ export class RsiLedger {
       // 没有落地证据就不开后验：观察窗从落地时刻起算，而不是从发单时刻起算；窗口到期也不得生成回退单。
       // 到期仍未落地的记录保持 sent/accepted 等待（不自动销案、不冷却），落地工单完成并关联后会自己开窗。
       if (!appliedAt) continue
+      // 外部进件（卷宗模块 5）：声明了可观测遥测指标（expectedSavings.metric ∈ METRICS）的提案在落地工单完成后
+      // 照标准观察窗验效（下方与规则提案同一条路，不造假基线）；没有可观测指标的静态减负/功能增强按落地工单的
+      // 复核记录结案，不走指标窗。不再因为 pointer 就永远跳过。
+      const declared = this.declaredMetricOf(record)
+      if (record.pointer === 'ticket' && declared === undefined) {
+        const closed = this.closeStaticIntake(record, appliedAt, now)
+        if (closed) { this.host.store.maintenance.proposals.save(closed); changed.push(closed) }
+        continue
+      }
       const start = appliedAt
       // 旧记录可能带着按 sentAt 或旧分级算出的 windowEnd：落地时刻变了、或跨度超过该分级最长窗口加守门 1 天，就重算；
       // 未超上限的持久值（含整日边界守门顺延的）必须沿用。
@@ -312,7 +319,7 @@ export class RsiLedger {
         }
         continue
       }
-      const names = Object.keys(record.baselineMetrics)
+      const names = this.metricNamesOf(record)
       let pair = this.windowPair(start, windowEnd)
       if (!pair) {
         // A fast window that closes exactly on a day boundary leaves no whole day after the landing to read.
@@ -363,6 +370,48 @@ export class RsiLedger {
   }
 
   /**
+   * The observable telemetry metric an intake record declares: `expectedSavings.metric` only counts when it names a
+   * key of `METRICS`. Undefined means the change is static (code pruning or a feature) and closes on its ticket.
+   */
+  protected declaredMetricOf(record: RsiRecord): string | undefined {
+    const metric = record.expectedSavings?.metric
+    return metric !== undefined && Object.hasOwn(METRICS, metric) ? metric : undefined
+  }
+
+  /** The metric names a record is verified on: its stored baseline keys plus the observable metric an intake declared. */
+  protected metricNamesOf(record: RsiRecord): string[] {
+    const declared = this.declaredMetricOf(record)
+    return [...new Set([...Object.keys(record.baselineMetrics), ...declared === undefined ? [] : [declared]])]
+  }
+
+  /**
+   * Closes one static (non-metric) intake change on its landing ticket: the ticket ended `completed`, and the review
+   * record the ticket already keeps is the measured before/after evidence. No metric window is opened and no baseline
+   * is invented; the closure carries the review verification text and the pruned lines of a static reduction. Returns
+   * undefined while the ticket is still running or ended with another outcome (that one closes as `dismissed` in
+   * `reconcileClosedTickets`).
+   */
+  protected closeStaticIntake(record: RsiRecord, appliedAt: string, now: Date): RsiRecord | undefined {
+    const ticketId = record.ticketId
+    if (ticketId === undefined) return undefined
+    const ticket = this.host.store.tickets.get(ticketId)
+    const ended = ticket?.ended
+    if (!ticket || !ended || ended.outcome !== 'completed') return undefined
+    const verification = [...ticket.assignments].reverse()
+      .flatMap(assignment => assignment.report?.verification ? [assignment.report.verification] : [])[0]
+    const savings = record.expectedSavings
+    const prunedLines = savings?.kind === 'lines'
+      ? Math.max(0, savings.amount ?? ((savings.current ?? 0) - (savings.target ?? 0))) : undefined
+    const note = verification
+      ? `实测前后对照（工单 ${ticketId} 复核记录）：${verification.command} → ${verification.output}`.slice(0, 600)
+      : `工单 ${ticketId} 以 completed 结案，无复核实测输出；按工单完成结案`
+    return { ...record, status: 'verified_gain', appliedAt, verifiedAt: now.toISOString(),
+      settledReason: 'static_ticket_completed',
+      closure: { at: now.toISOString(), ticketId, basis: verification ? 'ticket_review' : 'ticket_completed', note,
+        ...prunedLines === undefined ? {} : { prunedLines } } }
+  }
+
+  /**
    * 卷宗 §4.4: a verified regression does not only alert - it opens a rollback proposal for the change and delivers it
    * to the front hall. A revert touches deployed code, so it is graded high and a person decides it; this loop never
    * reverts anything by itself. Its evidence is the same first-hand reading the alert prints: the effective baseline,
@@ -395,9 +444,9 @@ export class RsiLedger {
    */
   protected windowOf(record: RsiRecord, start: string, now: Date): string {
     const end = (span: number): string => new Date(Date.parse(start) + span).toISOString()
-    const grade = verifyClassOf(Object.keys(record.baselineMetrics), record.fingerprint)
+    const grade = verifyClassOf(this.metricNamesOf(record), record.fingerprint)
     if (grade === 'fast') return end(this.samplesSince(start) >= RSI_VERIFY_FAST_SAMPLES ? RSI_VERIFY_FAST_MS : RSI_VERIFY_FAST_MAX_MS)
-    if (grade === 'long' && this.readingsSince(start, Object.keys(record.baselineMetrics), now)) return end(RSI_VERIFY_LONG_MS)
+    if (grade === 'long' && this.readingsSince(start, this.metricNamesOf(record), now)) return end(RSI_VERIFY_LONG_MS)
     return end(OBSERVATION_DAYS * DAY_MS)
   }
 
@@ -408,7 +457,7 @@ export class RsiLedger {
    * included - is kept as it is.
    */
   protected withinWindowCeiling(record: RsiRecord, start: string, windowEnd: string): boolean {
-    const grade = verifyClassOf(Object.keys(record.baselineMetrics), record.fingerprint)
+    const grade = verifyClassOf(this.metricNamesOf(record), record.fingerprint)
     const ceiling = (grade === 'fast' ? RSI_VERIFY_FAST_MAX_MS : OBSERVATION_DAYS * DAY_MS) + DAY_MS
     const span = Date.parse(windowEnd) - Date.parse(start)
     return Number.isFinite(span) && span <= ceiling
@@ -518,7 +567,7 @@ export class RsiLedger {
       const end = Date.parse(record.windowEnd)
       if (Number.isFinite(end) && end > from) return end
     }
-    const grade = verifyClassOf(Object.keys(record.baselineMetrics), record.fingerprint)
+    const grade = verifyClassOf(this.metricNamesOf(record), record.fingerprint)
     return from + (grade === 'fast' ? RSI_VERIFY_FAST_MAX_MS : OBSERVATION_DAYS * DAY_MS)
   }
 

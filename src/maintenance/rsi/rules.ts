@@ -448,7 +448,7 @@ const perfOverhead: RsiRule = { id: 'perf.overhead', run(context) {
 const swarmReclaims: RsiRule = { id: 'swarm.reclaims', run(context) {
   const reclaims = newest(context, 'swarm.reclaims')
   if (reclaims.value < SWARM_RECLAIMS_HOTSPOT) return []
-  return [{ fingerprint: 'swarm:reclaims',
+  return [{ fingerprint: 'reclaims:swarm',
     target: '蜂群调度器的重试回收（src/swarm/scheduler.ts 的 retries、src/executor/dsh.ts 的唤醒与恢复）',
     hypothesis: `看板调度器累计回收重试 ${reclaims.value} 次（线 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}）：席位被反复回收重派，先查中断与重启的根因再谈派发策略。`,
     evidence: `近 ${RULE_WINDOW_DAYS} 日 swarm.reclaims=${reclaims.value}（阈值 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}）`,

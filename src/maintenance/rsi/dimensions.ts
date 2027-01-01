@@ -8,7 +8,7 @@ import { latestMetrics, metricDirection, metricKind, type MetricName } from '../
 import { ARCH_DEAD_EXPORTS, ARCH_DUPLICATE_GROUPS, ARCH_EVENT_LOOP_LAG_P90_MS, ARCH_GROWTH_STREAK, ARCH_IDLE_POLLED_THREADS,
   ARCH_LARGE_MODULES, ARCH_MAX_MODULE_LINES, ARCH_NET_LINE_GROWTH, ARCH_ORPHAN_FILES, ARCH_ROUND_MS, ARCH_SNAPSHOT_STALE_MS,
   ARCH_UNUSED_BUNDLES, CONTEXT_ASSIGNMENTS_MEDIAN, CONTEXT_COMPACTIONS, MODEL_ERROR_SHARE, PERF_ROUND_P90_MS, REVIEW_RETURN_RATE,
-  RSI_MIN_SAMPLES, STAGE_CLOSE_LAG_MIN, STAGE_WORK_P90_MIN, SWARM_NUDGE_HOTSPOT, SWARM_OUTPUT_RATIO } from '../thresholds.ts'
+  RSI_MIN_SAMPLES, STAGE_CLOSE_LAG_MIN, STAGE_WORK_P90_MIN, SWARM_NUDGE_HOTSPOT, SWARM_OUTPUT_RATIO, SWARM_RECLAIMS_HOTSPOT } from '../thresholds.ts'
 import { VERDICT_TOLERANCE } from './constants.ts'
 import type { RsiWindowPair, RsiWindowSpan } from './types.ts'
 
@@ -177,6 +177,11 @@ const DIMENSION_STATE: Record<string, (values: Record<string, number>) => 'live'
   // 维7：只看新鲜快照（没有新鲜读数就是未知，绝不读成绿），越线判据与规则共用 ARCH_LINES；年龄已由
   // currentArchValues 按精确毫秒判过一次，这里不再用四舍五入的小时数二次判断。
   'arch:optimize': values => values['arch.snapshotFresh'] === undefined ? undefined : archOver(values) ? 'live' : 'green',
+  // 回收热点：最新窗口读数仍在热点线上是 live，回落是 green，没有读数未知（不读成绿）。
+  'reclaims:swarm': values => {
+    const reclaims = values['swarm.reclaims']
+    return reclaims === undefined ? undefined : reclaims >= SWARM_RECLAIMS_HOTSPOT ? 'live' : 'green'
+  },
 }
 
 /** How one proposal's change is verified (卷宗 §4.4): a deterministic signal confirms fast, a behavioural one needs days. */

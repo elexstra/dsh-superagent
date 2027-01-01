@@ -37,9 +37,11 @@ import { healthOf, inspect, reverify, PROBES, type FileAccess, type InspectorDep
 import { liveModuleLines, refreshArchitecture, type ArchSources } from './architecture.ts'
 import { RepairBridge, type RepairOutcome } from './repair-bridge.ts'
 import { Rsi, archivedSheet, riskOfPath, type RsiReviewRequest } from './rsi.ts'
-import { higherRisk, INTAKE_SPOOL_DIR, INTAKE_SPOOL_MAX_BYTES, INTAKE_SPOOL_POLL_MS, INTAKE_SPOOL_RECEIPT_TTL_MS,
-  ProposalSubmissionSchema, proposalSubmissionResponse, proposalTrigger,
-  type ProposalSubmission, type ProposalSubmissionResult } from './proposal.ts'
+import { KERNEL_COMPONENT, priorityScoreOf } from './rsi/paths.ts'
+import type { RsiRecord } from './rsi/types.ts'
+import { higherRisk, intakeSavingsOf, INTAKE_SPOOL_DIR, INTAKE_SPOOL_MAX_BYTES, INTAKE_SPOOL_POLL_MS, INTAKE_SPOOL_RECEIPT_TTL_MS,
+  ProposalSubmissionSchema, proposalSubmissionResponse, proposalTrigger, proposalTriggerId, repoClassOf, savingsTargetOf,
+  type AtomicProposal, type ProposalOrigin, type ProposalSubmission, type ProposalSubmissionResult } from './proposal.ts'
 import { recordMetrics, recordRoundPerf, windowMetrics, type MaintenanceEvent, type PerfSources } from './telemetry.ts'
 import { yieldTo } from './scheduling.ts'
 import { share, SEVERITY_RANK } from './summary.ts'
@@ -277,6 +279,8 @@ export class Maintenance {
       // 第七维的落单前实时复核：同步读一行模块的真实行数（门禁也可能从同步的 reconcileStale 走到），
       // 快照可疑时重扫一次并写回 KV，Rsi 自己保证同一份快照只扫一次。
       fileLines: path => this.host.fileLines ? this.host.fileLines(path) : liveModuleLines(path, this.archRoots()),
+      ...host.rsiTargetsExportPath ? { exportTargetsPath: host.rsiTargetsExportPath } : {},
+      stateDir: host.machine.stateDir,
       rescanArchitecture: async () => {
         const sources = this.archScanSources()
         return sources === undefined ? undefined : await refreshArchitecture(this.host.store, sources)
@@ -619,6 +623,8 @@ export class Maintenance {
     stages.rsiCycleMs = performance.now() - rsiStarted
     // The round's duration and stage timings become today's rolling distribution (`perf.roundP50Ms` / P90 / samples).
     recordRoundPerf(this.host.store, finished, { durationMs, stages })
+    // 每日维护轮结束后导出机器可读的 RSI 瓶颈靶标单（卷宗模块 4）：写失败不影响本轮。
+    try { this.rsi.exportTargets() } catch (error) { this.host.log?.(`rsi targets export failed: ${message(error)}`) }
     return record
   }
 
@@ -668,7 +674,8 @@ export class Maintenance {
     return maintenanceView(this.host.views(), { inspection: store.maintenance.inspections.latest(), days: store.maintenance.metrics.list(),
       proposals: this.rsi.list(), sheets: store.maintenance.sheets.list(20), cycle: this.cycleView(),
       fastRounds: store.get(FAST_ROUNDS)?.rounds ?? [],
-      rsiBatches: store.maintenance.rsiBatches.list(10).map(batch => this.batchView(batch)) }, offset, limit, this.now().getTime())
+      rsiBatches: store.maintenance.rsiBatches.list(10).map(batch => this.batchView(batch)),
+      architecture: store.get(KV.maintenance.architecture), surface: store.get(KV.maintenance.surface) }, offset, limit, this.now().getTime())
   }
 
   /** A batch as the page shows it: with the ticket its proposal landed in, the observation window and the posterior metrics once verified. */
@@ -713,6 +720,8 @@ export class Maintenance {
     const now = this.now()
     const risk = higherRisk(proposal.risk, riskOfPath({ fingerprint: proposal.fingerprint,
       symptom: proposal.localTarget.pain, suggestedPath: proposal.localTarget.target }))
+    // 卷宗模块 5：经进件桥接收的提案（任何风险档）一律先在维护台账建档，再走各自的既有路由。
+    this.recordIntake(proposal, origin, risk, now)
     if (risk === 'high') {
       // The assessment takes the same grade the route decided (self-report raised by the landing point, never
       // lowered); it keeps the proposal's own report for the reviewer to read.
@@ -731,6 +740,36 @@ export class Maintenance {
       proposalId: trigger.id, triggerId: trigger.id, at: trigger.at } }
   }
 
+  /**
+   * Files one external atomic proposal in the maintenance ledger (卷宗模块 5), whatever its routing risk: one row per
+   * submitted content, carrying the external axis and flow-fix kind, the target component, the repository class, the
+   * declared cleanup and the expected saving (its observable metric key included), plus the deterministic priority.
+   * The route itself (direct Trigger for low / medium, assessment for high) is untouched; the row gains the landing
+   * ticket when it is known (direct route: `bindAssessmentTicket` by the Trigger id; high: the assessment binding).
+   * A repeated submission of the same content finds its row and writes nothing.
+   */
+  private recordIntake(proposal: AtomicProposal, origin: ProposalOrigin | undefined, risk: 'low' | 'medium' | 'high', at: Date): void {
+    const proposalId = `intake:${proposalTriggerId(proposal)}`
+    if (this.host.store.maintenance.proposals.get(proposalId)) return
+    const expectedSavings = intakeSavingsOf(proposal.expectedSavings)
+    const savings = savingsTargetOf(expectedSavings)
+    const repoClass = repoClassOf(proposal.repoClass)
+    const record: RsiRecord = { proposalId, fingerprint: `intake:${proposal.fingerprint}`, target: proposal.localTarget.target,
+      hypothesis: `${proposal.localTarget.pain}（${proposal.atomId}，${proposal.actionKind}）`,
+      evidence: `外部进件 ${proposal.atomId}：上游 ${proposal.upstream.repo}（许可证 ${proposal.upstream.license}）`
+        + `${proposal.upstream.path ? `，路径 ${proposal.upstream.path}` : ''}${proposal.upstream.commit ? `，commit ${proposal.upstream.commit}` : ''}`
+        + `${origin?.file ? `；原文 ${origin.file}` : ''}${origin?.script ? `；提交脚本 ${origin.script}` : ''}；验活 ${proposal.planAndRollback.verify}`,
+      expectedDelta: `按提案验活判据实跑（${proposal.planAndRollback.verify}）；`
+        + (expectedSavings?.metric !== undefined ? `声明可观测指标 ${expectedSavings.metric}，落地工单完成后按标准观察窗前后对照`
+          : '静态减负/功能增强，按落地工单复核记录的实测前后对照与净删行变化结案'),
+      risk, status: 'sent', createdAt: at.toISOString(), sentAt: at.toISOString(), baselineMetrics: {},
+      source: 'intake', axis: 'external_conversion', proposalKind: 'flow_fix',
+      targetComponent: proposal.targetComponent ?? KERNEL_COMPONENT, repoClass,
+      priorityScore: priorityScoreOf({ severity: 'warn', repoClass, ...savings === undefined ? {} : { savings } }),
+      ...proposal.cleanup ? { cleanup: proposal.cleanup } : {}, ...expectedSavings === undefined ? {} : { expectedSavings } }
+    this.host.store.maintenance.proposals.save(record)
+  }
+
   /** Dismisses one proposal and cools its fingerprint down; undefined when no proposal has that id. */
   dismiss(proposalId: string, settledReason?: string): MaintenanceProposalView | undefined { return this.rsi.dismiss(proposalId, settledReason) }
 
@@ -746,6 +785,12 @@ export class Maintenance {
     if (!ticket) return
     for (const triggerId of ticket.origin.triggerIds) {
       const meta = this.host.store.triggers.get(triggerId)?.meta
+      // 直通的外部进件（low / medium）：台账行按 Trigger id 关联（`intake:<triggerId>`），工单开出即回写。
+      const intake = this.host.store.maintenance.proposals.get<RsiRecord>(`intake:${triggerId}`)
+      if (intake) {
+        if (!intake.ticketId) this.host.store.maintenance.proposals.save({ ...intake, ticketId })
+        continue
+      }
       const batchId = typeof meta?.rsi_assessment_id === 'string' ? meta.rsi_assessment_id : undefined
       if (!batchId) continue
       const record = this.host.store.maintenance.rsiBatches.get(batchId)

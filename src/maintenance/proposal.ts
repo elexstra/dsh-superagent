@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Trigger } from '../core/index.ts'
+import type { MaintenanceExpectedSavings, MaintenanceSavingKind, MaintenanceSavings } from '../app/views/maintenance.ts'
 
 /** The three action kinds of 卷宗 §3.1 item 2. */
 export type ActionKind = 'hot_load_plugin' | 'hot_swap_plugin' | 'atomic_code_merge'
@@ -20,7 +21,46 @@ export interface AtomicProposal {
   localTarget: { pain: string; target: string; files?: string[] }
   planAndRollback: { steps: string[]; verify: string; backup: string; rollback: string }
   risk: ProposalRisk
+  /** Optional (卷宗模块 5): the component the change lands in, what it can prune, and how it may be changed. */
+  targetComponent?: string
+  cleanup?: string
+  repoClass?: string
+  expectedSavings?: MaintenanceExpectedSavings
   [key: string]: unknown
+}
+
+/** The saving kinds an intake proposal may declare, the one enum the ledger and the observation window share. */
+const SAVING_KINDS: readonly MaintenanceSavingKind[] = ['lines', 'ms', 'chars', 'count', 'mb']
+/**
+ * Reads an intake proposal's declared saving tolerantly: only finite numbers, a known kind and non-empty strings
+ * survive; anything malformed is ignored instead of failing the submission.
+ */
+export function intakeSavingsOf(value: unknown): MaintenanceExpectedSavings | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const savings: MaintenanceExpectedSavings = {}
+  if (typeof record.metric === 'string' && record.metric.trim() !== '') savings.metric = record.metric.trim()
+  if (typeof record.kind === 'string' && (SAVING_KINDS as readonly string[]).includes(record.kind)) savings.kind = record.kind as MaintenanceSavingKind
+  for (const field of ['current', 'target', 'amount'] as const) {
+    const number = record[field]
+    if (typeof number === 'number' && Number.isFinite(number)) savings[field] = number
+  }
+  return Object.keys(savings).length ? savings : undefined
+}
+/** The reduction target a declared saving stands for, when it names a kind and at least one hard number. */
+export function savingsTargetOf(expected: MaintenanceExpectedSavings | undefined): MaintenanceSavings | undefined {
+  if (expected?.kind === undefined) return undefined
+  const from = expected.current ?? expected.target ?? expected.amount
+  if (from === undefined) return undefined
+  const to = expected.target ?? expected.current ?? from
+  const amount = expected.amount ?? Math.max(0, from - to)
+  return { kind: expected.kind, ...expected.metric === undefined ? {} : { metric: expected.metric }, from, to, amount: Math.max(0, amount) }
+}
+/** The repository classes an intake proposal may declare; anything else falls back to the neutral default. */
+const REPO_CLASSES: readonly string[] = ['own_public', 'local_bundle', 'upstream_pr_eligible', 'third_party_readonly']
+/** The class a proposal declared, or the neutral default (`own_public`) for a missing or unknown value. */
+export function repoClassOf(value: unknown): 'own_public' | 'local_bundle' | 'upstream_pr_eligible' | 'third_party_readonly' {
+  return typeof value === 'string' && REPO_CLASSES.includes(value) ? value as 'own_public' | 'local_bundle' | 'upstream_pr_eligible' | 'third_party_readonly' : 'own_public'
 }
 
 /** Where the proposal came from, for the audit trail: the proposal file and the submitting script. */

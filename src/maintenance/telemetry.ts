@@ -180,6 +180,15 @@ export const METRICS = {
   // 维7 静态上下文冷面：已注入提示词但近 30 日事件流里一次都没被调用过的工具/技能数量（计数越小越好）。
   'surface.zeroCallTools': { kind: 'gauge', direction: 'lower', dimension: 7 },
   'surface.zeroCallSkills': { kind: 'gauge', direction: 'lower', dimension: 7 },
+  // 维7 外源进化转化（external_conversion 主轴）：外部进件漏斗。submitted/accepted 按进件建档日计，landed 按落地
+  // 工单以 completed 结束的日期计，prunedLines 是静态减负结案记录的净删行数，verifiedGain/verifiedRegress 按结案日计；
+  // 退化越少越好。没有进件来源时不写 0（每天由台账重算，非 0 才写键）。
+  'intake.submitted': { kind: 'count', dimension: 7 },
+  'intake.accepted': { kind: 'count', dimension: 7 },
+  'intake.landed': { kind: 'count', dimension: 7 },
+  'intake.prunedLines': { kind: 'count', dimension: 7 },
+  'intake.verifiedGain': { kind: 'count', dimension: 7 },
+  'intake.verifiedRegress': { kind: 'count', direction: 'lower', dimension: 7 },
 } as const satisfies Record<string, MetricSpec>
 /** Every metric key, in table order. */
 export type MetricName = keyof typeof METRICS
@@ -804,6 +813,38 @@ export function ticketDayMetrics(tickets: readonly Ticket[], start: string, end?
   return metrics
 }
 
+/** One external intake row as the telemetry reads it: a loose subset of the ledger record, safe on old rows. */
+interface IntakeRow { source?: string; status?: string; createdAt?: string; verifiedAt?: string; ticketId?: string
+  closure?: { at?: string; prunedLines?: number } }
+/**
+ * The day's external intake funnel (卷宗模块 5), from the proposal ledger and the tickets it landed in: `submitted`
+ * and `accepted` count rows created that day (`accepted` those that were routed, i.e. not a draft), `landed` counts
+ * linked tickets that ended `completed` that day, `prunedLines` sums the pruned lines of static closures made that
+ * day, and `verifiedGain` / `verifiedRegress` count the day's verified verdicts. Zero counts stay out, like every
+ * other count of the row; the day is recomputed from the ledger each round, so nothing is counted twice.
+ */
+function intakeDayMetrics(rows: readonly unknown[], tickets: readonly Ticket[], start: string): Record<string, number> {
+  const metrics: Record<string, number> = {}
+  const bump = (name: string, value: number): void => { if (value) metrics[name] = (metrics[name] ?? 0) + value }
+  const end = new Date(Date.parse(start) + DAY_MS).toISOString()
+  const inDay = (at: string | undefined): boolean => at !== undefined && at >= start && at < end
+  const ended = new Map(tickets.filter(ticket => ticket.ended !== undefined).map(ticket => [ticket.id, ticket.ended!]))
+  for (const entry of rows) {
+    const row = entry as IntakeRow
+    if (row.source !== 'intake') continue
+    if (inDay(row.createdAt)) {
+      bump('intake.submitted', 1)
+      if (row.status !== 'draft') bump('intake.accepted', 1)
+    }
+    const landing = row.ticketId === undefined ? undefined : ended.get(row.ticketId)
+    if (landing !== undefined && landing.outcome === 'completed' && inDay(landing.at)) bump('intake.landed', 1)
+    if (row.status === 'verified_gain' && inDay(row.verifiedAt)) bump('intake.verifiedGain', 1)
+    if (row.status === 'verified_regress' && inDay(row.verifiedAt)) bump('intake.verifiedRegress', 1)
+    if (inDay(row.closure?.at)) bump('intake.prunedLines', row.closure?.prunedLines ?? 0)
+  }
+  return metrics
+}
+
 /** The metrics of the day `now` falls in, counted from what the Store holds at this moment. */
 export async function dailyMetrics(store: TelemetryStore, now = new Date(), options: TelemetryOptions = {}): Promise<MaintenanceMetricDay> {
   const date = metricDay(now)
@@ -855,6 +896,8 @@ export async function dailyMetrics(store: TelemetryStore, now = new Date(), opti
   }
   level('followup.pool', followupPool(tickets).length)
   level('outbox.failed', store.read.replyEffects().filter(effect => effect.attempts > 0).length)
+  // 外源进件漏斗（卷宗模块 5）：从进件台账与关联工单重算当天的投递/接收/落地/净删行/后验收益与退化。
+  for (const [name, value] of Object.entries(intakeDayMetrics(store.maintenance.proposals.list(), tickets, start))) count(name as MetricName, value)
   // 运行时性能读数（维7）：当日轮耗时分布、最近一轮分阶段耗时、进程/存储占用与热重载耗时。
   Object.assign(metrics, perfMetrics(store, now, options.perf))
   const measured = options.tax?.()

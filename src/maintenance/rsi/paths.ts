@@ -3,7 +3,8 @@
  * names, and the weekly arch stamp. Pure functions only - no Store, no clock.
  */
 import type { ArchitectureRepoClass, ArchitectureSnapshot } from '../../kv.ts'
-import type { MaintenanceAxis, MaintenanceBatchPath, MaintenanceOptimizationPath, MaintenanceProposalKind, MaintenanceSavings } from '../../app/views/maintenance.ts'
+import { MAINTENANCE_AXES, type MaintenanceAxis, type MaintenanceBatchPath, type MaintenanceOptimizationPath,
+  type MaintenanceProposalKind, type MaintenanceSavings } from '../../app/views/maintenance.ts'
 import { ARCH_LARGE_MODULE_LINES, ARCH_LARGE_MODULES, ARCH_MAX_MODULE_LINES } from '../thresholds.ts'
 import { SEVERITY_RANK } from '../summary.ts'
 
@@ -55,8 +56,8 @@ export function prMandateOf(repoClass: ArchitectureRepoClass | undefined, kind: 
     ? `允许以「${label}」名义发起 PR：自有公开仓走自动 PR，过闸自动合并。`
     : repoClass === 'upstream_pr_eligible' ? `允许以「${label}」名义向上游发起 PR：按上游协作礼仪附改前/改后实测基准与净删行数对照。` : undefined
 }
-/** The four stable evaluation axes, in display order (卷宗模块 3). */
-export const AXES: readonly MaintenanceAxis[] = ['anti_bloat', 'perf_cost', 'flow_waste', 'external_conversion']
+/** The four stable evaluation axes, in display order (卷宗模块 3), read from the one list the view projects. */
+export const AXES: readonly MaintenanceAxis[] = MAINTENANCE_AXES
 
 /** 三档风险（卷宗 §2.4.2，2026-12-20）：中低风险不再惊动前厅，直接进调度层的 Trigger/评估管道。 */
 export type RsiRisk = 'low' | 'medium' | 'high'

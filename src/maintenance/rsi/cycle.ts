@@ -11,12 +11,12 @@ import type { MaintenanceBatchPath, MaintenanceDroppedPath, MaintenanceRsiAssess
 
 
 import { metricDirection } from '../telemetry.ts'
-import type { AtomicProposal, ProposalOrigin } from '../proposal.ts'
+import { intakeSavingsOf, repoClassOf, savingsTargetOf, type AtomicProposal, type ProposalOrigin } from '../proposal.ts'
 import { RSI_BATCH_SHEETS, RSI_REVIEW_REMIND_INTERVAL_MS, RSI_REVIEW_REMIND_MS } from '../thresholds.ts'
 
 import { median } from '../summary.ts'
 import { PROPOSAL_DISMISS_COOLDOWN_MS } from './constants.ts'
-import { riskOfPath, type RsiRisk } from './paths.ts'
+import { KERNEL_COMPONENT, priorityScoreOf, riskOfPath, type RsiRisk } from './paths.ts'
 import { archivedSheet, type RsiRecord, type RsiReviewRequest } from './types.ts'
 import { RsiLedger, stamp } from './ledger.ts'
 
@@ -190,16 +190,29 @@ export class RsiCycle extends RsiLedger {
     const cooldown = this.cooldownOf(proposal.fingerprint, undefined, stampAt)
     if (cooldown) return { status: 'cooldown', until: cooldown.until }
     const seq = Math.max(0, ...this.host.store.maintenance.rsiBatches.list().map(record => record.seq)) + 1
+    // 卷宗模块 5：进件随附的目标组件、清理项、组件归类与预期收益随评估单一起留存，结案时按它判后可观测。
+    const expectedSavings = intakeSavingsOf(proposal.expectedSavings)
+    const savings = savingsTargetOf(expectedSavings)
+    const repoClass = repoClassOf(proposal.repoClass)
+    const priorityScore = priorityScoreOf({ severity: 'warn', repoClass, ...savings === undefined ? {} : { savings } })
     const assessment: MaintenanceRsiBatchView = { batchId: `rsi-ext-${stamp(at)}-${seq}`, seq, at: stampAt,
       status: 'pending_main_review', sheetIds: [],
       paths: [{ fingerprint: proposal.fingerprint, area: proposal.actionKind,
         symptom: `${proposal.localTarget.pain}（${proposal.atomId}）`,
         evidence: `${origin?.file ? `原文 ${origin.file}；` : ''}${proposal.upstream.repo}；许可证 ${proposal.upstream.license}；`
           + `验活 ${proposal.planAndRollback.verify}；回滚 ${proposal.planAndRollback.rollback}`,
-        suggestedPath: proposal.localTarget.target, severity: 'warn', occurrences: 1, sheets: [], trend: 'flat', risk }],
-      baselineMetrics: {}, expectedDelta: `验活由落地工单复核层按提案判据实跑（${proposal.planAndRollback.verify}）；本评估单只保留工单指针，不做 7 天指标对照`, risk,
+        suggestedPath: proposal.localTarget.target, severity: 'warn', occurrences: 1, sheets: [], trend: 'flat', risk,
+        axis: 'external_conversion', proposalKind: 'flow_fix', targetComponent: proposal.targetComponent ?? KERNEL_COMPONENT,
+        repoClass, priorityScore, ...savings === undefined ? {} : { savings } }],
+      baselineMetrics: {}, expectedDelta: `验活由落地工单复核层按提案判据实跑（${proposal.planAndRollback.verify}）；`
+        + (expectedSavings?.metric !== undefined ? `声明可观测指标 ${expectedSavings.metric}，落地后按标准观察窗前后对照`
+          : '静态减负/功能增强，按落地工单复核记录的实测前后对照结案'), risk,
+      axis: 'external_conversion', proposalKind: 'flow_fix', targetComponent: proposal.targetComponent ?? KERNEL_COMPONENT,
+      repoClass, priorityScore, source: 'intake', ...proposal.cleanup ? { cleanup: proposal.cleanup } : {},
+      ...expectedSavings === undefined ? {} : { expectedSavings },
       external: { atomId: proposal.atomId, fingerprint: proposal.fingerprint, ...origin ? { origin } : {},
-        plan: proposal.planAndRollback } }
+        plan: proposal.planAndRollback, repoClass, ...proposal.targetComponent ? { targetComponent: proposal.targetComponent } : {},
+        ...proposal.cleanup ? { cleanup: proposal.cleanup } : {}, ...expectedSavings === undefined ? {} : { expectedSavings } } }
     this.host.store.maintenance.rsiBatches.save(assessment)
     this.report({ dedupeKey: `rsi-review:${assessment.batchId}`, kind: 'rsi_review', assessmentId: assessment.batchId,
       summary: `外部原子提案 ${proposal.atomId} 待裁决（${proposal.actionKind}，风险 ${risk}）`,
@@ -232,12 +245,15 @@ export class RsiCycle extends RsiLedger {
     paths: MaintenanceBatchPath[]; status: MaintenanceRsiAssessmentStatus; risk: 'low' | 'medium' | 'high';
     dropped?: MaintenanceDroppedPath[] }): MaintenanceRsiBatchView {
     const batchId = `rsi-${stamp(new Date(input.at))}-${input.seq}`
+    const top = input.paths.find(path => path.priorityScore !== undefined) ?? input.paths[0]
     const baselineMetrics = Object.assign({}, ...input.paths.map(path => path.baselineMetrics ?? {}))
     const expectedDelta = Object.keys(baselineMetrics).length
       ? Object.keys(baselineMetrics).map(name => `${name} ${metricDirection(name) === 'lower' ? '下降' : '上升'}`).join('、')
       : '卡死与优化路径数量下降'
     const assessment: MaintenanceRsiBatchView = { batchId, seq: input.seq, at: input.at, status: input.status, sheetIds: input.sheetIds,
-      paths: input.paths, stats: input.stats, baselineMetrics, expectedDelta, risk: input.risk,
+      paths: input.paths, stats: input.stats, baselineMetrics, expectedDelta, risk: input.risk, source: 'rsi',
+      ...top === undefined ? {} : { ...top.axis === undefined ? {} : { axis: top.axis },
+        ...top.priorityScore === undefined ? {} : { priorityScore: top.priorityScore } },
       ...input.dropped?.length ? { droppedPaths: input.dropped } : {} }
     this.host.store.maintenance.rsiBatches.save(assessment)
     return assessment
@@ -257,7 +273,14 @@ export class RsiCycle extends RsiLedger {
       hypothesis: `${assessment.sheetIds.length} 张已存档巡检单里识别出 ${paths.length} 条可落地优化路径（${anchor}），打包成一张 RSI 任务包。`,
       evidence: paths.map(path => `[${path.severity}${path.risk ? `/${path.risk}` : ''}] ${path.fingerprint} 命中 ${path.occurrences}/${assessment.sheetIds.length}：${path.evidence}`).join('\n'),
       expectedDelta: assessment.expectedDelta, risk: assessment.risk ?? 'low', status: 'sent', baselineMetrics: assessment.baselineMetrics,
-      createdAt: at, sentAt: at, ...pathFingerprints.length ? { pathFingerprints } : {}, source: 'rsi',
+      createdAt: at, sentAt: at, ...pathFingerprints.length ? { pathFingerprints } : {},
+      source: assessment.source ?? (assessment.external ? 'intake' : 'rsi'),
+      ...assessment.axis === undefined ? {} : { axis: assessment.axis },
+      ...assessment.proposalKind === undefined ? {} : { proposalKind: assessment.proposalKind },
+      ...assessment.targetComponent === undefined ? {} : { targetComponent: assessment.targetComponent },
+      ...assessment.repoClass === undefined ? {} : { repoClass: assessment.repoClass },
+      ...assessment.expectedSavings === undefined ? {} : { expectedSavings: assessment.expectedSavings },
+      ...assessment.cleanup === undefined ? {} : { cleanup: assessment.cleanup },
       ...paths.some(path => path.priorityScore !== undefined)
         ? { priorityScore: Math.max(...paths.map(path => path.priorityScore ?? 0)) } : {},
       ...injectedTriggerId ? { injectedTriggerId } : {}, ...assessment.external ? { pointer: 'ticket' as const } : {} }

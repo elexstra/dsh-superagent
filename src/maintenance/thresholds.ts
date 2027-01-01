@@ -173,5 +173,3 @@ export const PERF_RELOAD_MS = 5_000
 export const SURFACE_ZERO_CALL_MIN = 1
 /** 外源进件转化（external_conversion 主轴）：投递到落地的最低转化率线。 */
 export const INTAKE_LANDING_RATE = 0.5
-/** 四主轴排序：每轮评估优先聚焦的最痛路径数（评估单仍最多带 RSI_MAX_PATHS 条，兼容旧口径）。 */
-export const RSI_FOCUS_PATHS = 3

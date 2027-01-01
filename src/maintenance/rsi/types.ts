@@ -7,7 +7,7 @@ import type { ArchitectureRepoClass, ArchitectureSnapshot, MaintenancePerf, Main
 import type { Store } from '../../app/store.ts'
 import type { MaintenanceAxis, MaintenanceInspectionView, MaintenanceMetricDay, MaintenanceOptimizationPath,
   MaintenanceProposalKind, MaintenanceProposalStatus, MaintenanceProposalVerdict, MaintenanceProposalView,
-  MaintenanceSavings, MaintenanceSheetView } from '../../app/views/maintenance.ts'
+  MaintenanceSheetView } from '../../app/views/maintenance.ts'
 
 /** One side of a verification window, as the verdict and its messages print it: the ISO days and the whole-day count. */
 export interface RsiWindowSpan { start: string; end: string; days: number }
@@ -198,8 +198,6 @@ export interface RsiRuleMeta { axis: MaintenanceAxis
   proposalKind: MaintenanceProposalKind
   targetComponent: string
   repoClass: ArchitectureRepoClass }
-/** A savings declaration a rule may state; kept beside the view type so rule code does not import it twice. */
-export type RsiSavings = MaintenanceSavings
 /** One deterministic heuristic: it reads the context and returns proposals only when its evidence is enough. */
 export interface RsiRule { readonly id: string; run(context: RsiContext): RsiRuleOutput[] }
 

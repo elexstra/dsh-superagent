@@ -135,3 +135,26 @@ export const ARCH_SAMPLE_LIMIT = 8
  */
 export const ARCH_SCAN_BUDGET_FILES = 6_000
 export const ARCH_SCAN_BUDGET_BYTES = 32 * 1024 * 1024
+
+/**
+ * 维7 运行时性能与算力开销（perf.*，读当日遥测行）：维护轮耗时按当日滚动分布读 P50/P90。
+ * 少于 `PERF_ROUND_MIN_SAMPLES` 个慢通道样本不写 P90 —— 一两次样本的 P90 只是毛刺，不能拿来判「轮次变慢」，
+ * 规则判定用 P90（`perf.roundP90Ms`）替代单点末值 `arch.maintenanceRoundMs`（后者保留兼容，仍是最新一轮）。
+ * P90 提案线沿用维护轮的历史线 `ARCH_ROUND_MS`（120000ms），不高于它。
+ */
+export const PERF_ROUND_MIN_SAMPLES = 5
+export const PERF_ROUND_P90_MS = ARCH_ROUND_MS
+/** 当日滚动轮耗时样本在 KV 里最多保留的条数（15 分钟一轮约 96 轮/日，留出余量）。 */
+export const PERF_ROUND_SAMPLES_MAX = 128
+/**
+ * 维7 静态上下文冷面（surface.*）：事件流近这么多天里一次都没调用过的已注入工具/技能算「冷」。
+ * 零调用的名称（按注册行长度从重到轻）最多在 KV 里留 `SURFACE_TOP` 条，供靶标与提案点名最该删的那几个。
+ */
+export const SURFACE_ZERO_CALL_DAYS = 30
+export const SURFACE_TOP = 8
+/**
+ * 维3 蜂群异常回收门禁（Stage B 的规则读它）：调度器状态里一单的重试回收次数（跨看板累加）到这条线就立项查根因。
+ * 续跑提醒热点线 `SWARM_NUDGE_HOTSPOT`（3）管的是一张看板的催促次数；重试回收是更重的浪费（一次回收 = 一次
+ * 被打断/重启的重来），线取高一个量级（10）。只有阈值定义在这里，规则不在这里。
+ */
+export const SWARM_RECLAIMS_HOTSPOT = 10

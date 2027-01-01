@@ -168,6 +168,47 @@ export interface ArchitectureSnapshot {
   netLineDelta?: number
 }
 
+/**
+ * The stage timings of one slow maintenance round, in milliseconds: the probes, the architecture scan inside the
+ * telemetry pass, the metrics roll-up itself and the RSI cycle that runs after the sheet is stored.
+ */
+export interface MaintenanceRoundStages {
+  inspectProbesMs?: number
+  archScanMs?: number
+  metricsMs?: number
+  rsiCycleMs?: number
+}
+/**
+ * The day's slow-channel round durations and the latest round's stage timings (KV, bounded by `PERF_ROUND_SAMPLES_MAX`
+ * per day): a new day starts a fresh distribution, and the row reads P50/P90 from here instead of one last reading.
+ */
+export interface MaintenancePerf {
+  /** The ISO day the `rounds` belong to. */
+  date: string
+  /** The day's slow-round durations in ms, oldest first. */
+  rounds: number[]
+  /** The latest slow round's stage timings in ms (a stage that did not run that round is absent). */
+  stages?: MaintenanceRoundStages
+  /** The stage of the latest round that took the longest, for attribution; a key of `MaintenanceRoundStages`. */
+  slowestStage?: keyof MaintenanceRoundStages
+}
+/** The last plugin start / reload from construction to ready: written by the Runtime and read for `perf.reloadMs`. */
+export interface MaintenanceReload { at: string; ms: number }
+/** Per-name last call time (ISO) of the tools and skills the event stream has reported (max-folded, idempotent). */
+export interface SurfaceCalls { tools: Record<string, string>; skills: Record<string, string> }
+/**
+ * The static-surface reading: which injected tools and skills the event stream did not call in the window, heaviest
+ * registration line first (at most `SURFACE_TOP` of each), plus how many of each were measured in total.
+ */
+export interface MaintenanceSurface {
+  at: string
+  windowDays: number
+  zeroCallTools: string[]
+  zeroCallSkills: string[]
+  tools: number
+  skills: number
+}
+
 /** One attention contract a front-hall turn settled; its non-human assistant reply Trigger is bound at turn/end. */
 export interface AttentionReplyBinding { contractId: string; ticketId: string; attentionId: string }
 /** Runtime: the bindings waiting for one front-hall turn's final assistant reply (KV value). */
@@ -234,7 +275,15 @@ export const KV = {
     /** The telemetry event-stream cursor: the last event seq folded into the day's metric row (see `recordMetrics`). */
     metricCursor: record<{ seq: number; at: string }>('maintenance-metric-cursor'),
     /** The weekly architecture snapshot the arch metrics read: one scan per week, with its growth streak (see `ArchitectureSnapshot`). */
-    architecture: record<ArchitectureSnapshot>('maintenance-architecture') },
+    architecture: record<ArchitectureSnapshot>('maintenance-architecture'),
+    /** The day's slow-round durations and the latest round's stage timings (see `MaintenancePerf`). */
+    perf: record<MaintenancePerf>('maintenance-perf'),
+    /** The last plugin start / reload from construction to ready (see `MaintenanceReload`). */
+    reload: record<MaintenanceReload>('maintenance-reload'),
+    /** The last call time per tool and skill name, for the zero-call surface reading (see `SurfaceCalls`). */
+    surfaceCalls: record<SurfaceCalls>('maintenance-surface-calls'),
+    /** The injected tools and skills with no call in the window, heaviest first (see `MaintenanceSurface`). */
+    surface: record<MaintenanceSurface>('maintenance-surface') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

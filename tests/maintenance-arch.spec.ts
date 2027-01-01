@@ -404,9 +404,10 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
 describe('dimension 7 telemetry', () => {
   it('defines every arch metric once in METRICS, under dimension 7', () => {
     const arch = Object.entries(METRICS).filter(([key]) => key.startsWith('arch.'))
-    expect(arch.map(([key]) => key).sort()).toEqual(['arch.duplicateGroups', 'arch.eventLoopLagP90Ms', 'arch.growthStreak',
-      'arch.idlePolledThreads', 'arch.largeModules', 'arch.maintenanceRoundMs', 'arch.maxModuleLines', 'arch.snapshotAgeHours',
-      'arch.snapshotFresh', 'arch.snapshotStale', 'arch.sourceFiles', 'arch.sourceLines', 'arch.unreadableFiles'].sort())
+    expect(arch.map(([key]) => key).sort()).toEqual(['arch.deadExports', 'arch.duplicateGroups', 'arch.eventLoopLagP90Ms',
+      'arch.growthStreak', 'arch.idlePolledThreads', 'arch.largeModules', 'arch.maintenanceRoundMs', 'arch.maxModuleLines',
+      'arch.netLineDelta', 'arch.orphanFiles', 'arch.snapshotAgeHours', 'arch.snapshotFresh', 'arch.snapshotStale',
+      'arch.sourceFiles', 'arch.sourceLines', 'arch.unreadableFiles', 'arch.unusedBundles'].sort())
     for (const [, spec] of arch) expect('dimension' in spec ? spec.dimension : undefined).toBe(7)
   })
 

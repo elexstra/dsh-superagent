@@ -26,3 +26,24 @@ it('keeps every role\'s per-turn fixed prefix within its limit', () => {
     expect(row.bytes, `${row.role} 的固定前缀 ${row.bytes} 字节，超过上限 ${row.limitBytes}`).toBeLessThanOrEqual(row.limitBytes)
   }
 })
+
+it('lists the injected tool and skill names heaviest registration line first, beside the unchanged sizes', () => {
+  const { main, worker } = toolSurface()
+  const review = main.filter(tool => REVIEW_TOOLS.has(tool.name))
+  const prefix = staticPrefix({ orchestrator: main, worker, review })
+  const lineLength = (tool: { name: string; description: string }): number => `${tool.name}: ${tool.description}`.length
+  const expected = [...main].sort((left, right) => lineLength(right) - lineLength(left) || left.name.localeCompare(right.name)).map(tool => tool.name)
+  expect(prefix.orchestrator.toolNames).toEqual(expected)
+  expect([...prefix.orchestrator.toolNames!].sort()).toEqual(main.map(tool => tool.name).sort())
+  expect(prefix.worker.toolNames).toHaveLength(worker.length)
+  expect(prefix.review.toolNames).toEqual([...review].sort((left, right) => lineLength(right) - lineLength(left)
+    || left.name.localeCompare(right.name)).map(tool => tool.name))
+  // The name lists sit beside the measured sizes and never change them.
+  expect(prefix.orchestrator.chars).toBeGreaterThan(0)
+  expect(prefix.orchestrator.bytes).toBeGreaterThanOrEqual(prefix.orchestrator.chars)
+  // review registers no skills; the other two roles share the same skill registration lines.
+  expect(prefix.review.skillNames).toEqual([])
+  expect(prefix.review.skills.chars).toBe(0)
+  expect(prefix.worker.skillNames).toEqual(prefix.orchestrator.skillNames)
+  expect(prefix.orchestrator.skillNames!.length).toBeGreaterThan(0)
+})

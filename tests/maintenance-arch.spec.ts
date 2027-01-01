@@ -297,11 +297,18 @@ describe('architecture scan (bounded, read-only, deterministic)', () => {
     const capped = await scanArchitecture({ sourceDir: 'v/src' }, tree(many))
     expect(capped!.files).toBe(ARCH_SCAN_MAX_FILES)
     expect(capped!.truncated).toBe(true)
-    // One oversized file is skipped (and the snapshot says the scan was cut), never read whole.
+  })
+
+  it('skips an oversized file without truncating the scan and records the oversized sample', async () => {
+    // One oversized generated file is skipped (never read whole) but the scan keeps going: it is not a cap that
+    // cuts the scan short, it is a file the scan refuses to read in full. The totals and netLineDelta stay valid.
     const huge = tree({ 'v/src/huge.ts': 'x'.repeat(ARCH_SCAN_MAX_FILE_BYTES + 1), 'v/src/ok.ts': moduleOf(3) })
     const scan = await scanArchitecture({ sourceDir: 'v/src' }, huge)
     expect(scan!.files).toBe(1)
-    expect(scan!.truncated).toBe(true)
+    expect(scan!.lines).toBe(3)
+    expect(scan!.truncated).toBeUndefined()
+    expect(scan!.oversizedFiles).toBe(1)
+    expect(scan!.oversizedFileSamples).toEqual(['v/src/huge.ts'])
     expect(huge.reads.filter(path => path.endsWith('.ts'))).toEqual(['v/src/ok.ts'])
   })
 
@@ -882,6 +889,21 @@ describe('subtraction metrics and the delta against the previous snapshot', () =
     const truncated = await architectureMetrics(store, { sourceDir: 'v/src', files: tree(overBudgetTree()), lagSamples: [], now: at(NOW) })
     expect(truncated['arch.netLineDelta']).toBeUndefined()
     expect(store.get<{ netLineDelta?: number; truncated?: boolean }>(KV.maintenance.architecture)!.truncated).toBe(true)
+  })
+
+  it('keeps the scan complete and computes netLineDelta when oversized generated files are skipped', async () => {
+    store.set(KV.maintenance.architecture, storedSnapshot({ at: plusDays(-7).toISOString(), sourceLines: 10, sourceFiles: 1 }))
+    const files = tree({
+      'v/src/huge.bundle.js': 'x'.repeat(ARCH_SCAN_MAX_FILE_BYTES + 1),
+      'v/src/ok.ts': moduleOf(12),
+    })
+    const metrics = await architectureMetrics(store, { sourceDir: 'v/src', files, lagSamples: [], now: at(NOW) })
+    expect(metrics['arch.netLineDelta']).toBe(2)
+    const snap = store.get<{ truncated?: boolean; oversizedFiles?: number; oversizedFileSamples?: string[]; netLineDelta?: number }>(KV.maintenance.architecture)!
+    expect(snap.truncated).toBeUndefined()
+    expect(snap.oversizedFiles).toBe(1)
+    expect(snap.oversizedFileSamples).toEqual(['v/src/huge.bundle.js'])
+    expect(snap.netLineDelta).toBe(2)
   })
 
   it('writes the subtraction metrics only when they have a non-zero reading', async () => {

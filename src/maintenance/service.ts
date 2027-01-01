@@ -555,7 +555,7 @@ export class Maintenance {
       const arch = base === undefined ? undefined : { ...base, onScanMs: (ms: number) => { stages.archScanMs = ms } }
       const metricsStarted = performance.now()
       try { await recordMetrics(this.host.store, started, { ...this.host.tax ? { tax: this.host.tax } : {}, tickets,
-        ...arch ? { arch } : {}, ...events ? { events: await events() } : {}, perf: this.perfSources() }) }
+        ...arch ? { arch } : {}, ...events ? { events: await events() } : {}, perf: { ...this.perfSources(), stages } }) }
       catch (error) { errors.push(`遥测失败：${message(error)}`) }
       stages.metricsMs = performance.now() - metricsStarted
       await yieldTo()

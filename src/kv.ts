@@ -170,6 +170,9 @@ export interface ArchitectureSnapshot {
   /** Subdirectories of the configured bundle archive that the installed profile does not mount (never deleted). */
   unusedBundles?: number
   unusedBundleSamples?: string[]
+  /** Files skipped because they exceed the per-file scan cap: not read, not counted, and never a reason to truncate the scan. */
+  oversizedFiles?: number
+  oversizedFileSamples?: string[]
   /** Lines this full scan added to (positive) or removed from (negative) the previous snapshot's sourceLines. */
   netLineDelta?: number
 }

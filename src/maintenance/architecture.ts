@@ -478,6 +478,9 @@ export interface ArchScan {
   /** Archived bundles the installed profile does not mount (present only when the archive directory is configured). */
   unusedBundles?: number
   unusedBundleSamples?: string[]
+  /** Files skipped because they exceed the per-file cap: not read and never the reason the scan is truncated. */
+  oversizedFiles?: number
+  oversizedFileSamples?: string[]
 }
 
 /** Whether `path` lies at or under `root`, compared by whole path segments (`a/bc` is not under `a/b`). */
@@ -648,6 +651,8 @@ interface ComponentScan {
   deadSamples: { file: string; symbol: string }[]
   orphanFiles: number
   orphanSamples: string[]
+  oversizedFiles: number
+  oversizedFileSamples: string[]
 }
 
 /**
@@ -666,7 +671,7 @@ async function scanComponent(component: DiscoveredComponent, files: ArchFileAcce
   if (listed.length > 0 && (fileCap <= 0 || byteCap <= 0)) { budget.starved = true; return undefined }
   const bounded = listed.slice(0, fileCap)
   let truncated = listed.length > bounded.length
-  let scanned = 0, lines = 0, bytes = 0, maxModuleLines = 0, largeModules = 0, unreadable = 0
+  let scanned = 0, lines = 0, bytes = 0, maxModuleLines = 0, largeModules = 0, unreadable = 0, oversizedFiles = 0
   let largestModule: string | undefined
   // name -> normalized body -> the files it appears in: a group spanning two files is a duplicated implementation.
   const groups = new Map<string, Map<string, Set<string>>>()
@@ -674,6 +679,7 @@ async function scanComponent(component: DiscoveredComponent, files: ArchFileAcce
   const exported: { file: string; name: string }[] = []
   const specifiers: { file: string; specifier: string }[] = []
   const configTokens: { file: string; token: string }[] = []
+  const oversizedFileSamples: string[] = []
   const atBase = (path: string): boolean => samePath(dirname(path), component.base)
   await eachYielding(bounded, 20, async path => {
     if (seen.has(path)) return
@@ -682,7 +688,14 @@ async function scanComponent(component: DiscoveredComponent, files: ArchFileAcce
     let size: number
     try { size = await files.size(path) } catch { unreadable += 1; truncated = true; return }
     if (!size) return
-    if (size > ARCH_SCAN_MAX_FILE_BYTES) { truncated = true; return }
+    // An oversized generated/bundled file is skipped but never truncates the whole scan: it is not read, not counted
+    // into lines/exports/duplicates, and the rest of the component (and other components) keeps scanning. Real budget
+    // exhaustion below still truncates.
+    if (size > ARCH_SCAN_MAX_FILE_BYTES) {
+      oversizedFiles += 1
+      if (oversizedFileSamples.length < ARCH_SAMPLE_LIMIT) oversizedFileSamples.push(path)
+      return
+    }
     if (bytes + size > byteCap) { truncated = true; return }
     let text: string | undefined
     try { text = await files.read(path) } catch { unreadable += 1; truncated = true; return }
@@ -708,7 +721,10 @@ async function scanComponent(component: DiscoveredComponent, files: ArchFileAcce
   })
   budget.files = Math.max(0, budget.files - scanned)
   budget.bytes = Math.max(0, budget.bytes - bytes)
-  if (!scanned) return undefined
+  if (!scanned && !oversizedFiles) return undefined
+  // Nothing readable was measured (every candidate was oversized or unreadable-before-read): totals would be a
+  // meaningless zero, so treat the component as truncated for delta/health purposes while keeping oversized samples.
+  if (!scanned && oversizedFiles > 0) truncated = true
   let duplicateGroups = 0
   let duplicateSample: ComponentScan['duplicateSample']
   for (const name of [...groups.keys()].sort()) {
@@ -770,7 +786,7 @@ async function scanComponent(component: DiscoveredComponent, files: ArchFileAcce
   return { name: component.name, repoClass: component.repoClass, files: scanned, lines, maxModuleLines,
     ...largestModule === undefined ? {} : { largestModule }, largeModules, duplicateGroups,
     ...duplicateSample === undefined ? {} : { duplicateSample }, unreadable, truncated, deadExports, deadSamples,
-    orphanFiles, orphanSamples }
+    orphanFiles, orphanSamples, oversizedFiles, oversizedFileSamples }
 }
 
 /**
@@ -818,10 +834,13 @@ export async function scanArchitecture(dirs: ArchScanDirs, files: ArchFileAccess
     lines: scan.lines, maxModuleLines: scan.maxModuleLines, deadExports: scan.deadExports, orphanFiles: scan.orphanFiles }))
   const deadExportSamples: ArchScan['deadExportSamples'] = []
   const orphanFileSamples: string[] = []
+  const oversizedFileSamples: string[] = []
   for (const scan of ranked) {
     for (const item of scan.deadSamples) if (deadExportSamples.length < ARCH_SAMPLE_LIMIT) deadExportSamples.push(item)
     for (const item of scan.orphanSamples) if (orphanFileSamples.length < ARCH_SAMPLE_LIMIT) orphanFileSamples.push(item)
+    for (const item of scan.oversizedFileSamples) if (oversizedFileSamples.length < ARCH_SAMPLE_LIMIT) oversizedFileSamples.push(item)
   }
+  const oversizedFiles = scans.reduce((sum, scan) => sum + scan.oversizedFiles, 0)
   let unusedBundles: number | undefined
   let unusedBundleSamples: string[] | undefined
   if (dirs.bundleArchiveDir !== undefined && dirs.bundleArchiveDir !== '' && discovery.profile) {
@@ -843,6 +862,7 @@ export async function scanArchitecture(dirs: ArchScanDirs, files: ArchFileAccess
     orphanFiles: scans.reduce((sum, scan) => sum + scan.orphanFiles, 0), orphanFileSamples,
     ...unusedBundles === undefined ? {} : { unusedBundles },
     ...unusedBundleSamples === undefined ? {} : { unusedBundleSamples },
+    ...oversizedFiles ? { oversizedFiles, ...oversizedFileSamples.length ? { oversizedFileSamples } : {} } : {},
   }
 }
 
@@ -991,6 +1011,8 @@ async function scanAndStore(store: Pick<Store, 'get' | 'set'>, sources: ArchSour
     orphanFiles: scan.orphanFiles, ...scan.orphanFileSamples.length ? { orphanFileSamples: scan.orphanFileSamples } : {},
     ...scan.unusedBundles === undefined ? {} : { unusedBundles: scan.unusedBundles },
     ...scan.unusedBundleSamples === undefined ? {} : { unusedBundleSamples: scan.unusedBundleSamples },
+    ...scan.oversizedFiles ? { oversizedFiles: scan.oversizedFiles } : {},
+    ...scan.oversizedFileSamples?.length ? { oversizedFileSamples: scan.oversizedFileSamples } : {},
     ...netLineDelta === undefined ? {} : { netLineDelta } }
   store.set(KV.maintenance.architecture, snapshot)
   return snapshot

@@ -70,8 +70,10 @@ export class Rsi extends RsiCycle {
 
   /**
    * The pass-cycle hook: runs `evaluate` when the daily tick (the KV time is from another day) or the completed-ticket
-   * batch (default `RSI_BATCH_SIZE`, configurable) says so, and nothing otherwise. It rides the maintenance pass, so
-   * there is no second scheduler.
+   * batch (default `RSI_BATCH_SIZE`, configurable) says so. Between those cadence points it still settles proposals
+   * whose observation window has elapsed: a lightweight `verify()` (plus `reconcile()` only when it changed a row)
+   * with no rule generation and no cadence write, returning undefined like any other off-cadence pass. It rides the
+   * maintenance pass, so there is no second scheduler.
    */
   async due(): Promise<MaintenanceProposalView[] | undefined> {
     const now = this.now()
@@ -81,7 +83,12 @@ export class Rsi extends RsiCycle {
     const completed = this.completed(tickets)
     const daily = !state || metricDay(state.at) !== metricDay(now)
     const batched = !state || completed - state.completed >= (this.host.batchSize ?? RSI_BATCH_SIZE)
-    return daily || batched ? await this.evaluate(tickets) : undefined
+    if (daily || batched) return await this.evaluate(tickets)
+    // An elapsed observation window must not wait for the next daily tick: settle it now, without generating rules,
+    // without recording a cadence tick and without changing the pass hook's return contract.
+    const verified = await this.verify()
+    if (verified.length) this.reconcile()
+    return undefined
   }
 
   /** Records this evaluation's time and completed-ticket count, the cadence's only state. */

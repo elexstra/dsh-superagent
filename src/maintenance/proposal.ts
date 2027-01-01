@@ -7,10 +7,17 @@ import { z } from 'zod'
 import type { Trigger } from '../core/index.ts'
 import type { MaintenanceExpectedSavings, MaintenanceSavingKind, MaintenanceSavings } from '../app/views/maintenance.ts'
 
-/** The three action kinds of 卷宗 §3.1 item 2. */
-export type ActionKind = 'hot_load_plugin' | 'hot_swap_plugin' | 'atomic_code_merge'
+/** The four action kinds (Phase 2 adds prune_or_simplify; old three remain valid). */
+export type ActionKind = 'hot_load_plugin' | 'hot_swap_plugin' | 'atomic_code_merge' | 'prune_or_simplify'
 /** The risk grades of 卷宗 §3.1 item 6: low and medium dispatch directly, high waits for the front hall. */
 export type ProposalRisk = 'low' | 'medium' | 'high'
+/** The four RSI axes an intake proposal may target (Phase 2). */
+export type TargetAxis = 'anti_bloat' | 'perf_cost' | 'flow_waste' | 'external_conversion'
+
+/** Phase 2 cleanup contract (new-format proposals). */
+export interface ProposalCleanup { replaces: string; removeTargets: string[]; rationale?: string }
+/** Phase 2 expected-savings contract (new-format proposals). */
+export interface ProposalExpectedSavings { metric: string; targetDelta: string | number; verifyCmd: string }
 
 /** The 6 hard fields of 卷宗 §3.1 as the route accepts them; unknown keys (evidence links and so on) are kept. */
 export interface AtomicProposal {
@@ -22,18 +29,25 @@ export interface AtomicProposal {
   planAndRollback: { steps: string[]; verify: string; backup: string; rollback: string }
   risk: ProposalRisk
   /** Optional (卷宗模块 5): the component the change lands in, what it can prune, and how it may be changed. */
+  targetAxis?: TargetAxis
   targetComponent?: string
-  cleanup?: string
+  /** Old proposals may carry a string; Phase 2 new-format proposals carry the object contract. */
+  cleanup?: string | ProposalCleanup
   repoClass?: string
-  expectedSavings?: MaintenanceExpectedSavings
+  /**
+   * Old proposals may carry the observation-window shape (kind/current/target/amount); Phase 2 new-format proposals
+   * carry {metric, targetDelta, verifyCmd}. Both are tolerated by intakeSavingsOf/savingsTargetOf.
+   */
+  expectedSavings?: MaintenanceExpectedSavings | ProposalExpectedSavings
   [key: string]: unknown
 }
 
 /** The saving kinds an intake proposal may declare, the one enum the ledger and the observation window share. */
 const SAVING_KINDS: readonly MaintenanceSavingKind[] = ['lines', 'ms', 'chars', 'count', 'mb']
 /**
- * Reads an intake proposal's declared saving tolerantly: only finite numbers, a known kind and non-empty strings
- * survive; anything malformed is ignored instead of failing the submission.
+ * Reads an intake proposal's declared saving tolerantly: accepts both the old observation-window shape
+ * ({metric, kind, current, target, amount}) and the Phase 2 intake shape ({metric, targetDelta, verifyCmd}).
+ * Only known, well-typed fields survive; anything malformed is ignored instead of failing the submission.
  */
 export function intakeSavingsOf(value: unknown): MaintenanceExpectedSavings | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
@@ -45,6 +59,12 @@ export function intakeSavingsOf(value: unknown): MaintenanceExpectedSavings | un
     const number = record[field]
     if (typeof number === 'number' && Number.isFinite(number)) savings[field] = number
   }
+  // Phase 2 intake shape: {metric, targetDelta, verifyCmd}. Keep metric (already read) and carry the new fields
+  // so downstream storage/inspection can see them; do not guess kind/current/target/amount from targetDelta.
+  const td = record.targetDelta
+  if (typeof td === 'string' && td.trim() !== '') savings.targetDelta = td.trim()
+  else if (typeof td === 'number' && Number.isFinite(td)) savings.targetDelta = td
+  if (typeof record.verifyCmd === 'string' && record.verifyCmd.trim() !== '') savings.verifyCmd = record.verifyCmd.trim()
   return Object.keys(savings).length ? savings : undefined
 }
 /** The reduction target a declared saving stands for, when it names a kind and at least one hard number. */
@@ -80,16 +100,89 @@ export const INTAKE_SPOOL_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000
 /**
  * Shared mechanical validation schema for external atomic proposals (used by both the HTTP route and the loopback
  * file-spool intake seam). License gating, fingerprint derivation, and rejection cooldown remain in the submitting CLI.
+ *
+ * Phase 2 contract (aligned with workspace scripts/lib/proposal-shapes.js): actionKind adds prune_or_simplify;
+ * targetAxis/targetComponent optional; cleanup/expectedSavings required for new-format proposals. Backward compat:
+ * pure old proposals (no new fields, old actionKind) remain valid without cleanup/expectedSavings.
  */
 const UpstreamSchema = z.object({ repo: z.string().min(1), path: z.string().min(1).optional(), commit: z.string().min(1).optional(),
   license: z.string().min(1), codeCopyAllowed: z.boolean().optional() })
   .refine(upstream => upstream.path !== undefined || upstream.commit !== undefined,
     { message: 'upstream.path or upstream.commit is required', path: ['path'] })
+
+const ProposalCleanupSchema = z.object({
+  replaces: z.string().trim().min(1),
+  removeTargets: z.array(z.string().trim().min(1)),
+  rationale: z.string().trim().min(1).optional(),
+}).strict()
+
+const ProposalExpectedSavingsSchema = z.object({
+  metric: z.string().trim().min(1),
+  targetDelta: z.union([z.string().trim().min(1), z.number().finite()]),
+  verifyCmd: z.string().trim().min(1),
+}).strict()
+
+const LegacyExpectedSavingsSchema = z.custom<MaintenanceExpectedSavings>((v) => v !== null && typeof v === 'object' && !Array.isArray(v))
+
 const AtomicProposalSchema = z.looseObject({ atomId: z.string().min(1), fingerprint: z.string().min(1),
-  actionKind: z.enum(['hot_load_plugin', 'hot_swap_plugin', 'atomic_code_merge']), upstream: UpstreamSchema,
+  actionKind: z.enum(['hot_load_plugin', 'hot_swap_plugin', 'atomic_code_merge', 'prune_or_simplify']), upstream: UpstreamSchema,
   localTarget: z.object({ pain: z.string().min(1), target: z.string().min(1), files: z.array(z.string().min(1)).optional() }),
   planAndRollback: z.object({ steps: z.array(z.string().min(1)).min(1), verify: z.string().min(1), backup: z.string().min(1),
-    rollback: z.string().min(1) }), risk: z.enum(['low', 'medium', 'high']) })
+    rollback: z.string().min(1) }), risk: z.enum(['low', 'medium', 'high']),
+  targetAxis: z.enum(['anti_bloat', 'perf_cost', 'flow_waste', 'external_conversion']).optional(),
+  targetComponent: z.string().trim().min(1).optional(),
+  cleanup: z.union([z.string(), ProposalCleanupSchema]).optional(),
+  expectedSavings: z.union([ProposalExpectedSavingsSchema, LegacyExpectedSavingsSchema]).optional(),
+}).superRefine((proposal, ctx) => {
+  const hasNewField = 'cleanup' in proposal || 'expectedSavings' in proposal || 'targetAxis' in proposal || 'targetComponent' in proposal
+  const isNewFormat = proposal.actionKind === 'prune_or_simplify' || hasNewField
+  if (!isNewFormat) return // pure old proposal: backward compatible
+
+  // new-format: expectedSavings required and must match Phase 2 shape
+  const es = ProposalExpectedSavingsSchema.safeParse(proposal.expectedSavings)
+  if (!es.success) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['expectedSavings'],
+      message: 'expectedSavings is required for new-format proposals: {metric, targetDelta, verifyCmd}' })
+  }
+
+  // new-format: cleanup required and must match Phase 2 shape + actionKind rules
+  const cu = ProposalCleanupSchema.safeParse(proposal.cleanup)
+  if (!cu.success) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cleanup'],
+      message: 'cleanup is required for new-format proposals: {replaces, removeTargets, rationale?}' })
+    return
+  }
+  const cleanup = cu.data
+  const isPruneOrSwap = proposal.actionKind === 'prune_or_simplify' || proposal.actionKind === 'hot_swap_plugin'
+  if (isPruneOrSwap) {
+    if (cleanup.replaces === 'none') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cleanup', 'replaces'],
+        message: 'hot_swap_plugin / prune_or_simplify must not use replaces:"none"' })
+    }
+    if (cleanup.removeTargets.length < 1) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cleanup', 'removeTargets'],
+        message: 'hot_swap_plugin / prune_or_simplify requires non-empty removeTargets' })
+    }
+    return
+  }
+  // atomic_code_merge / hot_load_plugin (new format): allow pure-add or real replacement
+  if (cleanup.replaces === 'none') {
+    if (!cleanup.rationale || cleanup.rationale.trim() === '') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cleanup', 'rationale'],
+        message: 'pure-add (replaces:"none") requires a non-empty rationale' })
+    }
+    if (cleanup.removeTargets.length !== 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cleanup', 'removeTargets'],
+        message: 'pure-add (replaces:"none") requires removeTargets to be []' })
+    }
+    return
+  }
+  if (cleanup.removeTargets.length < 1) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cleanup', 'removeTargets'],
+      message: 'cleanup with a real replacement requires non-empty removeTargets' })
+  }
+})
+
 export const ProposalSubmissionSchema = z.object({ proposal: AtomicProposalSchema,
   origin: z.object({ file: z.string().min(1).optional(), script: z.string().min(1).optional() }).strict().optional() }).strict()
 
@@ -152,13 +245,30 @@ const upstreamLine = (upstream: AtomicProposal['upstream']): string => [
 
 /** The task text the Eval and the worker read: every field the proposal needs to be landed. `risk` is the routing grade, which may be stricter than the proposal's own report. */
 export function proposalText(proposal: AtomicProposal, origin?: ProposalOrigin, risk: ProposalRisk = proposal.risk): string {
+  const cleanup = proposal.cleanup
+  const cleanupLines = cleanup === undefined ? []
+    : typeof cleanup === 'string' ? [`清理：${cleanup}`]
+    : [
+      `清理替换：${cleanup.replaces}`,
+      `清理目标：${cleanup.removeTargets.length ? cleanup.removeTargets.join('、') : '（无）'}`,
+      ...cleanup.rationale ? [`清理理由：${cleanup.rationale}`] : [],
+    ]
+  const expectedSavings = proposal.expectedSavings as (MaintenanceExpectedSavings | ProposalExpectedSavings | undefined)
+  const es = expectedSavings && typeof expectedSavings === 'object' ? expectedSavings as Record<string, unknown> : undefined
+  const savingsLine = es
+    ? `预期收益：metric=${String(es.metric ?? '')}${es.targetDelta !== undefined ? `，targetDelta=${String(es.targetDelta)}` : ''}${es.verifyCmd ? `，verifyCmd=${String(es.verifyCmd)}` : ''}${es.kind ? `，kind=${String(es.kind)}` : ''}${es.amount !== undefined ? `，amount=${String(es.amount)}` : ''}`
+    : undefined
   return [
     `【外部原子提案】${proposal.atomId}（指纹 ${proposal.fingerprint}，风险 ${risk}${risk === proposal.risk ? ''
       : `；提案自评 ${proposal.risk}，按落点升档`}）`,
     `动作类型：${proposal.actionKind}`,
+    ...proposal.targetAxis ? [`目标主轴：${proposal.targetAxis}`] : [],
+    ...proposal.targetComponent ? [`目标组件：${proposal.targetComponent}`] : [],
     `上游：${upstreamLine(proposal.upstream)}`,
     `本机痛点：${proposal.localTarget.pain}`,
     `落点：${proposal.localTarget.target}${proposal.localTarget.files?.length ? `（文件：${proposal.localTarget.files.join('、')}）` : ''}`,
+    ...cleanupLines,
+    ...savingsLine ? [savingsLine] : [],
     '最小可行改动：',
     ...proposal.planAndRollback.steps.map((step, index) => `${index + 1}. ${step}`),
     `验活判据：${proposal.planAndRollback.verify}`,
@@ -185,6 +295,8 @@ export function proposalTrigger(proposal: AtomicProposal, origin: ProposalOrigin
       ...proposal.upstream.path ? { upstream_path: proposal.upstream.path } : {},
       ...proposal.upstream.commit ? { upstream_commit: proposal.upstream.commit } : {},
       local_target: proposal.localTarget.target,
+      ...proposal.targetAxis ? { target_axis: proposal.targetAxis } : {},
+      ...proposal.targetComponent ? { target_component: proposal.targetComponent } : {},
       ...origin?.file ? { proposal_file: origin.file } : {}, ...origin?.script ? { submitted_by: origin.script } : {} },
   }
 }

@@ -324,6 +324,14 @@ export function dragonDecideTool(host: MainToolsHost, agent: Agent): Tool {
       // Settle an attention's exact question before hold/open_ticket/authorize alike, so no verdict leaves the old
       // question mounted. The non-human assistant reply is bound when this turn ends.
       const attention = contract.kind === 'attention' ? settleAttentionContract(host, contract, agent) : undefined
+      // A rollback proposal opens one `rsi-rollback:<parentId>` contract; its verdict settles the proposal itself.
+      const rollbackProposalId = contract.dedupeKey.startsWith('rsi-rollback:')
+        ? `rollback:${contract.dedupeKey.slice('rsi-rollback:'.length)}` : undefined
+      const bindRollback = (ticketId: string): Record<string, unknown> => {
+        if (!rollbackProposalId) return {}
+        const bound = host.maintenance.bindTicket(rollbackProposalId, ticketId)
+        return bound ? { rollback_proposal_id: rollbackProposalId, rollback_status: bound.status } : {}
+      }
       let resultTicketId: string | undefined
       let result: Record<string, unknown> = {}
       let executed = false
@@ -334,7 +342,7 @@ export function dragonDecideTool(host: MainToolsHost, agent: Agent): Tool {
           workspace: args.workspace, name: args.worktree_name })
         resultTicketId = ticket.id
         executed = true
-        result = { ticket_id: ticket.id, title: ticket.title, mandate: ticket.mandate.scope }
+        result = { ticket_id: ticket.id, title: ticket.title, mandate: ticket.mandate.scope, ...bindRollback(ticket.id) }
       } else if (contract.kind === 'attention') {
         const ticket = contractTicket(host, contract, contract.sourceTicketId)
         const woken = wakeContractTicket(host, ticket, args.instruction)
@@ -362,12 +370,16 @@ export function dragonDecideTool(host: MainToolsHost, agent: Agent): Tool {
               ...(blocked ? { blocked: 'contract_bus_duplicate', message: '来源会话是前厅主会话且该 followup_tail 契约已由契约总线直达前厅信箱，未重复投递纯文本。' } : {}) }
           } else if (args.verdict === 'reject') {
             result = { settled: 'reject' }
+            if (rollbackProposalId) {
+              const dismissed = host.maintenance.dismiss(rollbackProposalId, 'contract_rejected')
+              if (dismissed) result = { ...result, rollback_proposal_id: rollbackProposalId, rollback_status: dismissed.status }
+            }
           } else {
             const ticket = openContractTicket(host, contract, { instruction: args.instruction, specPath: args.spec_path, title: contract.summary,
               workspace: args.workspace, name: args.worktree_name })
             resultTicketId = ticket.id
             executed = true
-            result = { ticket_id: ticket.id, title: ticket.title, mandate: ticket.mandate.scope }
+            result = { ticket_id: ticket.id, title: ticket.title, mandate: ticket.mandate.scope, ...bindRollback(ticket.id) }
           }
         } else {
           // The anchor says where the verdict came from; the contract id is honest, a person's message id would be invented.

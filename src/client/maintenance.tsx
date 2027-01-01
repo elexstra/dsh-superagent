@@ -28,7 +28,12 @@ const SEVERITY_TONE: Record<MaintenanceSeverity, TagTone> = { ok: 'success', war
  */
 const SEVERITY_DISPLAY_ORDER: Record<MaintenanceSeverity, number> = { mismatch: 0, warn: 1, ok: 2 }
 const STATUS_TONE: Record<MaintenanceProposalStatus, TagTone> = { draft: 'outline', sent: 'info', accepted: 'info',
-  verified_gain: 'success', verified_regress: 'danger', dismissed: 'neutral' }
+  verified_gain: 'success', verified_regress: 'danger', verified_flat: 'neutral', verified_inconclusive: 'neutral', dismissed: 'neutral' }
+/** Terminal proposal states: the case is closed and neither the dispatch nor the dismiss action is offered. */
+const SETTLED_PROPOSAL: ReadonlySet<MaintenanceProposalStatus> = new Set(['verified_gain', 'verified_regress',
+  'verified_flat', 'verified_inconclusive', 'dismissed'])
+/** Assessment states still in flight: everything else (quiet windows, verdicts, closures) is settled history. */
+const ACTIVE_ASSESSMENT: ReadonlySet<MaintenanceRsiBatch['status']> = new Set(['pending_main_review', 'approved', 'dispatched'])
 /** 契约信箱的投影类型直接从视图契约推出，面板不另立一套定义。 */
 type ContractInboxView = NonNullable<MaintenanceView['contracts']>
 type ContractGroupView = ContractInboxView['groups'][number]
@@ -232,6 +237,8 @@ function SheetLine({ sheet }: { sheet: MaintenanceSheet }) {
 function AssessmentLine({ assessment }: { assessment: MaintenanceRsiBatch }) {
   const { t, navigate } = usePanel()
   const mark = assessmentMark(t, assessment)
+  // Its ticket already completed, but the observation window is still running: the row says so instead of reading as done.
+  const observing = assessment.status === 'dispatched' && assessment.ticketOutcome === 'completed'
   return <li className="dt-row dt-link dt-ticket" data-state={mark.dot}>
     <div className="dt-ticket-stage"><StageMark state={mark.dot} icon={mark.icon} label={mark.label} /></div>
     <div className="dt-ticket-body">
@@ -244,9 +251,20 @@ function AssessmentLine({ assessment }: { assessment: MaintenanceRsiBatch }) {
         <span>{assessment.expectedDelta}</span>
         <When at={assessment.at} />
       </div>
+      {observing && <ObservingNote since={assessment.appliedAt} until={assessment.windowEnd} />}
       <div className="dt-ticket-actions" />
     </div>
   </li>
+}
+
+/** The observing state of an item whose ticket completed while its observation window is still open. */
+function ObservingNote({ since, until }: { since?: string; until?: string }) {
+  const { t } = usePanel()
+  return <div className="dt-row-meta">
+    <Tag tone="info">{t('maintenanceObserving')}</Tag>
+    {until && <Tag tone="quiet" title={until}>{t('maintenanceObservingUntil', { until: when(until, t('lang')) })}</Tag>}
+    {since && <Tag tone="quiet" title={since}>{t('maintenanceObservingSince', { since: when(since, t('lang')) })}</Tag>}
+  </div>
 }
 
 /** The sheet flow: Ticket-skeleton rows, five at a time. */
@@ -260,14 +278,28 @@ function SheetFlow({ sheets }: { sheets: MaintenanceSheet[] }) {
   </Section>
 }
 
-/** The assessment board: Ticket-skeleton rows, five at a time. */
+/** The assessment board: active and observing rows first (five at a time), settled history folded behind a button. */
 function Assessments({ assessments }: { assessments: MaintenanceRsiBatch[] }) {
   const { t } = usePanel()
   const [shown, setShown] = useState(ASSESSMENT_PAGE)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const active = assessments.filter(assessment => ACTIVE_ASSESSMENT.has(assessment.status))
+  const history = assessments.filter(assessment => !ACTIVE_ASSESSMENT.has(assessment.status))
   return <Section title={t('maintenanceRsiBatches')} count={assessments.length} hint={t('maintenanceRsiBatchesHint')}>
-    {assessments.length ? <ul className="dt-list">{assessments.slice(0, shown).map(assessment =>
-      <AssessmentLine key={assessment.batchId} assessment={assessment} />)}</ul> : <Hint>{t('maintenanceRsiBatchesEmpty')}</Hint>}
-    {assessments.length > shown && <LoadMore onMore={() => setShown(shown + ASSESSMENT_PAGE)} />}
+    {!assessments.length && <Hint>{t('maintenanceRsiBatchesEmpty')}</Hint>}
+    {active.length > 0 && <>
+      <Hint>{t('maintenanceActiveGroup')}</Hint>
+      <ul className="dt-list">{active.slice(0, shown).map(assessment =>
+        <AssessmentLine key={assessment.batchId} assessment={assessment} />)}</ul>
+      {active.length > shown && <LoadMore onMore={() => setShown(shown + ASSESSMENT_PAGE)} />}
+    </>}
+    {history.length > 0 && <>
+      <Button variant="ghost" size="sm" aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}>
+        {historyOpen ? t('maintenanceHistoryHide') : t('maintenanceHistoryShow', { count: history.length })}
+      </Button>
+      {historyOpen && <ul className="dt-list">{history.map(assessment =>
+        <AssessmentLine key={assessment.batchId} assessment={assessment} />)}</ul>}
+    </>}
   </Section>
 }
 
@@ -519,8 +551,10 @@ function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; rel
   const { t, call } = usePanel()
   const dispatch = useAction(() => call('POST maintenance/proposals/:id/dispatch', { id: proposal.proposalId }), { reload })
   const dismiss = useAction(() => call('POST maintenance/proposals/:id/dismiss', { id: proposal.proposalId }), { reload })
-  // A verified outcome is the last word on a proposal; only a proposal still being decided takes actions.
-  const settled = proposal.status === 'verified_gain' || proposal.status === 'verified_regress' || proposal.status === 'dismissed'
+  // A terminal verdict is the last word on a proposal; only a proposal still being decided takes actions.
+  const settled = SETTLED_PROPOSAL.has(proposal.status)
+  // Its ticket already completed, but the observation window is still running: the card says so instead of reading as done.
+  const observing = (proposal.status === 'sent' || proposal.status === 'accepted') && proposal.ticketOutcome === 'completed'
   return <li className="dt-card">
     <div className="dt-card-head">
       <div className="dt-row-main">
@@ -533,6 +567,7 @@ function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; rel
         </div>
       </div>
     </div>
+    {observing && <ObservingNote since={proposal.appliedAt} until={proposal.windowEnd} />}
     <KeyValues rows={[[t('maintenanceHypothesis'), proposal.hypothesis], [t('maintenanceEvidence'), proposal.evidence],
       [t('maintenanceExpectedDelta'), proposal.expectedDelta]]} />
     {!settled && <div className="dt-actions">
@@ -544,11 +579,26 @@ function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; rel
   </li>
 }
 
+/** The proposal list: active and observing cards first, settled ones folded behind a button. */
 function Proposals({ proposals, reload }: { proposals: MaintenanceProposal[]; reload: () => Promise<void> }) {
   const { t } = usePanel()
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const active = proposals.filter(proposal => !SETTLED_PROPOSAL.has(proposal.status))
+  const history = proposals.filter(proposal => SETTLED_PROPOSAL.has(proposal.status))
   return <Section title={t('maintenanceProposals')} count={proposals.length}>
-    {proposals.length ? <ul className="dt-list dt-cards">{proposals.map(proposal => <ProposalCard key={proposal.proposalId}
-      proposal={proposal} reload={reload} />)}</ul> : <Hint>{t('maintenanceProposalsEmpty')}</Hint>}
+    {!proposals.length && <Hint>{t('maintenanceProposalsEmpty')}</Hint>}
+    {active.length > 0 && <>
+      <Hint>{t('maintenanceActiveGroup')}</Hint>
+      <ul className="dt-list dt-cards">{active.map(proposal => <ProposalCard key={proposal.proposalId}
+        proposal={proposal} reload={reload} />)}</ul>
+    </>}
+    {history.length > 0 && <>
+      <Button variant="ghost" size="sm" aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}>
+        {historyOpen ? t('maintenanceHistoryHide') : t('maintenanceHistoryShow', { count: history.length })}
+      </Button>
+      {historyOpen && <ul className="dt-list dt-cards">{history.map(proposal => <ProposalCard key={proposal.proposalId}
+        proposal={proposal} reload={reload} />)}</ul>}
+    </>}
   </Section>
 }
 

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { decisionMark, reportDot, sourceMark, threadMark, ticketMark } from '../src/client/marks.ts'
+import { assessmentMark, decisionMark, reportDot, sourceMark, threadMark, ticketMark } from '../src/client/marks.ts'
 import { translator } from './fixtures/panel.tsx'
 
 const t = translator(zh)
@@ -26,6 +26,16 @@ it('marks the chain states of an ended Ticket: a completion still owing follow-u
   const marks = (['followup', 'verifying', 'maintenance'] as const).map(stage => ticketMark(t, { stage, ended }))
   expect(marks.map(({ label, tone, dot, icon }) => [label, tone, dot, icon])).toEqual([['已完成', 'success', 'done', 'decision'],
     ['待核查', 'neutral', 'verifying', 'review'], ['维修', 'danger', 'maintenance', 'settings']])
+})
+
+it('marks the two neutral verdicts of an assessment without borrowing success or danger', () => {
+  expect(assessmentMark(t, { status: 'verified_flat' })).toEqual({ label: zh['maintenanceBatchStatus.verified_flat'],
+    tone: 'neutral', dot: 'done', icon: 'review' })
+  expect(assessmentMark(t, { status: 'verified_inconclusive' })).toEqual({
+    label: zh['maintenanceBatchStatus.verified_inconclusive'], tone: 'neutral', dot: 'idle', icon: 'clock' })
+  // The two poles keep their own tones.
+  expect(assessmentMark(t, { status: 'verified_gain' }).tone).toBe('success')
+  expect(assessmentMark(t, { status: 'verified_regress' }).tone).toBe('danger')
 })
 
 it('marks each Thread stage, Source state and Decision outcome', () => {

@@ -6,6 +6,23 @@ import { REASONS, USER_ERRORS } from '../src/core/index.ts'
 
 const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
 
+it('words both neutral verdicts, the observing state and the folded history in both languages', () => {
+  const keys = ['maintenanceProposalStatus.verified_flat', 'maintenanceProposalStatus.verified_inconclusive',
+    'maintenanceBatchStatus.verified_flat', 'maintenanceBatchStatus.verified_inconclusive', 'maintenanceObserving',
+    'maintenanceObservingUntil', 'maintenanceObservingSince', 'maintenanceActiveGroup', 'maintenanceHistoryShow',
+    'maintenanceHistoryHide'] as const
+  for (const key of keys) {
+    expect(zh[key]).toBeTruthy()
+    expect(en[key]).toBeTruthy()
+  }
+  expect(zh['maintenanceProposalStatus.verified_flat']).toBe('后验持平')
+  expect(zh['maintenanceProposalStatus.verified_inconclusive']).toBe('后验不可比')
+  expect(en['maintenanceProposalStatus.verified_flat']).toBe('Verified flat')
+  expect(en['maintenanceProposalStatus.verified_inconclusive']).toBe('Inconclusive')
+  expect(zh['maintenanceBatchStatus.verified_flat']).toBe('验效持平')
+  expect(zh['maintenanceBatchStatus.verified_inconclusive']).toBe('验效不可比')
+})
+
 it('names the same placeholders in both languages', () => {
   const keys = Object.keys(zh) as DshSuperagentKey[]
   expect(keys.filter(key => placeholders(zh[key]).join() !== placeholders(en[key]).join())).toEqual([])

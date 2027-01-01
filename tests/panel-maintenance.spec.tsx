@@ -184,14 +184,18 @@ it('dispatches or dismisses a proposal and shows its new status after the reload
   at({ page: 'maintenance', query: { tab: 'rsi' } })
   await mount()
   const card = (index: number) => all('.dt-card')[index]!
-  const action = (index: number, label: string) => [...card(index).querySelectorAll('button')]
+  const action = (element: HTMLElement, label: string) => [...element.querySelectorAll('button')]
     .find(button => button.textContent?.trim() === label)!
-  await click(action(0, zh.maintenanceDispatch))
+  await click(action(card(0), zh.maintenanceDispatch))
   expect(server.requests).toContainEqual(expect.objectContaining({ path: 'maintenance/proposals/p1/dispatch', method: 'POST' }))
   expect(card(0).querySelector('.dt-tag')?.textContent).toBe(zh['maintenanceProposalStatus.sent'])
-  await click(action(1, zh.maintenanceDismiss))
+  await click(action(card(1), zh.maintenanceDismiss))
   expect(server.requests).toContainEqual(expect.objectContaining({ path: 'maintenance/proposals/p2/dismiss', method: 'POST' }))
-  expect(card(1).querySelector('.dt-tag')?.textContent).toBe(zh['maintenanceProposalStatus.dismissed'])
+  // 已忽略是终态：卡片移进折叠的已完结区，展开后才带新状态出现。
+  expect(all('.dt-card')).toHaveLength(1)
+  await click(zh.maintenanceHistoryShow.replace('{count}', '1'))
+  const settled = all('.dt-card').find(item => item.textContent?.includes('prompts/orchestrator.md'))!
+  expect(settled.querySelector('.dt-tag')?.textContent).toBe(zh['maintenanceProposalStatus.dismissed'])
 })
 
 it('opens a maintenance Ticket on the maintenance detail route, which renders the Ticket page', async () => {
@@ -364,6 +368,8 @@ it('opens a no-action assessment detail as a quiet window without paths or revie
     expectedDelta: '无达标项：本窗口全绿，不发空单', ticketId: undefined, proposalId: undefined, postMetrics: undefined })] })
   at({ page: 'maintenance', query: { tab: 'rsi' } })
   await mount()
+  // 空窗是已完结的历史窗口：展开折叠区后打开它的详情。
+  await click(zh.maintenanceHistoryShow.replace('{count}', '1'))
   await click(document.querySelector('.dt-list .dt-ticket .dt-open') as HTMLElement)
   expect(text()).toContain(zh['maintenanceBatchStatus.no_action'])
   expect(text()).not.toContain(zh.maintenanceApprove)
@@ -492,6 +498,7 @@ it('shows an obsolete assessment with when and why it was dropped, and no review
     droppedPaths: [{ fingerprint: 'probe:session:stale-ticket:gone', ticketId: 't1', reason: '工单已结束，不再指认当前证据' }] })] })
   at({ page: 'maintenance', query: { tab: 'rsi' } })
   await mount()
+  await click(zh.maintenanceHistoryShow.replace('{count}', '1'))
   expect(all('.dt-list .dt-ticket .dt-tag').map(tag => tag.textContent)).toContain(zh['maintenanceBatchStatus.obsolete'])
   await click(document.querySelector('.dt-list .dt-ticket .dt-open') as HTMLElement)
   expect(text()).toContain(zh['maintenanceBatchStatus.obsolete'])
@@ -508,6 +515,7 @@ it('still shows a historical rejected assessment that has no obsoletedAt', async
     review: { verdict: 'rejected', at: '2026-12-19T20:00:00.000Z', anchor: 'main:17' } })] })
   at({ page: 'maintenance', query: { tab: 'rsi' } })
   await mount()
+  await click(zh.maintenanceHistoryShow.replace('{count}', '1'))
   await click(document.querySelector('.dt-list .dt-ticket .dt-open') as HTMLElement)
   expect(text()).toContain(zh['maintenanceBatchStatus.rejected'])
   expect(text()).toContain('main:17')
@@ -520,6 +528,7 @@ it('shows a dismissed assessment as closed, with its time and the evidence it ke
     verifiedAt: '2026-12-23T09:53:36.795Z', postMetrics: { 'tax.workerChars': 14000 } })] })
   at({ page: 'maintenance', query: { tab: 'rsi' } })
   await mount()
+  await click(zh.maintenanceHistoryShow.replace('{count}', '1'))
   expect(all('.dt-list .dt-ticket .dt-tag').map(tag => tag.textContent)).toContain(zh['maintenanceBatchStatus.dismissed'])
   await click(document.querySelector('.dt-list .dt-ticket .dt-open') as HTMLElement)
   expect(text()).toContain(zh['maintenanceBatchStatus.dismissed'])
@@ -536,6 +545,7 @@ it('shows a withdrawn assessment as retracted, with its time, the rollback and t
     postMetrics: { 'tax.workerChars': 14000 } })] })
   at({ page: 'maintenance', query: { tab: 'rsi' } })
   await mount()
+  await click(zh.maintenanceHistoryShow.replace('{count}', '1'))
   expect(all('.dt-list .dt-ticket .dt-tag').map(tag => tag.textContent)).toContain(zh['maintenanceBatchStatus.withdrawn'])
   await click(document.querySelector('.dt-list .dt-ticket .dt-open') as HTMLElement)
   expect(text()).toContain(zh['maintenanceBatchStatus.withdrawn'])
@@ -556,8 +566,41 @@ it('marks a proposal whose regression was withdrawn, and one overruled by the as
   ] })
   at({ page: 'maintenance', query: { tab: 'rsi' } })
   await mount()
+  // 两条都是已完结提案：展开折叠的历史区才看得到撤回与覆盖标记。
+  await click(zh.maintenanceHistoryShow.replace('{count}', '2'))
   expect(text()).toContain(zh.maintenanceProposalWithdrawn)
   expect(text()).toContain(zh.maintenanceProposalOverruled.replace('{status}', zh['maintenanceProposalStatus.verified_regress']))
+})
+
+it('shows the flat and inconclusive verdicts as settled, with no dispatch or dismiss action', async () => {
+  server.maintenance = maintenance({ proposals: [
+    proposal({ proposalId: 'p-flat', target: 'prompts/a.md', status: 'verified_flat' }),
+    proposal({ proposalId: 'p-ic', target: 'prompts/b.md', status: 'verified_inconclusive' }),
+  ] })
+  at({ page: 'maintenance', query: { tab: 'rsi' } })
+  await mount()
+  await click(zh.maintenanceHistoryShow.replace('{count}', '2'))
+  expect(all('.dt-card .dt-tag').map(tag => tag.textContent)).toEqual(expect.arrayContaining([
+    zh['maintenanceProposalStatus.verified_flat'], zh['maintenanceProposalStatus.verified_inconclusive']]))
+  expect(all('.dt-card .dt-actions')).toHaveLength(0)
+})
+
+it('marks a proposal and an assessment whose ticket completed but whose window is still open', async () => {
+  const appliedAt = '2026-12-13T00:00:00.000Z'
+  const windowEnd = '2026-12-20T00:00:00.000Z'
+  server.maintenance = maintenance({
+    proposals: [proposal({ status: 'sent', ticketId: 't9', ticketOutcome: 'completed', appliedAt, windowEnd })],
+    rsiBatches: [batch({ status: 'dispatched', ticketOutcome: 'completed', appliedAt, windowEnd })],
+  })
+  at({ page: 'maintenance', query: { tab: 'rsi' } })
+  await mount()
+  // 提案卡与评估单行都标出「工单已完成 · 观察中」，并带观察窗到期与起算时刻。
+  expect(all('.dt-tag').filter(tag => tag.textContent === zh.maintenanceObserving)).toHaveLength(2)
+  expect(all(`.dt-tag[title="${windowEnd}"]`).length).toBeGreaterThanOrEqual(2)
+  expect(all(`.dt-tag[title="${appliedAt}"]`).length).toBeGreaterThanOrEqual(2)
+  // 仍是活跃项，留在未折叠的主列表里。
+  expect(all('.dt-card')).toHaveLength(1)
+  expect(all('.dt-list .dt-ticket')).toHaveLength(1)
 })
 
 it('orders probe findings most serious first, in the server\'s one severity order', async () => {

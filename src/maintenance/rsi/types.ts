@@ -2,11 +2,11 @@
  * The RSI public types and the one view projection: what the loop reads (RsiHost, RsiContext), what it stores
  * (RsiRecord, RsiProposalInput, the verification window pair) and what the panel sees (proposalView, archivedSheet).
  */
-import type { Ticket, Trigger } from '../../core/index.ts'
+import type { Ticket, TicketOutcome, Trigger } from '../../core/index.ts'
 import type { ArchitectureSnapshot } from '../../kv.ts'
 import type { Store } from '../../app/store.ts'
 import type { MaintenanceInspectionView, MaintenanceMetricDay, MaintenanceOptimizationPath, MaintenanceProposalStatus,
-  MaintenanceProposalView, MaintenanceSheetView } from '../../app/views/maintenance.ts'
+  MaintenanceProposalVerdict, MaintenanceProposalView, MaintenanceSheetView } from '../../app/views/maintenance.ts'
 
 /** One side of a verification window, as the verdict and its messages print it: the ISO days and the whole-day count. */
 export interface RsiWindowSpan { start: string; end: string; days: number }
@@ -74,7 +74,7 @@ export interface RsiRecord extends MaintenanceProposalView {
    * Set when a person's terminal verdict on the linked assessment overruled this proposal's automatic verdict: the
    * verdict stays readable here while the status moves to `dismissed` - the case is closed, the reading is not erased.
    */
-  overruled?: { status: 'verified_gain' | 'verified_regress'; by: 'rejected' | 'dismissed'; batchId: string; at: string }
+  overruled?: { status: MaintenanceProposalVerdict; by: 'rejected' | 'dismissed'; batchId: string; at: string }
   /**
    * Set when the change came from an external intake assessment: the verdict is the landing ticket's review layer
    * running the proposal's own criteria, so `verify` leaves the record alone instead of opening a 7-day metric window.
@@ -129,12 +129,21 @@ export interface RsiHost {
   rescanArchitecture?: () => Promise<ArchitectureSnapshot | undefined>
 }
 
+/** The four terminal verdicts the observation window draws: no other status is final for a landed change. */
+export const isVerdictStatus = (status: MaintenanceProposalStatus): status is MaintenanceProposalVerdict =>
+  status === 'verified_gain' || status === 'verified_regress' || status === 'verified_flat' || status === 'verified_inconclusive'
+
+/** How one rollback proposal closed outside verify: its ticket completed (the revert landed) or its case closed. */
+export type RollbackSettlement = { kind: 'completed'; endedAt: string } | { kind: 'dismissed'; reason: string }
+
 /** Projects a stored record onto the fixed API contract, dropping the loop's own bookkeeping fields. */
-export function proposalView(record: RsiRecord): MaintenanceProposalView {
+export function proposalView(record: RsiRecord, ticketOutcome?: TicketOutcome): MaintenanceProposalView {
   return { proposalId: record.proposalId, fingerprint: record.fingerprint, target: record.target, hypothesis: record.hypothesis,
     evidence: record.evidence, expectedDelta: record.expectedDelta, risk: record.risk, status: record.status,
     baselineMetrics: record.baselineMetrics, ...record.postMetrics ? { postMetrics: record.postMetrics } : {},
     ...record.ticketId ? { ticketId: record.ticketId } : {}, createdAt: record.createdAt,
+    ...record.appliedAt ? { appliedAt: record.appliedAt } : {}, ...record.windowEnd ? { windowEnd: record.windowEnd } : {},
+    ...record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}, ...ticketOutcome ? { ticketOutcome } : {},
     ...record.withdrawn ? { withdrawn: record.withdrawn } : {}, ...record.overruled ? { overruled: record.overruled } : {} }
 }
 

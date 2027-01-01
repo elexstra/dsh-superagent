@@ -33,8 +33,8 @@ export interface MainToolsHost {
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
-  /** The maintenance service: the front hall's verdict on an RSI assessment is written back only through it, and a repair request is re-checked against it before a ticket is opened. */
-  readonly maintenance: Pick<Maintenance, 'reviewAssessment' | 'recheck'>
+  /** The maintenance service: the front hall's verdict on an RSI assessment is written back only through it, a rollback contract settles its proposal through it, and a repair request is re-checked against it before a ticket is opened. */
+  readonly maintenance: Pick<Maintenance, 'reviewAssessment' | 'recheck' | 'dismiss' | 'bindTicket'>
   /**
    * Delivers one wake to the front hall: the Session source's reply conversation when configured, else the main
    * Session relay. It is the only way `dragon_report` speaks, never the outbox or a Source's own channel.

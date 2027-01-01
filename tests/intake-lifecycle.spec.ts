@@ -77,7 +77,9 @@ describe('every accepted intake proposal is filed in the ledger', () => {
     const result = service.submitProposal({ proposal: submitted })
     expect(result).toMatchObject({ status: 'accepted', receipt: { route: 'main-review' } })
     const assessmentId = result.status === 'accepted' ? result.receipt.assessmentId! : ''
-    expect(store.maintenance.proposals.get<RsiRecord>(`intake:${proposalTriggerId(submitted)}`)).toMatchObject({ risk: 'high', source: 'intake' })
+    // A high proposal files no separate intake row: its assessment and dispatched proposal are the one ledger row.
+    expect(store.maintenance.proposals.get<RsiRecord>(`intake:${proposalTriggerId(submitted)}`)).toBeUndefined()
+    expect(store.maintenance.proposals.list().filter(row => row.source === 'intake')).toHaveLength(0)
     const assessment = store.maintenance.rsiBatches.get(assessmentId)!
     expect(assessment).toMatchObject({ axis: 'external_conversion', proposalKind: 'flow_fix', targetComponent: 'acme-tool',
       source: 'intake', expectedSavings: { metric: 'perf.rssMb', kind: 'mb', current: 1500, target: 1000, amount: 500 } })
@@ -85,6 +87,48 @@ describe('every accepted intake proposal is filed in the ledger', () => {
     const record = store.maintenance.proposals.list().find(item => item.fingerprint === `rsi:assessment:${assessmentId}`) as RsiRecord
     expect(record).toMatchObject({ pointer: 'ticket', source: 'intake', axis: 'external_conversion',
       expectedSavings: { metric: 'perf.rssMb' } })
+  })
+
+  it('closes the whole high-risk chain to a terminal ledger row and counts the submission once', async () => {
+    const service = serviceOf({ receive: () => 'stored' })
+    const submitted = proposal({ risk: 'high', atomId: 'acme/tool#high-chain', fingerprint: 'acme/tool#high-chain',
+      targetComponent: 'acme-tool', cleanup: '删旧分支', expectedSavings: { kind: 'lines', amount: 30 } })
+    const result = service.submitProposal({ proposal: submitted })
+    const assessmentId = result.status === 'accepted' ? result.receipt.assessmentId! : ''
+    const ledger = () => store.maintenance.proposals.list().filter(row => row.source === 'intake')
+    expect(ledger()).toHaveLength(0)
+    service.reviewAssessment(assessmentId, { verdict: 'approved', anchor: 'msg-approve' })
+    const dispatched = ledger().find(row => row.fingerprint === `rsi:assessment:${assessmentId}`)!
+    expect(dispatched).toMatchObject({ status: 'sent', pointer: 'ticket', atomId: 'acme/tool#high-chain', source: 'intake',
+      axis: 'external_conversion', proposalKind: 'flow_fix', targetComponent: 'acme-tool', repoClass: 'own_public',
+      cleanup: '删旧分支', expectedSavings: { kind: 'lines', amount: 30 } })
+    expect(dispatched.priorityScore).toBeGreaterThan(0)
+    // The landing ticket comes in through the injected Trigger; the binding writes the ticket onto the proposal.
+    const triggerId = store.maintenance.rsiBatches.get(assessmentId)!.injectedTriggerId!
+    // The pipeline stores the injected Trigger with its assessment meta; the binding reads it back by the ticket origin.
+    store.triggers.save({ id: triggerId, source: 'maintenance', threads: [{ source: 'maintenance', id: assessmentId }],
+      actor: { source: 'maintenance', id: 'rsi' }, human: false, at: NOW, text: 'rsi assessment',
+      meta: { kind: 'rsi_assessment', rsi_assessment_id: assessmentId, anchor: 'msg-approve', proposal_id: dispatched.proposalId } })
+    store.tickets.save(ticket('t-high', { origin: { triggerId, triggerIds: [triggerId] },
+      ended: { at: '2026-12-19T10:00:00.000Z', by: 'executor', outcome: 'completed' },
+      assignments: [{ id: 'a1', state: 'ended', createdAt: NOW, startedAt: NOW, endedAt: '2026-12-19T10:00:00.000Z',
+        report: { state: 'ready', summary: 'trimmed', at: '2026-12-19T10:00:00.000Z', by: 'review',
+          verification: { command: 'pnpm exec vitest run tests/x.spec.ts', output: '1 passed' } } }] }))
+    service.bindAssessmentTicket('t-high')
+    expect(store.maintenance.proposals.get(dispatched.proposalId)).toMatchObject({ ticketId: 't-high' })
+    const rsi = rsiOf(() => at('2026-12-19T23:00:00.000Z'))
+    await rsi.verify()
+    rsi.reconcile()
+    const terminal = store.maintenance.proposals.get<RsiRecord>(dispatched.proposalId)!
+    expect(terminal).toMatchObject({ status: 'verified_gain', settledReason: 'static_ticket_completed', ticketId: 't-high',
+      closure: { basis: 'ticket_review', prunedLines: 30 } })
+    expect(store.maintenance.rsiBatches.get(assessmentId)!.status).toBe('verified_gain')
+    // No intake row is left in flight, and the funnel counts the atom once (assessment + dispatched proposal dedupe).
+    expect(ledger().filter(row => row.status === 'sent' || row.status === 'accepted' || row.status === 'draft')).toEqual([])
+    expect(ledger()).toHaveLength(1)
+    const { dailyMetrics } = await import('../src/maintenance/telemetry.ts')
+    const row = await dailyMetrics(store, at(NOW), { tickets: store.tickets.list() })
+    expect(row.metrics).toMatchObject({ 'intake.submitted': 1, 'intake.accepted': 1, 'intake.landed': 1, 'intake.verifiedGain': 1 })
   })
 })
 
@@ -144,6 +188,31 @@ describe('the observation window and static closure replace the pointer skip', (
     expect(after.closure!.note).toContain('1 passed')
     rsi.reconcile()
     expect(store.maintenance.rsiBatches.get('rsi-ext-20261219-1200-2')).toMatchObject({ status: 'verified_gain' })
+  })
+
+  it('closes a static change without a measured review output as inconclusive, never as a verified gain', async () => {
+    const landingAt = '2026-12-19T10:00:00.000Z'
+    store.tickets.save(ticket('t-nomeasure', { ended: { at: landingAt, by: 'executor', outcome: 'completed' },
+      assignments: [{ id: 'a1', state: 'ended', createdAt: NOW, startedAt: NOW, endedAt: landingAt,
+        report: { state: 'ready', summary: 'trimmed', at: landingAt, by: 'review' } }] }))
+    put({ proposalId: 'p-nomeasure', fingerprint: 'intake:acme/tool#nomeasure', target: 'src/x.ts', hypothesis: 'h',
+      evidence: 'e', expectedDelta: 'd', risk: 'low', status: 'sent', baselineMetrics: {}, createdAt: NOW, sentAt: NOW,
+      ticketId: 't-nomeasure', pointer: 'ticket', source: 'intake', axis: 'external_conversion', proposalKind: 'flow_fix',
+      expectedSavings: { kind: 'lines', amount: 40 } })
+    store.maintenance.rsiBatches.save({ batchId: 'rsi-ext-20261219-1200-4', seq: 4, at: NOW, status: 'dispatched', sheetIds: [],
+      paths: [], baselineMetrics: {}, expectedDelta: 'x', risk: 'low', proposalId: 'p-nomeasure', source: 'intake' })
+    const rsi = rsiOf(() => at('2026-12-19T23:00:00.000Z'))
+    const verified = await rsi.verify()
+    expect(verified.map(item => item.proposalId)).toEqual(['p-nomeasure'])
+    const after = store.maintenance.proposals.get<RsiRecord>('p-nomeasure')!
+    // No measured before/after evidence: the case closes as inconclusive, not as a verified gain, and carries no pruned lines.
+    expect(after).toMatchObject({ status: 'verified_inconclusive', settledReason: 'static_ticket_completed',
+      closure: { ticketId: 't-nomeasure', basis: 'ticket_completed' } })
+    expect(after.closure!.note).toContain('无复核实测输出')
+    expect(after.closure!.prunedLines).toBeUndefined()
+    expect(store.keys(KV.maintenance.proposalCooldown('intake:acme/tool#nomeasure'))).toEqual([])
+    rsi.reconcile()
+    expect(store.maintenance.rsiBatches.get('rsi-ext-20261219-1200-4')).toMatchObject({ status: 'verified_inconclusive' })
   })
 
   it('closes a non-completed landing as dismissed without a cool-down, and the assessment follows', () => {

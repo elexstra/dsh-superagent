@@ -162,6 +162,7 @@ export function proposalView(record: RsiRecord, ticketOutcome?: TicketOutcome): 
     ...record.savings === undefined ? {} : { savings: record.savings },
     ...record.priorityScore === undefined ? {} : { priorityScore: record.priorityScore },
     ...record.source === undefined ? {} : { source: record.source },
+    ...record.atomId === undefined ? {} : { atomId: record.atomId },
     ...record.cleanup === undefined ? {} : { cleanup: record.cleanup },
     ...record.expectedSavings === undefined ? {} : { expectedSavings: record.expectedSavings },
     ...record.settledReason === undefined ? {} : { settledReason: record.settledReason },

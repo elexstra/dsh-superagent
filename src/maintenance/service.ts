@@ -720,8 +720,6 @@ export class Maintenance {
     const now = this.now()
     const risk = higherRisk(proposal.risk, riskOfPath({ fingerprint: proposal.fingerprint,
       symptom: proposal.localTarget.pain, suggestedPath: proposal.localTarget.target }))
-    // 卷宗模块 5：经进件桥接收的提案（任何风险档）一律先在维护台账建档，再走各自的既有路由。
-    this.recordIntake(proposal, origin, risk, now)
     if (risk === 'high') {
       // The assessment takes the same grade the route decided (self-report raised by the landing point, never
       // lowered); it keeps the proposal's own report for the reviewer to read.
@@ -731,6 +729,9 @@ export class Maintenance {
       return { status: 'accepted', receipt: { accepted: true, route: 'main-review', duplicate: submitted.status === 'duplicate',
         proposalId: submitted.assessment.batchId, assessmentId: submitted.assessment.batchId, at: submitted.assessment.at } }
     }
+    // 直通进件（low / medium）在台账留一行；高风险以评估单 → 下放提案那一行为唯一台账行（submitExternal /
+    // dispatchAssessment），同一原子提案不会在台账里出现两行。
+    this.recordIntake(proposal, origin, risk, now)
     const receive = this.host.receive
     if (!receive || this.host.closing()) return { status: 'unavailable' }
     const trigger = proposalTrigger(proposal, origin, now.toISOString(), risk)
@@ -741,12 +742,13 @@ export class Maintenance {
   }
 
   /**
-   * Files one external atomic proposal in the maintenance ledger (卷宗模块 5), whatever its routing risk: one row per
-   * submitted content, carrying the external axis and flow-fix kind, the target component, the repository class, the
-   * declared cleanup and the expected saving (its observable metric key included), plus the deterministic priority.
-   * The route itself (direct Trigger for low / medium, assessment for high) is untouched; the row gains the landing
-   * ticket when it is known (direct route: `bindAssessmentTicket` by the Trigger id; high: the assessment binding).
-   * A repeated submission of the same content finds its row and writes nothing.
+   * Files one direct (low / medium) external atomic proposal in the maintenance ledger (卷宗模块 5): one row per
+   * submitted content, carrying the atom id, the external axis and flow-fix kind, the target component, the repository
+   * class, the declared cleanup and the expected saving (its observable metric key included), plus the deterministic
+   * priority. A high-risk proposal is not filed here: its assessment and the dispatched `rsi:assessment:` proposal are
+   * the one ledger row for that atom (see `RsiCycle.submitExternal` / `dispatchAssessment`), so one submission never
+   * counts twice. The row gains the landing ticket when it is known (direct route: `bindAssessmentTicket` by the
+   * Trigger id). A repeated submission of the same content finds its row and writes nothing.
    */
   private recordIntake(proposal: AtomicProposal, origin: ProposalOrigin | undefined, risk: 'low' | 'medium' | 'high', at: Date): void {
     const proposalId = `intake:${proposalTriggerId(proposal)}`
@@ -754,7 +756,8 @@ export class Maintenance {
     const expectedSavings = intakeSavingsOf(proposal.expectedSavings)
     const savings = savingsTargetOf(expectedSavings)
     const repoClass = repoClassOf(proposal.repoClass)
-    const record: RsiRecord = { proposalId, fingerprint: `intake:${proposal.fingerprint}`, target: proposal.localTarget.target,
+    const record: RsiRecord = { proposalId, fingerprint: `intake:${proposal.fingerprint}`, atomId: proposal.atomId,
+      target: proposal.localTarget.target,
       hypothesis: `${proposal.localTarget.pain}（${proposal.atomId}，${proposal.actionKind}）`,
       evidence: `外部进件 ${proposal.atomId}：上游 ${proposal.upstream.repo}（许可证 ${proposal.upstream.license}）`
         + `${proposal.upstream.path ? `，路径 ${proposal.upstream.path}` : ''}${proposal.upstream.commit ? `，commit ${proposal.upstream.commit}` : ''}`

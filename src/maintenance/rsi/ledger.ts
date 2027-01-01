@@ -385,11 +385,13 @@ export class RsiLedger {
   }
 
   /**
-   * Closes one static (non-metric) intake change on its landing ticket: the ticket ended `completed`, and the review
-   * record the ticket already keeps is the measured before/after evidence. No metric window is opened and no baseline
-   * is invented; the closure carries the review verification text and the pruned lines of a static reduction. Returns
-   * undefined while the ticket is still running or ended with another outcome (that one closes as `dismissed` in
-   * `reconcileClosedTickets`).
+   * Closes one static (non-metric) intake change on its landing ticket: the ticket ended `completed`. When the review
+   * record the ticket keeps carries a measured before/after verification (non-empty command and output), the case is
+   * `verified_gain` with the review text and the pruned lines of a static reduction in its closure; without a
+   * measured output the case closes as `verified_inconclusive` (the same `static_ticket_completed` reason, the closure
+   * records `basis: 'ticket_completed'` and no pruned lines) - "not measured" is never written as a verified gain. No
+   * metric window is opened, no baseline is invented and no cool-down is written. Returns undefined while the ticket is
+   * still running or ended with another outcome (that one closes as `dismissed` in `reconcileClosedTickets`).
    */
   protected closeStaticIntake(record: RsiRecord, appliedAt: string, now: Date): RsiRecord | undefined {
     const ticketId = record.ticketId
@@ -399,15 +401,17 @@ export class RsiLedger {
     if (!ticket || !ended || ended.outcome !== 'completed') return undefined
     const verification = [...ticket.assignments].reverse()
       .flatMap(assignment => assignment.report?.verification ? [assignment.report.verification] : [])[0]
+    // 只有复核记录里有实测前后对照（命令与输出都非空）才算验证出收益：没测不等于改善。
+    const measured = verification !== undefined && verification.command.trim() !== '' && verification.output.trim() !== ''
     const savings = record.expectedSavings
-    const prunedLines = savings?.kind === 'lines'
+    const prunedLines = measured && savings?.kind === 'lines'
       ? Math.max(0, savings.amount ?? ((savings.current ?? 0) - (savings.target ?? 0))) : undefined
-    const note = verification
-      ? `实测前后对照（工单 ${ticketId} 复核记录）：${verification.command} → ${verification.output}`.slice(0, 600)
-      : `工单 ${ticketId} 以 completed 结案，无复核实测输出；按工单完成结案`
-    return { ...record, status: 'verified_gain', appliedAt, verifiedAt: now.toISOString(),
+    const note = measured
+      ? `实测前后对照（工单 ${ticketId} 复核记录）：${verification!.command} → ${verification!.output}`.slice(0, 600)
+      : `工单 ${ticketId} 以 completed 结案，无复核实测输出；按工单完成结案，收益未测`
+    return { ...record, status: measured ? 'verified_gain' : 'verified_inconclusive', appliedAt, verifiedAt: now.toISOString(),
       settledReason: 'static_ticket_completed',
-      closure: { at: now.toISOString(), ticketId, basis: verification ? 'ticket_review' : 'ticket_completed', note,
+      closure: { at: now.toISOString(), ticketId, basis: measured ? 'ticket_review' : 'ticket_completed', note,
         ...prunedLines === undefined ? {} : { prunedLines } } }
   }
 

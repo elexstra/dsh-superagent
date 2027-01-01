@@ -814,34 +814,55 @@ export function ticketDayMetrics(tickets: readonly Ticket[], start: string, end?
 }
 
 /** One external intake row as the telemetry reads it: a loose subset of the ledger record, safe on old rows. */
-interface IntakeRow { source?: string; status?: string; createdAt?: string; verifiedAt?: string; ticketId?: string
-  closure?: { at?: string; prunedLines?: number } }
+interface IntakeRow { proposalId?: string; atomId?: string; fingerprint?: string; source?: string; status?: string; createdAt?: string
+  verifiedAt?: string; ticketId?: string; closure?: { at?: string; prunedLines?: number } }
+/** One external intake assessment as the funnel reads it: the intake proposal that is still waiting for its verdict. */
+interface IntakeAssessmentRow { at?: string; ticketId?: string; external?: { atomId?: string; fingerprint?: string } }
+/** The dedupe key of one intake submission: its atom id, then its fingerprint, then its own ledger id. */
+const intakeKeyOf = (row: { atomId?: string; fingerprint?: string; proposalId?: string; external?: { atomId?: string; fingerprint?: string } }): string | undefined =>
+  row.atomId ?? row.external?.atomId ?? row.fingerprint ?? row.external?.fingerprint ?? row.proposalId
 /**
- * The day's external intake funnel (卷宗模块 5), from the proposal ledger and the tickets it landed in: `submitted`
- * and `accepted` count rows created that day (`accepted` those that were routed, i.e. not a draft), `landed` counts
- * linked tickets that ended `completed` that day, `prunedLines` sums the pruned lines of static closures made that
- * day, and `verifiedGain` / `verifiedRegress` count the day's verified verdicts. Zero counts stay out, like every
- * other count of the row; the day is recomputed from the ledger each round, so nothing is counted twice.
+ * The day's external intake funnel (卷宗模块 5), from the proposal ledger, the external assessments and the tickets
+ * they landed in. One submission is one atom, so every count is taken over the deduped atom keys: `submitted` and
+ * `accepted` count atoms first recorded that day (the ledger row for low / medium, the external assessment for high,
+ * which later becomes the one `rsi:assessment:` ledger row for the same atom); `landed` counts atoms whose linked
+ * ticket ended `completed` that day; `prunedLines` sums the measured pruned lines of static closures made that day;
+ * `verifiedGain` / `verifiedRegress` count the day's verified verdicts. Zero counts stay out, like every other count
+ * of the row; the day is recomputed from the ledger each round, so nothing is counted twice.
  */
-function intakeDayMetrics(rows: readonly unknown[], tickets: readonly Ticket[], start: string): Record<string, number> {
+function intakeDayMetrics(rows: readonly unknown[], assessments: readonly unknown[], tickets: readonly Ticket[], start: string): Record<string, number> {
   const metrics: Record<string, number> = {}
-  const bump = (name: string, value: number): void => { if (value) metrics[name] = (metrics[name] ?? 0) + value }
   const end = new Date(Date.parse(start) + DAY_MS).toISOString()
   const inDay = (at: string | undefined): boolean => at !== undefined && at >= start && at < end
   const ended = new Map(tickets.filter(ticket => ticket.ended !== undefined).map(ticket => [ticket.id, ticket.ended!]))
+  const submitted = new Set<string>(), landed = new Set<string>(), gains = new Set<string>(), regresses = new Set<string>()
+  const pruned = new Map<string, number>()
   for (const entry of rows) {
     const row = entry as IntakeRow
     if (row.source !== 'intake') continue
-    if (inDay(row.createdAt)) {
-      bump('intake.submitted', 1)
-      if (row.status !== 'draft') bump('intake.accepted', 1)
-    }
+    const key = intakeKeyOf(row)
+    if (key === undefined) continue
+    if (inDay(row.createdAt) && row.status !== 'draft') submitted.add(key)
     const landing = row.ticketId === undefined ? undefined : ended.get(row.ticketId)
-    if (landing !== undefined && landing.outcome === 'completed' && inDay(landing.at)) bump('intake.landed', 1)
-    if (row.status === 'verified_gain' && inDay(row.verifiedAt)) bump('intake.verifiedGain', 1)
-    if (row.status === 'verified_regress' && inDay(row.verifiedAt)) bump('intake.verifiedRegress', 1)
-    if (inDay(row.closure?.at)) bump('intake.prunedLines', row.closure?.prunedLines ?? 0)
+    if (landing !== undefined && landing.outcome === 'completed' && inDay(landing.at)) landed.add(key)
+    if (row.status === 'verified_gain' && inDay(row.verifiedAt)) gains.add(key)
+    if (row.status === 'verified_regress' && inDay(row.verifiedAt)) regresses.add(key)
+    if (inDay(row.closure?.at)) pruned.set(key, Math.max(pruned.get(key) ?? 0, row.closure?.prunedLines ?? 0))
   }
+  for (const entry of assessments) {
+    const assessment = entry as IntakeAssessmentRow
+    if (assessment.external === undefined) continue
+    const key = intakeKeyOf(assessment)
+    if (key !== undefined && inDay(assessment.at)) submitted.add(key)
+  }
+  const set = (name: string, values: ReadonlySet<string>): void => { if (values.size) metrics[name] = values.size }
+  set('intake.submitted', submitted)
+  set('intake.accepted', submitted)
+  set('intake.landed', landed)
+  const lines = [...pruned.values()].reduce((sum, value) => sum + value, 0)
+  if (lines) metrics['intake.prunedLines'] = lines
+  set('intake.verifiedGain', gains)
+  set('intake.verifiedRegress', regresses)
   return metrics
 }
 
@@ -896,8 +917,8 @@ export async function dailyMetrics(store: TelemetryStore, now = new Date(), opti
   }
   level('followup.pool', followupPool(tickets).length)
   level('outbox.failed', store.read.replyEffects().filter(effect => effect.attempts > 0).length)
-  // 外源进件漏斗（卷宗模块 5）：从进件台账与关联工单重算当天的投递/接收/落地/净删行/后验收益与退化。
-  for (const [name, value] of Object.entries(intakeDayMetrics(store.maintenance.proposals.list(), tickets, start))) count(name as MetricName, value)
+  // 外源进件漏斗（卷宗模块 5）：从进件台账、外部评估单与关联工单重算当天的投递/接收/落地/净删行/后验收益与退化（按 atom 去重）。
+  for (const [name, value] of Object.entries(intakeDayMetrics(store.maintenance.proposals.list(), store.maintenance.rsiBatches.list(), tickets, start))) count(name as MetricName, value)
   // 运行时性能读数（维7）：当日轮耗时分布、最近一轮分阶段耗时、进程/存储占用与热重载耗时。
   Object.assign(metrics, perfMetrics(store, now, options.perf))
   const measured = options.tax?.()

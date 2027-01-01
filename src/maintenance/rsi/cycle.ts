@@ -283,7 +283,8 @@ export class RsiCycle extends RsiLedger {
       ...assessment.cleanup === undefined ? {} : { cleanup: assessment.cleanup },
       ...paths.some(path => path.priorityScore !== undefined)
         ? { priorityScore: Math.max(...paths.map(path => path.priorityScore ?? 0)) } : {},
-      ...injectedTriggerId ? { injectedTriggerId } : {}, ...assessment.external ? { pointer: 'ticket' as const } : {} }
+      ...injectedTriggerId ? { injectedTriggerId } : {},
+      ...assessment.external ? { pointer: 'ticket' as const, atomId: assessment.external.atomId } : {} }
     this.host.store.maintenance.proposals.save(proposal)
     this.host.store.maintenance.rsiBatches.save({ ...assessment, status: 'dispatched', proposalId, dispatchedAt: at,
       ...injectedTriggerId ? { injectedTriggerId } : {} })

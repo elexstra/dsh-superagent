@@ -449,6 +449,8 @@ export interface MaintenanceProposalView {
   priorityScore?: number
   /** Where the record came from: a rule id, `intake` for the external bridge, or another source id. */
   source?: string
+  /** The external atom id of an intake proposal: the funnel dedupes one submission by it across its ledger rows. */
+  atomId?: string
   /** What the change can remove (static pruning / cleanup), when it is a subtraction proposal. */
   cleanup?: string
   /** The savings the proposal declares: the observable metric key and the expected amount (external intake uses it too). */

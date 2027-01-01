@@ -2694,4 +2694,48 @@ describe('settling proposals and assessments', () => {
     await rsi.evaluate()
     expect(drafts().map(item => item.status)).toEqual(['draft'])
   })
+
+  it('settles elapsed windows on an off-cadence due() pass without generating or recording a cadence tick', async () => {
+    let clock = '2026-12-10T00:00:00.000Z'
+    landed('land-flat', '2026-12-10T00:00:00.000Z')
+    landed('land-ic', '2026-12-10T00:00:00.000Z')
+    // 12-08 keeps the collection start out of the baseline window; 12-09 / 12-11 carry the flat gauge both sides.
+    store.maintenance.metrics.save({ date: '2026-12-08', metrics: {} })
+    store.maintenance.metrics.save({ date: '2026-12-09', metrics: { 'tax.workerChars': 10_000 } })
+    store.maintenance.metrics.save({ date: '2026-12-11', metrics: { 'tax.workerChars': 10_000, 'tools.failedCalls': 3 } })
+    // A rule that would fire on this telemetry: generate() must not run on this pass.
+    store.maintenance.metrics.save({ date: '2026-12-12', metrics: { 'reviews.returned': 5, 'reviews.passed': 5 } })
+    const { rsi } = rsiOf(() => clock)
+    rsi.add(proposalOf('p-flat', { baselineMetrics: { 'tax.workerChars': 10_000 } }))
+    rsi.dispatch('p-flat', 'land-flat')
+    batchOf('rsi-flat', 'p-flat')
+    // tools.failedCalls has no baseline reading at all (first seen after the baseline window): nothing is comparable.
+    rsi.add(proposalOf('p-ic', { baselineMetrics: { 'tools.failedCalls': 5 } }))
+    rsi.dispatch('p-ic', 'land-ic')
+    batchOf('rsi-ic', 'p-ic')
+    clock = '2026-12-12T01:00:00.000Z'
+    // Same local day as the last evaluation and no new completed-ticket batch: neither daily nor batched.
+    const evaluation = { at: clock, completed: 2 }
+    store.set(KV.maintenance.evaluation, evaluation)
+    expect(await rsi.due()).toBeUndefined()
+    expect(storedOf('p-flat')).toMatchObject({ status: 'verified_flat', appliedAt: '2026-12-10T00:00:00.000Z',
+      windowEnd: '2026-12-12T00:00:00.000Z', verifiedAt: clock, postMetrics: { 'tax.workerChars': 10_000 } })
+    expect(storedOf('p-ic')).toMatchObject({ status: 'verified_inconclusive', verifiedAt: clock,
+      incomparable: { metrics: ['tools.failedCalls'] } })
+    expect(storedOf('p-ic').postMetrics).toBeUndefined()
+    expect(store.maintenance.rsiBatches.get('rsi-flat')).toMatchObject({ status: 'verified_flat', ticketId: 'land-flat',
+      postMetrics: { 'tax.workerChars': 10_000 }, verifiedAt: clock })
+    expect(store.maintenance.rsiBatches.get('rsi-ic')).toMatchObject({ status: 'verified_inconclusive', verifiedAt: clock })
+    expect(store.maintenance.rsiBatches.get('rsi-ic')!).not.toHaveProperty('postMetrics')
+    // No rule generation, no cadence write, no rollback.
+    expect(rsi.list().filter(item => item.fingerprint === 'review:returns')).toEqual([])
+    expect(store.get(KV.maintenance.evaluation)).toEqual(evaluation)
+    expect(rsi.list().filter(item => item.fingerprint.startsWith('rollback:'))).toEqual([])
+    // A second off-cadence pass draws no new verdict and writes nothing.
+    const rows = ['p-flat', 'p-ic'].map(id => rawRow('maintenance_proposal', id))
+      .concat(['rsi-flat', 'rsi-ic'].map(id => rawRow('maintenance_rsi_batch', id)))
+    expect(await rsi.due()).toBeUndefined()
+    expect(['p-flat', 'p-ic'].map(id => rawRow('maintenance_proposal', id))
+      .concat(['rsi-flat', 'rsi-ic'].map(id => rawRow('maintenance_rsi_batch', id)))).toEqual(rows)
+  })
 })

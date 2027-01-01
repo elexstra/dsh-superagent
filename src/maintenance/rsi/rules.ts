@@ -301,9 +301,11 @@ interface ArchCandidate {
   overLine?: number
 }
 
-/** The component carrying the most of one subtraction reading (dead exports / orphan files): the sample's owner. */
-function heaviestComponent(snapshot: ArchitectureSnapshot, field: 'deadExports' | 'orphanFiles'): ArchitectureComponent | undefined {
-  return [...snapshot.components ?? []].sort((left, right) => right[field] - left[field] || left.name.localeCompare(right.name))[0]
+/** The modifiable component carrying the most of one subtraction reading: the actionable sample's owner. */
+function heaviestModifiableComponent(snapshot: ArchitectureSnapshot, field: 'deadExports' | 'orphanFiles'): ArchitectureComponent | undefined {
+  return [...snapshot.components ?? []]
+    .filter(component => modifiableComponent(component.repoClass))
+    .sort((left, right) => right[field] - left[field] || left.name.localeCompare(right.name))[0]
 }
 
 /**
@@ -359,30 +361,39 @@ const archOptimize: RsiRule = { id: 'arch.optimize', run(context) {
   // 单点 arch.maintenanceRoundMs 不再立项（一次毛刺会误报）：维护轮耗时由 perf.roundP90Ms 在足够样本时由
   // perf.overhead 规则判定，这里只保留其它架构维度。
   // 减法与反熵增候选（卷宗模块 1）：死导出、孤儿文件、闲置包与净行数差都取自同一份快照，样例直指 file:symbol / 文件 / 包名。
-  const dead = snapshot.deadExports ?? 0
-  const deadOwner = heaviestComponent(snapshot, 'deadExports')
-  if (dead >= archLine('dead-exports') && modifiableComponent(deadOwner?.repoClass)) {
-    const sample = snapshot.deadExportSamples?.[0]
-    const lead = snapshot.deadExportSamples?.slice(0, 3).map(item => `${item.file}:${item.symbol}`).join('、') ?? '无样例'
-    candidates.push({ kind: 'dead-exports', weight: dead / ARCH_DEAD_EXPORTS, target: sample?.file ?? modulePath,
-      symptom: `${dead} 个具名导出在组件内没有任何其他源码引用（线 ${ARCH_DEAD_EXPORTS}）：死导出只增不减，先删最重的几处（如 ${sample ? `${sample.file}:${sample.symbol}` : '快照样例'}）。`,
-      evidence: `架构快照 ${snapshot.at}（${week}）：arch.deadExports=${dead}（阈值 ${ARCH_DEAD_EXPORTS}），样例 ${lead}`,
-      expectedDelta: `死导出 ${dead} → 0（先删样例点名的导出）`, baseline: { 'arch.deadExports': dead },
-      axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: deadOwner?.name ?? KERNEL_COMPONENT,
-      repoClass: deadOwner?.repoClass ?? 'own_public',
+  // 只对可修改组件产出候选；actionable 字段是可修改组件口径，旧快照 fallback 到全局计数但无可修改样例时不产出（避免指向第三方仓）。
+  const deadOwner = heaviestModifiableComponent(snapshot, 'deadExports')
+  const deadActionable = snapshot.actionableDeadExports
+  const dead = deadActionable ?? (snapshot.deadExports ?? 0)
+  const deadGlobal = snapshot.deadExports ?? 0
+  const deadSamples = deadActionable !== undefined ? (snapshot.actionableDeadExportSamples ?? []) : []
+  const deadSample = deadSamples[0]
+  if (dead >= archLine('dead-exports') && deadOwner && deadSample) {
+    const lead = deadSamples.slice(0, 3).map(item => `${item.file}:${item.symbol}`).join('、') || '无可修改样例'
+    const scope = deadActionable !== undefined ? '可修改组件 actionable' : '全局计数 fallback（旧快照）'
+    candidates.push({ kind: 'dead-exports', weight: dead / ARCH_DEAD_EXPORTS, target: deadSample.file,
+      symptom: `${dead} 个具名导出在可修改组件内没有任何其他源码引用（线 ${ARCH_DEAD_EXPORTS}，${scope}）：死导出只增不减，先删最重的几处（如 ${deadSample.file}:${deadSample.symbol}）。`,
+      evidence: `架构快照 ${snapshot.at}（${week}）：arch.deadExports actionable=${dead}（全局观测=${deadGlobal}，阈值 ${ARCH_DEAD_EXPORTS}，${scope}），样例 ${lead}`,
+      expectedDelta: `可修改组件死导出 ${dead} → 0（先删样例点名的导出）`, baseline: { 'arch.deadExports': dead },
+      axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: deadOwner.name,
+      repoClass: deadOwner.repoClass,
       savings: { kind: 'count', metric: 'arch.deadExports', from: dead, to: 0, amount: dead }, overLine: dead / ARCH_DEAD_EXPORTS })
   }
-  const orphans = snapshot.orphanFiles ?? 0
-  const orphanOwner = heaviestComponent(snapshot, 'orphanFiles')
-  if (orphans >= archLine('orphan-files') && modifiableComponent(orphanOwner?.repoClass)) {
-    const sample = snapshot.orphanFileSamples?.[0]
-    const lead = snapshot.orphanFileSamples?.slice(0, 3).join('、') ?? '无样例'
-    candidates.push({ kind: 'orphan-files', weight: orphans / ARCH_ORPHAN_FILES, target: sample ?? modulePath,
-      symptom: `${orphans} 个源码文件既不是入口、也没有被同组件任何文件引用（线 ${ARCH_ORPHAN_FILES}）：孤儿文件只增不减，先清样例点名的文件。`,
-      evidence: `架构快照 ${snapshot.at}（${week}）：arch.orphanFiles=${orphans}（阈值 ${ARCH_ORPHAN_FILES}），样例 ${lead}`,
-      expectedDelta: `孤儿文件 ${orphans} → 0（先清样例点名的文件）`, baseline: { 'arch.orphanFiles': orphans },
-      axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: orphanOwner?.name ?? KERNEL_COMPONENT,
-      repoClass: orphanOwner?.repoClass ?? 'own_public',
+  const orphanOwner = heaviestModifiableComponent(snapshot, 'orphanFiles')
+  const orphanActionable = snapshot.actionableOrphanFiles
+  const orphans = orphanActionable ?? (snapshot.orphanFiles ?? 0)
+  const orphanGlobal = snapshot.orphanFiles ?? 0
+  const orphanSamples = orphanActionable !== undefined ? (snapshot.actionableOrphanFileSamples ?? []) : []
+  const orphanSample = orphanSamples[0]
+  if (orphans >= archLine('orphan-files') && orphanOwner && orphanSample) {
+    const lead = orphanSamples.slice(0, 3).join('、') || '无可修改样例'
+    const scope = orphanActionable !== undefined ? '可修改组件 actionable' : '全局计数 fallback（旧快照）'
+    candidates.push({ kind: 'orphan-files', weight: orphans / ARCH_ORPHAN_FILES, target: orphanSample,
+      symptom: `${orphans} 个源码文件在可修改组件内既不是入口、也没有被同组件任何文件引用（线 ${ARCH_ORPHAN_FILES}，${scope}）：孤儿文件只增不减，先清样例点名的文件。`,
+      evidence: `架构快照 ${snapshot.at}（${week}）：arch.orphanFiles actionable=${orphans}（全局观测=${orphanGlobal}，阈值 ${ARCH_ORPHAN_FILES}，${scope}），样例 ${lead}`,
+      expectedDelta: `可修改组件孤儿文件 ${orphans} → 0（先清样例点名的文件）`, baseline: { 'arch.orphanFiles': orphans },
+      axis: 'anti_bloat', proposalKind: 'code_prune', targetComponent: orphanOwner.name,
+      repoClass: orphanOwner.repoClass,
       savings: { kind: 'count', metric: 'arch.orphanFiles', from: orphans, to: 0, amount: orphans }, overLine: orphans / ARCH_ORPHAN_FILES })
   }
   const unused = snapshot.unusedBundles ?? 0
@@ -483,15 +494,15 @@ const perfOverhead: RsiRule = { id: 'perf.overhead', run(context) {
   return out
 } }
 
-/** 维3 蜂群异常回收门禁：回收重试越线时单独立项（同批续跑提醒由 swarm.efficiency 让开，不重复开单）。 */
+/** 维3 蜂群异常回收门禁：当天回收重派增量越线时单独立项（同批续跑提醒由 swarm.efficiency 让开，不重复开单）。 */
 const swarmReclaims: RsiRule = { id: 'swarm.reclaims', run(context) {
   const reclaims = newest(context, 'swarm.reclaims')
   if (reclaims.value < SWARM_RECLAIMS_HOTSPOT) return []
   return [{ fingerprint: 'reclaims:swarm',
     target: '蜂群调度器的重试回收（src/swarm/scheduler.ts 的 retries、src/executor/dsh.ts 的唤醒与恢复）',
-    hypothesis: `看板调度器累计回收重试 ${reclaims.value} 次（线 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}）：席位被反复回收重派，先查中断与重启的根因再谈派发策略。`,
-    evidence: `近 ${RULE_WINDOW_DAYS} 日 swarm.reclaims=${reclaims.value}（阈值 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}）`,
-    expectedDelta: `swarm.reclaims ${reclaims.value} → ≤${SWARM_RECLAIMS_HOTSPOT - 1}`, risk: 'low',
+    hypothesis: `当日调度器回收重派增量 ${reclaims.value} 次（线 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}，按 scheduler retries 游标差分）：席位被反复回收重派，先查中断与重启的根因再谈派发策略。`,
+    evidence: `当日 swarm.reclaims 增量=${reclaims.value}（阈值 ${SWARM_RECLAIMS_HOTSPOT}，取自 ${reclaims.day}；口径=当日 scheduler retries 游标差分，首次观测只建基线不计历史存量）`,
+    expectedDelta: `当日 swarm.reclaims 增量 ${reclaims.value} → ≤${SWARM_RECLAIMS_HOTSPOT - 1}`, risk: 'low',
     baselineMetrics: { 'swarm.reclaims': reclaims.value }, axis: 'flow_waste', proposalKind: 'flow_fix',
     targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
     savings: { kind: 'count', metric: 'swarm.reclaims', from: reclaims.value, to: 0, amount: reclaims.value },
@@ -500,13 +511,17 @@ const swarmReclaims: RsiRule = { id: 'swarm.reclaims', run(context) {
 
 /** 静态上下文冷面（anti_bloat）：已注入提示词却近窗口零调用的工具 / 技能，用 KV 里的 Top 名称点名最该裁的。 */
 const surfaceCold: RsiRule = { id: 'surface.cold', run(context) {
+  // Coverage boundary: live sessions only, cursor-incremental, MAINTENANCE_EVENT_CAP=500 per round; MCP tool-result
+  // events are captured by normalization but may be missed when sessions are offline or capped.
+  if (context.surface?.coverageInsufficient) return []
+  const coverageNote = context.surface?.coverageNote ?? '覆盖边界：仅扫描 live sessions、cursor 增量、每轮 cap 500，可能漏计 MCP 或离线 session 调用；surfaceCalls 为持久 last-call 表（跨轮累积）'
   const tools = newest(context, 'surface.zeroCallTools'), skills = newest(context, 'surface.zeroCallSkills')
   const top = (names: readonly string[] | undefined): string => names?.length ? names.join('、') : '（Top 名称见 KV，本轮未记录）'
   const out: RsiRuleOutput[] = []
   if (tools.value >= SURFACE_ZERO_CALL_MIN) out.push({ fingerprint: 'surface:cold-tools',
     target: '工具注册与说明（src/app/tools 的字段 describe 与各角色的注入工具面）',
     hypothesis: `已注入提示词的工具里有 ${tools.value} 个近窗口一次都没被调用（最重的：${top(context.surface?.zeroCallTools)}）：删掉或按需暴露能直接降每轮固定税。`,
-    evidence: `近 ${RULE_WINDOW_DAYS} 日 surface.zeroCallTools=${tools.value}（取自 ${tools.day}），零调用窗口 ${context.surface?.windowDays ?? '见 KV'} 天，Top：${top(context.surface?.zeroCallTools)}`,
+    evidence: `近 ${RULE_WINDOW_DAYS} 日 surface.zeroCallTools=${tools.value}（取自 ${tools.day}），零调用窗口 ${context.surface?.windowDays ?? '见 KV'} 天，Top：${top(context.surface?.zeroCallTools)}。${coverageNote}`,
     expectedDelta: `surface.zeroCallTools ${tools.value} → 0（先裁最重的几个）`, risk: 'low',
     baselineMetrics: { 'surface.zeroCallTools': tools.value }, axis: 'anti_bloat', proposalKind: 'code_prune',
     targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',
@@ -515,7 +530,7 @@ const surfaceCold: RsiRule = { id: 'surface.cold', run(context) {
   if (skills.value >= SURFACE_ZERO_CALL_MIN) out.push({ fingerprint: 'surface:cold-skills',
     target: '内置技能注册行（src/app/skill-files.ts 的 bundledSkills 与 SKILL_PREFIX）',
     hypothesis: `已注入提示词的技能里有 ${skills.value} 个近窗口一次都没被调用（最重的：${top(context.surface?.zeroCallSkills)}）：按需加载或删掉冷技能能省注册行与误触发。`,
-    evidence: `近 ${RULE_WINDOW_DAYS} 日 surface.zeroCallSkills=${skills.value}（取自 ${skills.day}），零调用窗口 ${context.surface?.windowDays ?? '见 KV'} 天，Top：${top(context.surface?.zeroCallSkills)}`,
+    evidence: `近 ${RULE_WINDOW_DAYS} 日 surface.zeroCallSkills=${skills.value}（取自 ${skills.day}），零调用窗口 ${context.surface?.windowDays ?? '见 KV'} 天，Top：${top(context.surface?.zeroCallSkills)}。${coverageNote}`,
     expectedDelta: `surface.zeroCallSkills ${skills.value} → 0（先裁最重的几个）`, risk: 'low',
     baselineMetrics: { 'surface.zeroCallSkills': skills.value }, axis: 'anti_bloat', proposalKind: 'code_prune',
     targetComponent: KERNEL_COMPONENT, repoClass: 'own_public',

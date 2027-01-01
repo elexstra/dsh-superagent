@@ -167,6 +167,15 @@ export interface ArchitectureSnapshot {
   /** Source files a component's entries and configs do not point at and no other file imports. */
   orphanFiles?: number
   orphanFileSamples?: string[]
+  /**
+   * Actionable subtraction readings: only components whose `repoClass` is modifiable (`own_public` / `local_bundle` /
+   * `upstream_pr_eligible`) are counted and sampled. The global `deadExports` / `orphanFiles` fields remain the full
+   * observation panorama (including third-party read-only components). Old snapshots may lack these fields.
+   */
+  actionableDeadExports?: number
+  actionableDeadExportSamples?: { file: string; symbol: string }[]
+  actionableOrphanFiles?: number
+  actionableOrphanFileSamples?: string[]
   /** Subdirectories of the configured bundle archive that the installed profile does not mount (never deleted). */
   unusedBundles?: number
   unusedBundleSamples?: string[]
@@ -216,6 +225,20 @@ export interface MaintenanceSurface {
   zeroCallSkills: string[]
   tools: number
   skills: number
+  /** Coverage is insufficient to treat zero-call as strong evidence (first baseline / thin event window). */
+  coverageInsufficient?: boolean
+  /** Human-readable coverage note (scan boundaries / possible misses). */
+  coverageNote?: string
+}
+
+/** Per-scheduler cumulative swarm retry totals cursor: used to compute per-day reclaim deltas. */
+export interface SwarmReclaimCursor {
+  /** ISO day this baseline belongs to. */
+  date: string
+  /** Per-scheduler cumulative retry total at the start of `date` (or at first observation). */
+  baselines: Record<string, number>
+  /** Last observed per-scheduler cumulative retry total (carried across days to seed next day's baseline). */
+  totals: Record<string, number>
 }
 
 /** One attention contract a front-hall turn settled; its non-human assistant reply Trigger is bound at turn/end. */
@@ -292,7 +315,9 @@ export const KV = {
     /** The last call time per tool and skill name, for the zero-call surface reading (see `SurfaceCalls`). */
     surfaceCalls: record<SurfaceCalls>('maintenance-surface-calls'),
     /** The injected tools and skills with no call in the window, heaviest first (see `MaintenanceSurface`). */
-    surface: record<MaintenanceSurface>('maintenance-surface') },
+    surface: record<MaintenanceSurface>('maintenance-surface'),
+    /** Per-scheduler cumulative retry totals baseline/cursor for per-day swarm.reclaims delta. */
+    swarmReclaimCursor: record<SwarmReclaimCursor>('maintenance-swarm-reclaim-cursor') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

@@ -189,17 +189,20 @@ describe('static surface: tools and skills the event stream never calls', () => 
   })
 
   it('counts the injected names with no call in the window and stores the Top names in KV', async () => {
-    const events = [result(1, 'hot-tool', NOW), skill(2, 'hot-skill', NOW)]
+    const earlier = new Date(Date.parse(NOW) - 2 * DAY).toISOString()
+    const events = [result(1, 'hot-tool', NOW), skill(2, 'hot-skill', NOW), result(9, 'hot-tool', earlier)]
     const row = await dailyMetrics(store, at(NOW), { tickets: [], tax: measure, events })
     expect(row.metrics['surface.zeroCallTools']).toBe(1)
     expect(row.metrics['surface.zeroCallSkills']).toBe(1)
-    const surface = store.get<{ windowDays: number; tools: number; skills: number; zeroCallTools: string[]; zeroCallSkills: string[]; at: string }>(KV.maintenance.surface)!
+    const surface = store.get<{ windowDays: number; tools: number; skills: number; zeroCallTools: string[]; zeroCallSkills: string[]; at: string; coverageInsufficient?: boolean; coverageNote?: string }>(KV.maintenance.surface)!
     expect(surface.windowDays).toBe(SURFACE_ZERO_CALL_DAYS)
     expect(surface.tools).toBe(2)
     expect(surface.skills).toBe(2)
     expect(surface.zeroCallTools).toEqual(['cold-tool'])
     expect(surface.zeroCallSkills).toEqual(['cold-skill'])
     expect(surface.at).toBe(NOW)
+    expect(surface.coverageInsufficient).toBe(false)
+    expect(surface.coverageNote).toContain('可能漏计 MCP 或离线 session 调用')
   })
 
   it('treats a call inside the window as used and one older than the window as unused', async () => {
@@ -215,11 +218,14 @@ describe('static surface: tools and skills the event stream never calls', () => 
 
   it('keeps only the heaviest Top names and counts every cold one', async () => {
     const tools = Array.from({ length: SURFACE_TOP + 3 }, (_, index) => `cold-${String(index).padStart(2, '0')}`)
-    const row = await dailyMetrics(store, at(NOW), { tickets: [], tax: () => measured({ orchestrator: { tools } }), events: [] })
+    const earlier = new Date(Date.parse(NOW) - 2 * DAY).toISOString()
+    const events = [result(1, 'other-tool', NOW), result(2, 'other-tool', earlier)]
+    const row = await dailyMetrics(store, at(NOW), { tickets: [], tax: () => measured({ orchestrator: { tools } }), events })
     expect(row.metrics['surface.zeroCallTools']).toBe(SURFACE_TOP + 3)
-    const surface = store.get<{ zeroCallTools: string[]; tools: number }>(KV.maintenance.surface)!
+    const surface = store.get<{ zeroCallTools: string[]; tools: number; coverageInsufficient?: boolean }>(KV.maintenance.surface)!
     expect(surface.tools).toBe(SURFACE_TOP + 3)
     expect(surface.zeroCallTools).toEqual(tools.slice(0, SURFACE_TOP))
+    expect(surface.coverageInsufficient).toBe(false)
   })
 
   it('writes no surface reading without an event source or without names', async () => {
@@ -232,7 +238,8 @@ describe('static surface: tools and skills the event stream never calls', () => 
   })
 
   it('folds the same stream idempotently and clears the keys once everything is called', async () => {
-    const events = [result(1, 'hot-tool', NOW), skill(2, 'hot-skill', NOW)]
+    const earlier = new Date(Date.parse(NOW) - 2 * DAY).toISOString()
+    const events = [result(1, 'hot-tool', NOW), skill(2, 'hot-skill', NOW), result(90, 'hot-tool', earlier)]
     const first = await recordMetrics(store, at(NOW), { tax: measure, events })
     expect(first.metrics['surface.zeroCallTools']).toBe(1)
     expect(first.metrics['surface.zeroCallSkills']).toBe(1)
@@ -246,6 +253,27 @@ describe('static surface: tools and skills the event stream never calls', () => 
     expect(third.metrics['surface.zeroCallTools']).toBeUndefined()
     expect(third.metrics['surface.zeroCallSkills']).toBeUndefined()
     expect(store.get<{ zeroCallTools: string[]; zeroCallSkills: string[] }>(KV.maintenance.surface)!.zeroCallTools).toEqual([])
+  })
+
+  it('withholds zero-call metrics on first baseline when event coverage is under 1 day (insufficient baseline)', async () => {
+    // First establishment (no stored surfaceCalls) + events span 0ms => coverage insufficient.
+    const events = [result(1, 'hot-tool', NOW), skill(2, 'hot-skill', NOW)]
+    const row = await dailyMetrics(store, at(NOW), { tickets: [], tax: measure, events })
+    expect(row.metrics['surface.zeroCallTools']).toBeUndefined()
+    expect(row.metrics['surface.zeroCallSkills']).toBeUndefined()
+    const surface = store.get<{ coverageInsufficient?: boolean; coverageNote?: string; zeroCallTools: string[] }>(KV.maintenance.surface)!
+    expect(surface.coverageInsufficient).toBe(true)
+    expect(surface.coverageNote).toContain('覆盖不足')
+    expect(surface.coverageNote).toContain('MCP')
+    // But the last-call table is still accumulated for future rounds.
+    const calls = store.get<{ tools: Record<string, string> }>(KV.maintenance.surfaceCalls)!
+    expect(calls.tools['hot-tool']).toBe(NOW)
+    // Once baseline exists and coverage is sufficient, zero-call becomes reportable.
+    const later = new Date(Date.parse(NOW) + 2 * DAY).toISOString()
+    const row2 = await dailyMetrics(store, new Date(later), { tickets: [], tax: measure,
+      events: [...events, result(3, 'hot-tool', later)] })
+    expect(row2.metrics['surface.zeroCallTools']).toBe(1)
+    expect(store.get<{ coverageInsufficient?: boolean }>(KV.maintenance.surface)!.coverageInsufficient).toBe(false)
   })
 })
 

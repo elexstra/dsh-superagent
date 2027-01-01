@@ -153,7 +153,7 @@ export const PERF_ROUND_SAMPLES_MAX = 128
 export const SURFACE_ZERO_CALL_DAYS = 30
 export const SURFACE_TOP = 8
 /**
- * 维3 蜂群异常回收门禁（Stage B 的规则读它）：调度器状态里一单的重试回收次数（跨看板累加）到这条线就立项查根因。
+ * 维3 蜂群异常回收门禁（Stage B 的规则读它）：当日调度器回收重派增量（按 scheduler retries 游标差分、跨看板累加）到这条线就立项查根因。
  * 续跑提醒热点线 `SWARM_NUDGE_HOTSPOT`（3）管的是一张看板的催促次数；重试回收是更重的浪费（一次回收 = 一次
  * 被打断/重启的重来），线取高一个量级（10）。只有阈值定义在这里，规则不在这里。
  */

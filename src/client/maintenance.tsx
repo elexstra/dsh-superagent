@@ -34,6 +34,15 @@ const SETTLED_PROPOSAL: ReadonlySet<MaintenanceProposalStatus> = new Set(['verif
   'verified_flat', 'verified_inconclusive', 'dismissed'])
 /** Assessment states still in flight: everything else (quiet windows, verdicts, closures) is settled history. */
 const ACTIVE_ASSESSMENT: ReadonlySet<MaintenanceRsiBatch['status']> = new Set(['pending_main_review', 'approved', 'dispatched'])
+/**
+ * 四主轴的展示顺序，与服务端 `MAINTENANCE_AXES` 同序（面板测试断言两者一致）。这里只是展示顺序，指标所属维度与
+ * 分组仍只读服务端投影（`telemetry.dimensions` 与 `data.axes`），客户端不另建第二份分组表。
+ */
+const AXIS_ORDER = ['anti_bloat', 'perf_cost', 'flow_waste', 'external_conversion'] as const
+type AxisKey = typeof AXIS_ORDER[number]
+type AxisView = NonNullable<MaintenanceView['axes']>[number]
+type ComponentsView = NonNullable<MaintenanceView['components']>
+type SurfaceView = NonNullable<MaintenanceView['surface']>
 /** 契约信箱的投影类型直接从视图契约推出，面板不另立一套定义。 */
 type ContractInboxView = NonNullable<MaintenanceView['contracts']>
 type ContractGroupView = ContractInboxView['groups'][number]
@@ -547,6 +556,17 @@ function MaintenanceTickets({ tickets, reload, onMore }: {
   </Section>
 }
 
+/** 一条结构化减负目标的展示文本：指标 · 现值 → 目标 · 减负量（中文单位）。 */
+const savingText = (t: T, savings: NonNullable<MaintenanceProposal['savings']>): string =>
+  [savings.metric, `${savings.from} → ${savings.to}`,
+    t('maintenanceSavingsAmount', { amount: savings.amount, unit: t(`maintenanceSavingKind.${savings.kind}`) })]
+    .filter((part): part is string => part !== undefined && part !== '').join(' · ')
+
+/** 一条结案依据的展示文本：依据来源 · 复核实测/说明 · 净删行（有则写）。 */
+const closureText = (t: T, closure: NonNullable<MaintenanceProposal['closure']>): string =>
+  [t(`maintenanceClosureBasis.${closure.basis}`), closure.note,
+    ...closure.prunedLines === undefined ? [] : [t('maintenanceClosurePruned', { lines: closure.prunedLines })]].join(' · ')
+
 function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; reload: () => Promise<void> }) {
   const { t, call } = usePanel()
   const dispatch = useAction(() => call('POST maintenance/proposals/:id/dispatch', { id: proposal.proposalId }), { reload })
@@ -555,6 +575,27 @@ function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; rel
   const settled = SETTLED_PROPOSAL.has(proposal.status)
   // Its ticket already completed, but the observation window is still running: the card says so instead of reading as done.
   const observing = (proposal.status === 'sent' || proposal.status === 'accepted') && proposal.ticketOutcome === 'completed'
+  // 新增的轴、类型、组件、减负目标与结案依据都是可选字段：老记录缺哪个就省哪行，不补默认值。
+  const rows: [string, ReactNode][] = [
+    [t('maintenanceHypothesis'), proposal.hypothesis], [t('maintenanceEvidence'), proposal.evidence],
+    [t('maintenanceExpectedDelta'), proposal.expectedDelta],
+    ...proposal.priorityScore === undefined ? [] : [[t('maintenancePriority'),
+      <span className="dt-mono">{String(proposal.priorityScore)}</span>] as [string, ReactNode]],
+    ...proposal.proposalKind === undefined ? [] : [[t('maintenanceProposalKind'),
+      `${t(`maintenanceProposalKind.${proposal.proposalKind}`)}（${proposal.proposalKind}）`] as [string, ReactNode]],
+    ...proposal.targetComponent === undefined ? [] : [[t('maintenanceTargetComponent'),
+      <span className="dt-mono">{proposal.targetComponent}</span>] as [string, ReactNode]],
+    ...proposal.repoClass === undefined ? [] : [[t('maintenanceRepoClass'),
+      `${t(`maintenanceRepoClass.${proposal.repoClass}`)}（${proposal.repoClass}）`] as [string, ReactNode]],
+    ...proposal.savings === undefined ? [] : [[t('maintenanceSavings'),
+      <span className="dt-mono">{savingText(t, proposal.savings)}</span>] as [string, ReactNode]],
+    ...proposal.source === undefined ? [] : [[t('maintenanceSource'),
+      <span className="dt-mono">{proposal.source}</span>] as [string, ReactNode]],
+    ...proposal.cleanup === undefined ? [] : [[t('maintenanceCleanup'), proposal.cleanup] as [string, ReactNode]],
+    ...proposal.closure === undefined ? [] : [[t('maintenanceClosure'), closureText(t, proposal.closure)] as [string, ReactNode]],
+    ...proposal.settledReason === undefined ? [] : [[t('maintenanceSettledReason'),
+      <span className="dt-mono">{proposal.settledReason}</span>] as [string, ReactNode]],
+  ]
   return <li className="dt-card">
     <div className="dt-card-head">
       <div className="dt-row-main">
@@ -564,12 +605,12 @@ function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; rel
           {proposal.withdrawn && <Tag tone="neutral">{t('maintenanceProposalWithdrawn')}</Tag>}
           {proposal.overruled && <Tag tone="warning">{t('maintenanceProposalOverruled', { status: t(`maintenanceProposalStatus.${proposal.overruled.status}`) })}</Tag>}
           <Tag tone={proposal.risk === 'high' ? 'danger' : 'neutral'}>{t(`maintenanceRisk.${proposal.risk}`)}</Tag>
+          {proposal.priorityScore !== undefined && <span className="dt-hint" aria-label={t('maintenancePriority')}>{`P${proposal.priorityScore}`}</span>}
         </div>
       </div>
     </div>
     {observing && <ObservingNote since={proposal.appliedAt} until={proposal.windowEnd} />}
-    <KeyValues rows={[[t('maintenanceHypothesis'), proposal.hypothesis], [t('maintenanceEvidence'), proposal.evidence],
-      [t('maintenanceExpectedDelta'), proposal.expectedDelta]]} />
+    <KeyValues rows={rows} />
     {!settled && <div className="dt-actions">
       {proposal.status === 'draft' && <Button variant="outline" size="sm" icon={<Icon name="pull" size={14} />}
         disabled={dispatch.busy} onClick={() => { void dispatch.run() }}>{t('maintenanceDispatch')}</Button>}
@@ -579,14 +620,13 @@ function ProposalCard({ proposal, reload }: { proposal: MaintenanceProposal; rel
   </li>
 }
 
-/** The proposal list: active and observing cards first, settled ones folded behind a button. */
-function Proposals({ proposals, reload }: { proposals: MaintenanceProposal[]; reload: () => Promise<void> }) {
+/** 一组提案的卡片：活跃与观察中在前，已完结折在按钮后（每组各管自己的折叠状态）。 */
+function ProposalCards({ proposals, reload }: { proposals: MaintenanceProposal[]; reload: () => Promise<void> }) {
   const { t } = usePanel()
   const [historyOpen, setHistoryOpen] = useState(false)
   const active = proposals.filter(proposal => !SETTLED_PROPOSAL.has(proposal.status))
   const history = proposals.filter(proposal => SETTLED_PROPOSAL.has(proposal.status))
-  return <Section title={t('maintenanceProposals')} count={proposals.length}>
-    {!proposals.length && <Hint>{t('maintenanceProposalsEmpty')}</Hint>}
+  return <>
     {active.length > 0 && <>
       <Hint>{t('maintenanceActiveGroup')}</Hint>
       <ul className="dt-list dt-cards">{active.map(proposal => <ProposalCard key={proposal.proposalId}
@@ -599,6 +639,122 @@ function Proposals({ proposals, reload }: { proposals: MaintenanceProposal[]; re
       {historyOpen && <ul className="dt-list dt-cards">{history.map(proposal => <ProposalCard key={proposal.proposalId}
         proposal={proposal} reload={reload} />)}</ul>}
     </>}
+  </>
+}
+
+/**
+ * The proposal list grouped by the four stable axes (their order mirrors the server's `MAINTENANCE_AXES`): each group
+ * shows its axis name and key, and the proposals of that axis keep the active/observing-first, history-folded layout.
+ * A proposal without an axis (a record written before the axes existed) lands in the unclassified group, never dropped.
+ */
+function Proposals({ proposals, reload }: { proposals: MaintenanceProposal[]; reload: () => Promise<void> }) {
+  const { t } = usePanel()
+  const groups: { axis?: AxisKey; items: MaintenanceProposal[] }[] = [
+    ...AXIS_ORDER.map(axis => ({ axis, items: proposals.filter(proposal => proposal.axis === axis) })),
+    { items: proposals.filter(proposal => proposal.axis === undefined) },
+  ]
+  const shown = groups.filter(group => group.items.length > 0)
+  return <Section title={t('maintenanceProposals')} count={proposals.length}>
+    {!proposals.length && <Hint>{t('maintenanceProposalsEmpty')}</Hint>}
+    {shown.map(group => <div key={group.axis ?? 'unclassified'}>
+      <div className="dt-subhead">
+        <h3 className="dt-section-title">{group.axis === undefined ? t('maintenanceAxisUnclassified') : t(`maintenanceAxis.${group.axis}`)}</h3>
+        {group.axis !== undefined && <span className="dt-mono dt-hint">{group.axis}</span>}
+        <span className="dt-count">{group.items.length}</span>
+      </div>
+      <ProposalCards proposals={group.items} reload={reload} />
+    </div>)}
+  </Section>
+}
+
+/**
+ * 四主轴罗盘：每个轴一张卡，读服务端 `data.axes` 投影（轴键、提案数、未结数、已验收益/退化与红线）；投影缺失时
+ * 按提案的 `axis` 就地兜底聚合，连提案都没有时四张零值卡照常给出顺序，绝不崩。
+ */
+function AxisCompass({ axes, proposals }: { axes?: AxisView[]; proposals: MaintenanceProposal[] }) {
+  const { t } = usePanel()
+  const derived: AxisView[] = AXIS_ORDER.map(axis => {
+    const mine = proposals.filter(proposal => proposal.axis === axis)
+    const open = mine.filter(proposal => !SETTLED_PROPOSAL.has(proposal.status))
+    return { axis, proposals: mine.length, open: open.length,
+      verifiedGain: mine.filter(proposal => proposal.status === 'verified_gain').length,
+      verifiedRegress: mine.filter(proposal => proposal.status === 'verified_regress').length,
+      redLines: [...open].sort((left, right) => (right.priorityScore ?? 0) - (left.priorityScore ?? 0))
+        .slice(0, 5).map(proposal => ({ fingerprint: proposal.fingerprint,
+          ...proposal.priorityScore === undefined ? {} : { priorityScore: proposal.priorityScore },
+          ...proposal.targetComponent === undefined ? {} : { targetComponent: proposal.targetComponent }, risk: proposal.risk })) }
+  })
+  const shown = axes?.length ? [...axes].sort((left, right) => AXIS_ORDER.indexOf(left.axis) - AXIS_ORDER.indexOf(right.axis)) : derived
+  return <Section title={t('maintenanceAxes')} hint={t('maintenanceAxesHint')}>
+    <ul className="dt-list">{shown.map(item => <li key={item.axis} className="dt-row">
+      <div className="dt-row-main">
+        <div className="dt-row-title">
+          <span className="dt-card-title">{t(`maintenanceAxis.${item.axis}`)}</span>
+          <Tag tone="quiet">{item.axis}</Tag>
+          <Tag tone={item.open > 0 ? 'warning' : 'neutral'}>{t('maintenanceAxisCounts', { proposals: item.proposals, open: item.open })}</Tag>
+          <Tag tone="success">{t('maintenanceAxisGain', { count: item.verifiedGain })}</Tag>
+          <Tag tone={item.verifiedRegress > 0 ? 'danger' : 'neutral'}>{t('maintenanceAxisRegress', { count: item.verifiedRegress })}</Tag>
+        </div>
+        <div className="dt-row-meta">
+          {item.redLines.length
+            ? <span className="dt-mono">{t('maintenanceAxisRedLines')}：{item.redLines.map(line => line.priorityScore === undefined
+              ? line.fingerprint : `${line.fingerprint}（${line.priorityScore}）`).join('、')}</span>
+            : <span>{t('maintenanceAxisNoRedLines')}</span>}
+        </div>
+      </div>
+    </li>)}</ul>
+  </Section>
+}
+
+/** 组件健康概览（读 `data.components`）：总量、减法合计、Top 组件表与样例；无快照时整区不渲染。 */
+function ComponentHealth({ components }: { components: ComponentsView }) {
+  const { t } = usePanel()
+  return <Section title={t('maintenanceComponents')} hint={t('maintenanceComponentsHint')} count={components.total}>
+    <div className="dt-row-meta">
+      <LabelValue label={t('maintenanceComponentsTotal')} value={String(components.total)} />
+      <LabelValue label={t('maintenanceDeadExports')} value={String(components.deadExports)} />
+      <LabelValue label={t('maintenanceOrphanFiles')} value={String(components.orphanFiles)} />
+      {components.unusedBundles !== undefined && <LabelValue label={t('maintenanceUnusedBundles')} value={String(components.unusedBundles)} />}
+      {components.netLineDelta !== undefined && <LabelValue label={t('maintenanceNetLineDelta')} value={String(components.netLineDelta)} />}
+      {components.truncated && <Tag tone="warning">{t('maintenanceTruncated')}</Tag>}
+    </div>
+    {components.items.length ? <table className="dt-table">
+      <thead><tr>
+        <th>{t('maintenanceComponentName')}</th><th>{t('maintenanceRepoClass')}</th><th>{t('maintenanceComponentFiles')}</th>
+        <th>{t('maintenanceComponentLines')}</th><th>{t('maintenanceMaxModuleLines')}</th>
+        <th>{t('maintenanceDeadExports')}</th><th>{t('maintenanceOrphanFiles')}</th>
+      </tr></thead>
+      <tbody>{components.items.map(item => <tr key={item.name}>
+        <td className="dt-mono">{item.name}</td>
+        <td>{t(`maintenanceRepoClass.${item.repoClass}`)}</td>
+        <td>{item.files}</td><td>{item.lines}</td><td>{item.maxModuleLines}</td>
+        <td>{item.deadExports}</td><td>{item.orphanFiles}</td>
+      </tr>)}</tbody>
+    </table> : <Hint>{t('maintenanceComponentsEmpty')}</Hint>}
+    {components.deadExportSamples?.length ? <KeyValues rows={[[t('maintenanceDeadExportSamples'),
+      <span className="dt-mono">{components.deadExportSamples.map(sample => `${sample.file}:${sample.symbol}`).join('、')}</span>]]} /> : null}
+    {components.orphanFileSamples?.length ? <KeyValues rows={[[t('maintenanceOrphanFileSamples'),
+      <span className="dt-mono">{components.orphanFileSamples.join('、')}</span>]]} /> : null}
+    {components.unusedBundleSamples?.length ? <KeyValues rows={[[t('maintenanceUnusedBundleSamples'),
+      <span className="dt-mono">{components.unusedBundleSamples.join('、')}</span>]]} /> : null}
+  </Section>
+}
+
+/** 静态上下文冷面（读 `data.surface`）：窗口天数、注入总数与零调用 Top 名单；无记录时整区不渲染。 */
+function SurfaceCold({ surface }: { surface: SurfaceView }) {
+  const { t } = usePanel()
+  return <Section title={t('maintenanceSurface')} hint={t('maintenanceSurfaceHint')}>
+    <div className="dt-row-meta">
+      <LabelValue label={t('maintenanceSurfaceWindow')} value={t('maintenanceSurfaceWindowDays', { days: surface.windowDays })} />
+      <LabelValue label={t('maintenanceSurfaceTools')} value={String(surface.tools)} />
+      <LabelValue label={t('maintenanceSurfaceSkills')} value={String(surface.skills)} />
+    </div>
+    <KeyValues rows={[
+      [t('maintenanceZeroCallTools'), surface.zeroCallTools.length
+        ? <span className="dt-mono">{surface.zeroCallTools.join('、')}</span> : t('empty')],
+      [t('maintenanceZeroCallSkills'), surface.zeroCallSkills.length
+        ? <span className="dt-mono">{surface.zeroCallSkills.join('、')}</span> : t('empty')],
+    ]} />
   </Section>
 }
 
@@ -710,8 +866,11 @@ export function MaintenancePage({ tab, id }: { tab: MaintenanceTab; id?: string 
     </>}
     {tab === 'tickets' && <MaintenanceTickets tickets={data.tickets} reload={reload} onMore={() => setLimit(limit + 20)} />}
     {tab === 'rsi' && <>
+      <AxisCompass axes={data.axes} proposals={data.proposals} />
       <Assessments assessments={data.rsiBatches ?? []} />
       <Proposals proposals={data.proposals} reload={reload} />
+      {data.components && <ComponentHealth components={data.components} />}
+      {data.surface && <SurfaceCold surface={data.surface} />}
       <Dimensions dimensions={data.telemetry.dimensions ?? []} />
       <Telemetry telemetry={data.telemetry} />
     </>}

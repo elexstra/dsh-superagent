@@ -45,7 +45,7 @@
 - `src/app`：Store 的维护记录（巡检单、指标日、RSI 评估单与提案，各有保留上限）、Sessions（`relay`、`executorSessions`、`liveSessions`）、设置与视图宿主。
 - `src/kv.ts`：调度锚点 `maintenance.schedule`、RSI 节拍 `maintenance.rsiCycle`（上次评估时间、批号、待合并队列与已完成工单标记）、突增防抖 `maintenance.spike`、遥测事件游标 `maintenance.metricCursor`、架构周快照 `maintenance.architecture`（`ArchitectureSnapshot`），错配账本与冷却（`maintenance.mismatch`、`maintenance.cooldown`、`maintenance.proposalCooldown`）、历史表探针的水位线（`maintenance.watermark:<probeId>`），以及性能与冷面读数：当日慢轮样本与最近一轮阶段耗时 `maintenance.perf`、最近启动/热重载耗时 `maintenance.reload`、工具/技能最近调用时间 `maintenance.surfaceCalls` 与零调用 Top 名称 `maintenance.surface`。
 - `src/swarm`：看板事件流与调度器状态（`KV.swarm`），写域重叠判据 `overlapsAny`。
-- 面板：`src/app/views/maintenance.ts`（投影）与 `src/client/maintenance.tsx`（页面）。
+- 面板：`src/app/views/maintenance.ts`（投影）与 `src/client/maintenance.tsx`（页面）。RSI 子页读 `data.axes` 画四主轴罗盘（轴顺序与 `MAINTENANCE_AXES` 同序，缺失时按提案 `axis` 兜底聚合，无 `axis` 的旧记录归「未分类」不丢；提案按轴分组并保留活跃/观察中与已完结折叠），提案卡展示 `priorityScore`、`proposalKind`、`targetComponent`、`repoClass`、`savings`、`source`、`cleanup`、`closure` 与 `settledReason`（全可选，缺字段省略）；读 `data.components` 画组件健康概览（无快照不渲染）、读 `data.surface` 画静态上下文冷面（无记录省略）；维7 新指标只经 `telemetry.dimensions` 展示，客户端不另建分组表。
 
 ## 关键约定
 

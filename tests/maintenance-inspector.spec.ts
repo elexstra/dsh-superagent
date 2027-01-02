@@ -361,6 +361,24 @@ describe('inspection probes', () => {
     expect(await resends()).toEqual([`channel:decision-resend:t1:${P}`, `channel:decision-resend:t2:${Q}`])
   })
 
+  it('channel: reports one ticket\'s close request and close-reminder resend under the same timestamp', async () => {
+    const P = '2026-12-19T10:00:00.000Z'
+    const delivered = (id: string, at: string): void => store.set(KV.runtime.decisionDelivered(id), at)
+    const resends = async (): Promise<string[]> => of(await inspect(deps()), 'channel')
+      .filter(item => item.probeId === 'channel.decision-resend' && item.severity === 'mismatch').map(item => item.fingerprint).sort()
+    // close-request 已送达，随后同一 pendingClose.proposedAt 的 close-reminder 又送达：旧正则/配对不含 close-reminder 时漏检。
+    store.tickets.save(ticket('t-remind', { ended: undefined, followups: ['收尾 A'] }))
+    delivered(`close-request:t-remind:${P}`, '2026-12-19T10:00:01.000Z')
+    delivered(`close-reminder:t-remind:${P}`, '2026-12-19T10:02:00.000Z')
+    const [hit] = of(await inspect(deps()), 'channel').filter(item => item.probeId === 'channel.decision-resend')
+    expect(hit).toMatchObject({ severity: 'mismatch', fingerprint: `channel:decision-resend:t-remind:${P}` })
+    expect(hit!.evidence).toContain(`close-request:t-remind:${P}`)
+    expect(hit!.evidence).toContain(`close-reminder:t-remind:${P}`)
+    // 只有 close-reminder 自身（没有对应 close-request）不构成“close-request 后重发”。
+    delivered(`close-reminder:t-remind-only:${P}`, '2026-12-19T10:03:00.000Z')
+    expect(await resends()).toEqual([`channel:decision-resend:t-remind:${P}`])
+  })
+
   // 交付记录不可变：同一 (工单, 时间戳) 报过一次，账本里的维修单结束之后不再重报（与 channel.injected-block 同一做法）。
   it('channel: keeps a resent decision reported while its repair is live and stops after it ends', async () => {
     const P = '2026-12-19T10:00:00.000Z'

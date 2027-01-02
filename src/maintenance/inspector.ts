@@ -462,15 +462,17 @@ const channelDoubleSend: Probe = { id: 'channel.double-send', category: 'channel
  * The request-id shapes that name one ticket event: `<kind>:<ticket>:<at>`, where `at` is the ISO time the event
  * happened (see `closeRequestDecision`, `followupDecision` and `verifyDecision` in app/notices.ts).
  */
-const TICKET_DECISION_ID = /^(close-request|followups|verify):(.*):(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)$/
+const TICKET_DECISION_ID = /^(close-request|close-reminder|followups|verify):(.*):(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)$/
 /**
  * One ticket's same event announced twice under two decision ids: the review's pre-close went out as a
- * `close-request` decision, and after the ticket ended the follow-up / verification decision sent the same items again.
+ * `close-request` decision, and after the ticket ended the follow-up / verification decision sent the same items again;
+ * a `close-reminder` re-sent for the same pre-close is the same class (same ticket, same `proposedAt`).
  *
  * Why the timestamp is the identity and no window is guessed: the orchestrator closes a pre-close through
  * `Tickets.close`, which ends the ticket at `pendingClose.at` (core/tickets.ts), the very time the close-request id is
  * built from (`close-request:<ticket>:<proposedAt>`). The end's follow-up and verification ids are built from
- * `ticket.ended.at` (`followups:<ticket>:<at>`, `verify:<ticket>:<at>`), so a resend of the same proposal carries the
+ * `ticket.ended.at` (`followups:<ticket>:<at>`, `verify:<ticket>:<at>`), and a close-reminder reuses the same
+ * `pendingClose.proposedAt` (`close-reminder:<ticket>:<proposedAt>`), so a resend of the same proposal carries the
  * timestamp of its close-request verbatim. Measured 2026-12-22 on a read-only copy of the live store (this ticket's
  * evidence/probe/real-store.log): 27 exact pairs and no pair with a different timestamp; a ticket ended by another
  * path (a pull request, a revoke) has a different `ended.at` and is not paired. A changed follow-up list is a new
@@ -519,7 +521,7 @@ const channelDecisionResend: Probe = { id: 'channel.decision-resend', category: 
         + `ticket.ended.at=${ticket?.ended?.at ?? '无'}，与两条决策 id 的时间戳相同（close 以 pendingClose.at 结束工单）`,
       fingerprint }))
   }
-  return findings.length ? findings : healthy(this, at, `匹配 close-request/followups/verify 的决策记录 ${matched} 条，水位线 ${new Date(since).toISOString()} 之后无同一提议的 close-request 后重发`)
+  return findings.length ? findings : healthy(this, at, `匹配 close-request/close-reminder/followups/verify 的决策记录 ${matched} 条，水位线 ${new Date(since).toISOString()} 之后无同一提议的 close-request 后重发`)
 } }
 
 /**

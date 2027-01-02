@@ -7,14 +7,14 @@
  * - 办完当场截掉（`ticket.*` 事件与 orchestrator_verify/authorize 的结果）：不等 2 秒窗口；
  * - 回合收尾兜底（`turn/end` → `owedDecisions`）：仍欠而箱里/记录里都没有的补一次，同一欠项同一状态不重复。
  */
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { feishu, startRuntime, tagged, type Host } from './fixtures/host.ts'
 import { sleep, waitUntil } from './fixtures/async.ts'
 import { KV } from '../src/kv.ts'
 import type { Ticket } from '../src/core/index.ts'
 
 let h: Host | undefined
-afterEach(async () => { await h?.stop(); h = undefined })
+afterEach(async () => { vi.restoreAllMocks(); await h?.stop(); h = undefined })
 
 /** Deliveries to the main Session, oldest first. */
 const main = (host: Host) => host.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === host.runtime.masterId)
@@ -131,34 +131,53 @@ it('falls back at turn end for an owed decision the inbox never got, once per st
   // 直接写一份预结案：不经过事件，收件箱里没有它（模拟决策在投递前丢掉）。
   h.runtime.store.tickets.save({ ...stored, pendingClose: { at, by: 'review', outcome: 'completed', summary: '交付完成', proposedAt: at },
     reviewState: { state: 'completed', at, summary: '交付完成' } })
+  const requestId = `close-request:${ticket.id}:${at}`
+  const requestMid = h.runtime.sessions.promptedId(requestId)
+  // close-request 送达后默认仍在 inbox（未被主会话消费）：turnEnd 不得误发 reminder。
+  const locate = vi.spyOn(h.runtime.sessions, 'locate').mockResolvedValue({ where: 'inbox' })
   h.deliveries.mockClear()
   turnEnd(h!, 1)
   await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
   expect(sent(h, '待你正式关单')).toHaveLength(1)
   await h.runtime.idle()
-  // 原决策送达后仍未关也没退：下一轮只提醒一次它本身。
+  // 原决策仅送达入队、未消费进 history：不提醒。
   h.deliveries.mockClear()
   turnEnd(h!, 2)
+  await sleep(300)
+  expect(sent(h, '待你正式关单')).toEqual([])
+  // 原决策已被主会话消费进 history（at <= turnEnd 时刻），且仍未关也没退：下一轮只提醒一次它本身。
+  locate.mockImplementation(async (_sid: string, id: string) =>
+    id === requestMid ? { where: 'history', at: Date.parse('2026-12-22T01:00:02.000Z') } : { where: 'none' })
+  h.deliveries.mockClear()
+  turnEnd(h!, 3)
   await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
   expect(sent(h, '待你正式关单')).toHaveLength(1)
   await h.runtime.idle()
   // 已提醒过：同一欠项同一状态不再补。
   h.deliveries.mockClear()
-  turnEnd(h!, 3)
+  turnEnd(h!, 4)
   await sleep(300)
   expect(sent(h, '待你正式关单')).toEqual([])
-  // 状态变了（新的预结案）：新身份，再送一次。
+  // 状态变了（新的预结案）：新身份，再送一次 close-request；新 close-request 未消费则不提醒。
   const again = h.runtime.store.tickets.get(ticket.id)!
-  h.runtime.store.tickets.save({ ...again, pendingClose: { ...again.pendingClose!, at: '2026-12-22T01:05:00.000Z',
-    proposedAt: '2026-12-22T01:05:00.000Z', summary: '又补了一轮收尾' } })
-  turnEnd(h!, 4)
+  const at2 = '2026-12-22T01:05:00.000Z'
+  h.runtime.store.tickets.save({ ...again, pendingClose: { ...again.pendingClose!, at: at2, proposedAt: at2, summary: '又补了一轮收尾' } })
+  const requestId2 = `close-request:${ticket.id}:${at2}`
+  const requestMid2 = h.runtime.sessions.promptedId(requestId2)
+  locate.mockImplementation(async (_sid: string, id: string) => {
+    if (id === requestMid2) return { where: 'inbox' }
+    if (id === requestMid) return { where: 'history', at: Date.parse('2026-12-22T01:00:02.000Z') }
+    return { where: 'none' }
+  })
+  h.deliveries.mockClear()
+  turnEnd(h!, 5)
   await waitUntil(() => sent(h!, '又补了一轮收尾').length === 1, 5000)
   expect(sent(h, '待你正式关单')).toHaveLength(1)
   await h.runtime.idle()
   // 已办（关单）之后：不再补。
   h.runtime.engine.closeTicket(ticket.id)
   h.deliveries.mockClear()
-  turnEnd(h!, 5)
+  turnEnd(h!, 6)
   await sleep(300)
   expect(sent(h, '待你正式关单')).toEqual([])
 })
@@ -223,8 +242,20 @@ it('reminds an unhandled pre-close once at turn end instead of resending its ite
   h.runtime.engine.reviewResult(ticket.id, true, undefined, tagged(['补一条回归测试']))
   await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
   await h.runtime.idle()
+  const requestId = `close-request:${ticket.id}:${h.runtime.store.tickets.get(ticket.id)!.pendingClose!.proposedAt}`
+  const requestMid = h.runtime.sessions.promptedId(requestId)
+  // close-request 仅送达入队、未被主会话消费进 history：turnEnd 不得发 reminder（bug 场景）。
   h.deliveries.mockClear()
   turnEnd(h!, 1)
+  await sleep(500)
+  expect(sent(h, '待你正式关单')).toEqual([])
+  expect(sent(h, '的 review 结了')).toEqual([])
+  expect(sent(h, `工单 ${ticket.id} 已结束：`)).toEqual([])
+  // 模拟该 close-request 已被主会话消费进 history（at <= turnEnd 时刻），且仍未关也没退：只补发一次 reminder。
+  const locate = vi.spyOn(h.runtime.sessions, 'locate').mockImplementation(async (_sid: string, id: string) =>
+    id === requestMid ? { where: 'history', at: Date.parse('2026-12-22T00:00:00.000Z') } : { where: 'none' })
+  h.deliveries.mockClear()
+  turnEnd(h!, 2)
   await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
   // 只提醒待关单本身：不生成 followups/verify 对。
   expect(sent(h, '待你正式关单')).toHaveLength(1)
@@ -232,11 +263,12 @@ it('reminds an unhandled pre-close once at turn end instead of resending its ite
   expect(sent(h, `工单 ${ticket.id} 已结束：`)).toEqual([])
   await h.runtime.idle()
   h.deliveries.mockClear()
-  turnStart(h!, 2)
-  turnEnd(h!, 2)
+  turnStart(h!, 3)
+  turnEnd(h!, 3)
   await sleep(500)
   // 同一预结案同一状态：不再提醒。
   expect(sent(h, '待你正式关单')).toEqual([])
+  locate.mockRestore()
 })
 
 it('sends nothing at turn end after the pre-close is returned for more work', { timeout: 30_000 }, async () => {
@@ -352,5 +384,132 @@ it('still delivers the verification of an end whose pre-close never reached the 
   await waitUntil(() => sent(h!, '的 review 结了').length === 1, 5000)
   expect(sent(h, '的 review 结了')).toHaveLength(1)
   expect(sent(h, '待你正式关单')).toEqual([])
+})
+
+it('does not emit close-reminder at turn A end when close-request is still queued in inbox (not consumed)', { timeout: 30_000 }, async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  turnStart(h!, 1)
+  h.runtime.engine.reviewResult(ticket.id, true, undefined, tagged(['补一条回归测试']))
+  await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
+  await h.runtime.idle()
+  // close-request 已送达入队（decisionDelivered 已写入），但仍在 inbox 未被消费。
+  const requestId = `close-request:${ticket.id}:${h.runtime.store.tickets.get(ticket.id)!.pendingClose!.proposedAt}`
+  expect(h.runtime.store.get(KV.runtime.decisionDelivered(requestId))).toBeTypeOf('string')
+  const locate = vi.spyOn(h.runtime.sessions, 'locate').mockResolvedValue({ where: 'inbox' })
+  h.deliveries.mockClear()
+  turnEnd(h!, 1)
+  await sleep(500)
+  expect(sent(h, '待你正式关单')).toEqual([])
+  expect(locate).toHaveBeenCalled()
+  locate.mockRestore()
+})
+
+it('emits no close-reminder at turn B end when close-request was consumed and ticket was closed', { timeout: 30_000 }, async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  turnStart(h!, 1)
+  h.runtime.engine.reviewResult(ticket.id, true, undefined, tagged(['补一条回归测试']))
+  await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
+  await h.runtime.idle()
+  // turn A 结束时 close-request 仍未消费：不提醒（前置条件）。
+  const requestId = `close-request:${ticket.id}:${h.runtime.store.tickets.get(ticket.id)!.pendingClose!.proposedAt}`
+  const requestMid = h.runtime.sessions.promptedId(requestId)
+  const locate = vi.spyOn(h.runtime.sessions, 'locate').mockResolvedValue({ where: 'inbox' })
+  h.deliveries.mockClear()
+  turnEnd(h!, 1)
+  await sleep(300)
+  expect(sent(h, '待你正式关单')).toEqual([])
+
+  // turn B 消费了 close-request 并关单。
+  locate.mockImplementation(async (_sid: string, id: string) =>
+    id === requestMid ? { where: 'history', at: Date.parse('2026-12-22T00:00:10.000Z') } : { where: 'none' })
+  h.runtime.engine.closeTicket(ticket.id)
+  await h.runtime.idle()
+  h.deliveries.mockClear()
+  turnStart(h!, 2)
+  turnEnd(h!, 2)
+  await sleep(500)
+  expect(sent(h, '待你正式关单')).toEqual([])
+  locate.mockRestore()
+})
+
+it('emits exactly one close-reminder at turn B end when close-request was consumed but ticket is still pendingClose', { timeout: 30_000 }, async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  turnStart(h!, 1)
+  h.runtime.engine.reviewResult(ticket.id, true, undefined, tagged(['补一条回归测试']))
+  await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
+  await h.runtime.idle()
+  const requestId = `close-request:${ticket.id}:${h.runtime.store.tickets.get(ticket.id)!.pendingClose!.proposedAt}`
+  const requestMid = h.runtime.sessions.promptedId(requestId)
+  // turn A：close-request 未消费，不提醒。
+  const locate = vi.spyOn(h.runtime.sessions, 'locate').mockResolvedValue({ where: 'inbox' })
+  h.deliveries.mockClear()
+  turnEnd(h!, 1)
+  await sleep(300)
+  expect(sent(h, '待你正式关单')).toEqual([])
+
+  // turn B：消费了 close-request（history.at <= turnB.end），但既未关单也未退回。
+  const consumedAt = Date.parse('2026-12-22T00:00:20.000Z')
+  locate.mockImplementation(async (_sid: string, id: string) =>
+    id === requestMid ? { where: 'history', at: consumedAt } : { where: 'none' })
+  h.deliveries.mockClear()
+  turnStart(h!, 2)
+  turnEnd(h!, 2)
+  await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
+  expect(sent(h, '待你正式关单')).toHaveLength(1)
+  await h.runtime.idle()
+  // 同一预结案同一状态：不再提醒。
+  h.deliveries.mockClear()
+  turnStart(h!, 3)
+  turnEnd(h!, 3)
+  await sleep(500)
+  expect(sent(h, '待你正式关单')).toEqual([])
+  locate.mockRestore()
+})
+
+it('does not emit close-reminder when turn B consumes close-request during turn A owedDecisions async window (history.at > turnA.endedAt)', { timeout: 30_000 }, async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  turnStart(h!, 1)
+  h.runtime.engine.reviewResult(ticket.id, true, undefined, tagged(['补一条回归测试']))
+  await waitUntil(() => sent(h!, '待你正式关单').length === 1, 5000)
+  await h.runtime.idle()
+  const requestId = `close-request:${ticket.id}:${h.runtime.store.tickets.get(ticket.id)!.pendingClose!.proposedAt}`
+  const requestMid = h.runtime.sessions.promptedId(requestId)
+
+  const turnAEndedAt = Date.parse('2026-12-22T02:00:00.000Z')
+  const turnBConsumedAt = Date.parse('2026-12-22T02:00:05.000Z') // > turnAEndedAt：turn B 刚消费
+  let releaseLocate!: () => void
+  const locateGate = new Promise<void>(resolve => { releaseLocate = resolve })
+  let locateCalls = 0
+  const locate = vi.spyOn(h.runtime.sessions, 'locate').mockImplementation(async (_sid: string, id: string) => {
+    if (id !== requestMid) return { where: 'none' }
+    locateCalls++
+    // 首次 locate 悬停在异步窗口里；此时 turn B “刚刚消费”了 close-request（history.at > turnAEndedAt）。
+    if (locateCalls === 1) await locateGate
+    return { where: 'history', at: turnBConsumedAt }
+  })
+
+  h.deliveries.mockClear()
+  // 手工发出带确定时间戳的 turn A 结束事件。
+  h.ctx.emit('session/event', { id: h.runtime.masterId } as never,
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } }, time: turnAEndedAt } as never)
+
+  // owedDecisions 已进入异步 locate 窗口。
+  await waitUntil(() => locateCalls >= 1, 5000)
+  // turn B 在此窗口内消费了 close-request；释放 locate，让 owedDecisions 继续判定。
+  releaseLocate()
+  await h.runtime.idle()
+  await sleep(300)
+
+  expect(sent(h, '待你正式关单')).toEqual([])
+  expect(locateCalls).toBe(1)
+  locate.mockRestore()
 })
 

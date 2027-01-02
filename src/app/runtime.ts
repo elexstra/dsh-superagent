@@ -798,7 +798,8 @@ export class Runtime extends Service implements SourceHost {
         if ((event.data as { reason?: { kind?: string } }).reason?.kind === 'error') for (const id of seenInTurn) this.engine.candidateLost(id)
         seenInTurn.clear()
         // 回合收尾兜底（2026-12-22）：本轮结束后按实态复核，仍欠而箱里/记录里都没有的决策补一次（见 `owedDecisions`）。
-        this.inbox.owedDecisions()
+        // turnEndAt 只把“本轮结束前已消费进历史”的 close-request 视为已读未处理，排除异步窗口里新一轮刚取走的 close-request。
+        this.track(this.inbox.owedDecisions(event.time ?? Date.now()))
         this.mainTurn = undefined
         return
       }

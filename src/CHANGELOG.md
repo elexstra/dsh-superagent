@@ -7,6 +7,9 @@ Notable public changes to `dsh-superagent-general`.
 - Public baseline for the DSH SuperAgent runtime package.
 - Provides the orchestrator/worker prompt runtime, source integrations, ticket and contract bus, swarm coordination, and management panel.
 
+## 2027-01-02
+- 修复：静态前缀税 `src/app/tax.ts` 的 `skillNames` 改用注册名（`dsh-superagent-<name>`），与 `Sessions` 注册和遥测 `maintenance-surface-calls` 记录的技能名一致，消除 `surface.zeroCallSkills` 对 `github`/`feishu` 的假零调用误报；`tests/tax.spec.ts` 补充注册名前缀回归断言（RSI 20270102-1336-213）。
+
 ## 2027-01-01
 - 新增：架构快照带源配置指纹。`ArchitectureSnapshot.sources` 记下扫描所用的源配置（`sourceDir` / `pluginDir` / 排序去重的 `componentRoots` 与 `excludePatterns` / `catalogPath` / `bundleArchiveDir`，空值归一、不含时钟或环境），`architectureMetrics` 在指纹与当前配置不同时把快照视为过期并重扫一次（旧快照没有 `sources` 同样重扫），同一配置在周内仍复用快照；单测覆盖同配置复用、改 `componentRoots` / `catalogPath` / 排除列表重扫、列表顺序不影响指纹与旧快照重扫（`tests/maintenance-arch.spec.ts`）。
 - 新增：维护页 RSI 子页的四主轴罗盘、组件健康概览与静态上下文冷面（卷宗 §四验收）。`src/client/maintenance.tsx` 按 `MAINTENANCE_AXES` 顺序展示四轴（读 `data.axes`，缺失时按提案 `axis` 兜底聚合；每轴给提案数/未结/已验收益/退化与红线），提案按轴分组（无 `axis` 的旧记录归「未分类」），保留活跃/观察中与已完结折叠；提案卡新增 `priorityScore` 徽标与 `proposalKind`、`targetComponent`、`repoClass`、结构化 `savings`（指标 · 现值→目标 · 减负量，中文单位）、`source`、`cleanup`、`closure`（依据/说明/净删行）与 `settledReason` 行，全部可选、缺字段安全省略。组件健康概览读 `data.components`（总组件数、死导出/孤儿文件合计、闲置包、净行数差、截断标记、Top 组件表与 `file:symbol`/孤儿/闲置包样例），静态冷面读 `data.surface`（窗口天数、注入总数与零调用 Top 名单）；没有对应记录时整区不渲染、不补 0。维7 的 `perf.*` / `arch.deadExports` 等只经服务端 `telemetry.dimensions` 展示，客户端不另建分组表；`src/client/locales.ts` 新增文案中英双语。回归见 `tests/panel-maintenance.spec.tsx`（四轴分组与归属、优先级/减负/结案依据、组件健康表与样例、冷面名单、旧数据缺字段不报错）与 `tests/locales.spec.ts`。

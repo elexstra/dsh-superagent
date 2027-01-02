@@ -43,7 +43,10 @@ const REVIEW_TICKET = { id: 'tax', mandate: { scope: '（工单范围）' },
 export function staticPrefix(tools: Record<PrefixRole, readonly ToolText[]>): Record<PrefixRole, PrefixMeasure> {
   const config = defaultPrompts()
   // 与 `Sessions` 一致：注册名带 `SKILL_PREFIX`，简介取打包技能 front matter 的 description。
-  const skillLines = Object.entries(bundledSkills).map(([name, skill]) => ({ name, text: `${SKILL_PREFIX}${name}: ${skill.description}` }))
+  const skillLines = Object.entries(bundledSkills).map(([name, skill]) => {
+    const registered = `${SKILL_PREFIX}${name}`
+    return { name: registered, text: `${registered}: ${skill.description}` }
+  })
   const skillText = skillLines.map(line => line.text).join('\n')
   const toolText = (list: readonly ToolText[]) => list.map(item => `${item.name}: ${item.description}`).join('\n')
   const toolLines = (list: readonly ToolText[]) => list.map(item => ({ name: item.name, text: `${item.name}: ${item.description}` }))

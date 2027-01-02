@@ -7,6 +7,7 @@ import { batchNotice, closeRequestDecision, followupDecision, renderNotice, revi
 import type { Engine } from '../core/engine.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
+import type { DeliveryPlace } from './delivery.ts'
 import type { Sessions } from './sessions.ts'
 
 const now = (): string => new Date().toISOString()
@@ -55,7 +56,7 @@ export type StartupDecision = { id: string; value: Record<string, unknown> }
 
 export interface InboxHost {
   readonly store: Store
-  readonly sessions: Pick<Sessions, 'prompt' | 'promptedId' | 'holds'>
+  readonly sessions: Pick<Sessions, 'prompt' | 'promptedId' | 'holds' | 'locate'>
   readonly engine: Pick<Engine, 'candidateSent'>
   readonly logger: { warn: (msg: string, ...args: unknown[]) => void }
   readonly masterId: string
@@ -411,8 +412,10 @@ export class InboxDelivery {
    * - 仍在待关单的单：close-request 没送达就送它；已送达而这一轮既没关也没退的，只再提醒一次 close-request 本身
    *   （`close-reminder:<工单>:<预结案时刻>`，同一状态一次），不生成 followups/verify 对。
    * 每条用自己的请求 id，它带着算出它的状态时刻：同一欠项同一状态只补一次，状态变了才有新身份。
+   * @param turnEndAt 触发本次收尾的 turn/end 时间（ms）：只把“在这之前已消费进历史”的 close-request 视为已读未处理，
+   *   排除 turn/end 异步窗口里被新一轮刚取走并消费的 close-request。
    */
-  owedDecisions(): void {
+  async owedDecisions(turnEndAt: number): Promise<void> {
     if (this.host.closing() || this.host.paused()) return
     replayDecisions(this.host.store, (kind, decision) => {
       // 已在箱里等窗口的那条不再跟踪一次：窗口到点时它自己会走（出门前仍会复核）。
@@ -430,6 +433,20 @@ export class InboxDelivery {
       if (this.inbox.has(decision.id) || !this.closeRequestRecorded(ticket.id, ticket.pendingClose.proposedAt)) continue
       const reminder = this.closeReminder(ticket, decision)
       if (this.inbox.has(reminder.id) || this.host.store.get(KV.runtime.decisionDelivered(reminder.id)) !== undefined) continue
+      // 只有原 close-request 已被主会话消费进历史，且消费发生在本次 turn/end 之前，才算“已读未处理”。
+      // locate 用 message id（dsh-superagent:<requestId>）；at <= turnEndAt 排除新一轮刚取走的 close-request。
+      const promptedId = this.host.sessions.promptedId(decision.id)
+      const place: DeliveryPlace = await this.host.sessions.locate(this.host.masterId, promptedId)
+      if (place.where !== 'history' || place.at > turnEndAt) continue
+      // locate 之后可能跨过一整个 turn：重读库并再次确认原 close-request 仍是“本轮之前已消费”。
+      const fresh = this.host.store.tickets.get(ticket.id)
+      if (!fresh || fresh.ended || fresh.revoked || !fresh.pendingClose) continue
+      if (fresh.pendingClose.proposedAt !== ticket.pendingClose.proposedAt) continue
+      const freshDecision = closeRequestDecision(fresh)
+      if (!freshDecision || freshDecision.id !== decision.id) continue
+      if (this.inbox.has(reminder.id) || this.host.store.get(KV.runtime.decisionDelivered(reminder.id)) !== undefined) continue
+      const placeAfter: DeliveryPlace = await this.host.sessions.locate(this.host.masterId, promptedId)
+      if (placeAfter.where !== 'history' || placeAfter.at > turnEndAt) continue
       this.deliverSettled(reminder)
     }
   }

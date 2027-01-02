@@ -146,9 +146,10 @@ export class RsiCycle extends RsiLedger {
     const returned = record.paths.filter(path => !selected.includes(path))
     const review = { verdict: request.verdict, at, anchor, ...constraints ? { constraints } : {},
       ...returned.length ? { returned: returned.map(path => ({ fingerprint: path.fingerprint, reason: request.reason?.trim() || '主会话未批准该项' })) } : {} }
-    this.host.store.maintenance.rsiBatches.save({ ...record, status: 'approved', review })
+    const approvedRecord: MaintenanceRsiBatchView = { ...record, status: 'approved', review }
+    this.host.store.maintenance.rsiBatches.save(approvedRecord)
     // 2026-12-20（卷宗 §2.4.3）：批准后与中低风险直通走同一条正式 Trigger/Eval 管道，不再只发纯文本 relay。
-    const injectedTriggerId = this.dispatchAssessment(record, selected, anchor)
+    const injectedTriggerId = this.dispatchAssessment(approvedRecord, selected, anchor, constraints)
     // 重读已落库的记录：dispatchAssessment 写了 proposalId 与下发时间，不能被手里这份旧记录盖掉。
     const next: MaintenanceRsiBatchView = { ...this.host.store.maintenance.rsiBatches.get(batchId)!, review,
       ...injectedTriggerId ? { injectedTriggerId } : {} }
@@ -263,11 +264,11 @@ export class RsiCycle extends RsiLedger {
    * Hands one risk stream to the scheduling layer: a proposal for the 7-day window, then the standard internal Trigger.
    * 中低风险不需要前厅批准（状态直接 dispatched）；高风险在 review 批准后走同一条（卷宗 §2.4.3）。
    */
-  protected dispatchAssessment(assessment: MaintenanceRsiBatchView, paths: readonly MaintenanceBatchPath[], anchor: string): string | undefined {
+  protected dispatchAssessment(assessment: MaintenanceRsiBatchView, paths: readonly MaintenanceBatchPath[], anchor: string, constraints?: string): string | undefined {
     const at = this.now().toISOString()
     const proposalId = `rsi-assessment:${assessment.batchId}@${at}`
     const pathFingerprints = [...new Set(paths.map(path => path.fingerprint))]
-    const injectedTriggerId = this.inject(assessment, paths, anchor, proposalId)
+    const injectedTriggerId = this.inject(assessment, paths, anchor, proposalId, constraints)
     const proposal: RsiRecord = { proposalId, fingerprint: `rsi:assessment:${assessment.batchId}`,
       target: [...new Set(paths.map(path => path.suggestedPath))].slice(0, 5).join('；'),
       hypothesis: `${assessment.sheetIds.length} 张已存档巡检单里识别出 ${paths.length} 条可落地优化路径（${anchor}），打包成一张 RSI 任务包。`,
@@ -296,11 +297,11 @@ export class RsiCycle extends RsiLedger {
    * assessment, the anchor (a front-hall approval or the automatic risk pass), the source sheets and every path with
    * its risk. Without a receive seam it falls back to the old text relay, so an older host still hears of it.
    */
-  protected inject(assessment: MaintenanceRsiBatchView, paths: readonly MaintenanceBatchPath[], anchor: string, proposalId: string): string | undefined {
+  protected inject(assessment: MaintenanceRsiBatchView, paths: readonly MaintenanceBatchPath[], anchor: string, proposalId: string, constraints?: string): string | undefined {
     const at = this.now().toISOString()
     const id = `rsi-assessment:${assessment.batchId}:${anchor}`
     if (!this.host.receive) {
-      this.deliver(`rsi-dispatch:${assessment.batchId}:${anchor}`, this.taskText(assessment, paths, { anchor, proposalId }))
+      this.deliver(`rsi-dispatch:${assessment.batchId}:${anchor}`, this.taskText(assessment, paths, { anchor, proposalId, ...(constraints ? { constraints } : {}) }))
       return undefined
     }
     const grades = paths.map(path => path.risk ?? riskOfPath(path))
@@ -311,8 +312,9 @@ export class RsiCycle extends RsiLedger {
       text: [`RSI 优化任务包：评估单 ${assessment.batchId}（${anchor === 'auto:risk' ? '中低风险自动直通' : `前厅审批锚点 ${anchor}`}）`,
         `风险分级：${risk}；源已存档巡检单 ${assessment.sheetIds.length} 张。`,
         '这是内部维护来源的正式 Trigger：请走评估与建单，按下面的方案开一张优化工单交给蜂群落地，7 天观察窗后自动验效。',
-        this.taskText(assessment, paths, { anchor, proposalId })].join('\n'),
+        this.taskText(assessment, paths, { anchor, proposalId, ...(constraints ? { constraints } : {}) })].join('\n'),
       meta: { kind: 'rsi_assessment', rsi_assessment_id: assessment.batchId, anchor, proposal_id: proposalId, risk,
+        ...(constraints ? { constraints } : {}),
         sheet_ids: assessment.sheetIds,
         paths: paths.map(path => ({ fingerprint: path.fingerprint, risk: path.risk ?? riskOfPath(path), target: path.suggestedPath,
           symptom: path.symptom, evidence: path.evidence.slice(0, 400) })) },

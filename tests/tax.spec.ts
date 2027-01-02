@@ -7,6 +7,8 @@
 import { expect, it } from 'vitest'
 import { LIMITS } from '../src/limits.ts'
 import { PREFIX_ROLES, staticPrefix } from '../src/app/tax.ts'
+import { SKILL_PREFIX } from '../src/app/prompts.ts'
+import { bundledSkills } from '../src/app/skill-files.ts'
 import { REVIEW_TOOLS } from '../src/app/sessions.ts'
 import { toolSurface } from './fixtures/tool-surface.ts'
 
@@ -46,4 +48,9 @@ it('lists the injected tool and skill names heaviest registration line first, be
   expect(prefix.review.skills.chars).toBe(0)
   expect(prefix.worker.skillNames).toEqual(prefix.orchestrator.skillNames)
   expect(prefix.orchestrator.skillNames!.length).toBeGreaterThan(0)
+  // Skill names are the registered/runtime event names (prefixed), not bare bundled-skill keys,
+  // so surface zero-call accounting compares against the same keys telemetry records in surface-calls.
+  const expectedSkillNames = Object.keys(bundledSkills).map(name => `${SKILL_PREFIX}${name}`).sort()
+  expect([...prefix.orchestrator.skillNames!].sort()).toEqual(expectedSkillNames)
+  for (const name of prefix.orchestrator.skillNames!) expect(name.startsWith(SKILL_PREFIX)).toBe(true)
 })

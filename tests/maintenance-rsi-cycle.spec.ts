@@ -493,7 +493,9 @@ describe('front-hall review', () => {
     expect(packageText).toContain('RSI 优化任务包')
     expect(packageText).toContain(assessment.batchId)
     expect(packageText).toContain('probe:approved')
+    expect(packageText).toContain('主会话附加约束：只改提示词，不动权限')
     for (const sheetId of assessment.sheetIds) expect(packageText).toContain(sheetId)
+    expect(triggers[0]!.meta).toMatchObject({ rsi_assessment_id: assessment.batchId, anchor: 'msg-42', constraints: '只改提示词，不动权限' })
     // The proposal is the ledger row the 7-day after-window verifies.
     expect(store.maintenance.proposals.get(reviewed.proposalId!)).toMatchObject({ status: 'sent', fingerprint: `rsi:assessment:${assessment.batchId}` })
     // A second verdict on the same assessment is refused: it is no longer pending.
@@ -504,11 +506,13 @@ describe('front-hall review', () => {
     addSheets(1, 24, [pathOf('probe:keep', 'mismatch'), pathOf('probe:return', 'mismatch')])
     const { rsi, triggers } = rsiOf(() => NOW)
     const assessment = (await rsi.cycle({ force: true }))!
-    const reviewed = rsi.review(assessment.batchId, { verdict: 'partial', pathFingerprints: ['probe:keep'], reason: '先落这一条' })!
-    expect(reviewed.review).toMatchObject({ verdict: 'partial', returned: [{ fingerprint: 'probe:return', reason: '先落这一条' }] })
+    const reviewed = rsi.review(assessment.batchId, { verdict: 'partial', pathFingerprints: ['probe:keep'], reason: '先落这一条', constraints: '先只落 keep' })!
+    expect(reviewed.review).toMatchObject({ verdict: 'partial', returned: [{ fingerprint: 'probe:return', reason: '先落这一条' }], constraints: '先只落 keep' })
     expect(triggers).toHaveLength(1)
     expect(triggers[0]!.text).toContain('probe:keep')
     expect(triggers[0]!.text).not.toContain('probe:return')
+    expect(triggers[0]!.text).toContain('主会话附加约束：先只落 keep')
+    expect(triggers[0]!.meta).toMatchObject({ constraints: '先只落 keep' })
   })
 
   it('keeps a revised assessment pending with the constraints, and rejects into a 14-day cool-down without dispatch', async () => {
@@ -608,7 +612,9 @@ describe('risk split and Trigger dispatch', () => {
     expect(reviewed).toMatchObject({ status: 'dispatched', injectedTriggerId: `rsi-assessment:${assessment.batchId}:msg-42` })
     expect(triggers).toHaveLength(1)
     expect(triggers[0]!.text).toContain('probe:approved')
+    expect(triggers[0]!.text).not.toContain('主会话附加约束：')
     expect(triggers[0]!.meta).toMatchObject({ rsi_assessment_id: assessment.batchId, anchor: 'msg-42' })
+    expect(triggers[0]!.meta).not.toHaveProperty('constraints')
     expect(relayed).toEqual([])
   })
 
